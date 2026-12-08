@@ -1,13 +1,14 @@
 // Drizzle schema for this space.
 //
 // Shopping List tab:
-//   list_items    — one cached row per Shopping List row from the
-//                   an optional Google Sheet (when one is connected it is
-//                   the system of record; saveList replaces these wholesale).
-//                   The sheet is configured in server/src/actions.ts
-//                   (SPREADSHEET_ID) — leave it blank to use the app alone.
-//   list_meta     — single-row metadata: the sheet's "Updated …" stamp
-//                   and when the last refresh landed.
+//   list_items    — one row per Shopping List row. The app's own
+//                   database is the system of record (the Google
+//                   Sheet was retired — see sheet_retirement below);
+//                   saveList replaces these wholesale when the list
+//                   is rewritten, and the on-demand sale search
+//                   updates rows in place.
+//   list_meta     — single-row metadata: the list's "Updated …" stamp
+//                   and when the last update landed.
 //   checked_items — local check-off state (items the user has purchased),
 //                   keyed by section + item so it survives refreshes.
 //                   The row carries a checked flag rather than being
@@ -22,23 +23,26 @@
 //                   list, so a new list cycle starts unconfirmed.
 //
 // HIT List tab:
-//   hit_items     — one cached row per item on the sheet's "HIT List"
-//                   tab (Category | Item Name | Stock | Store), the
-//                   household inventory; saveHitList replaces wholesale.
-//   hit_meta      — single-row metadata: when the last HIT refresh
-//                   landed. The Meal Planner tab reads its protein
-//                   stock from hit_items, so one refresh feeds both.
-//   hit_added_items — items added in the app (the sheet connection is
-//                   read-only, so adds can't be written back). They
-//                   merge into getHitList alongside the sheet cache
-//                   and carry the formal product name / SKU the user
-//                   typed, the automatic Flipp/website price check
-//                   results (price_check_started_at stamps when the
-//                   current check began; getHitList fails a check
-//                   still pending ten minutes later — its task never
-//                   reported back), and a synced_at stamp for the
-//                   household sync outbox (null = still to be
-//                   included in the updates to the shared household copy).
+//   hit_items     — one row per household inventory item
+//                   (Category | Item Name | Stock | Store, plus the
+//                   item's formal product name / SKU once set). This
+//                   table IS the inventory: the app's database is the
+//                   authority since the Google Sheet was retired
+//                   (see sheet_retirement), and every stock change
+//                   writes the count here directly.
+//   hit_meta      — single-row metadata: when the inventory last
+//                   changed. The Meal Planner tab reads its protein
+//                   stock from hit_items, so one inventory feeds both.
+//   hit_added_items — items added in the app. They merge into
+//                   getHitList alongside hit_items and carry the
+//                   formal product name / SKU the user typed and the
+//                   automatic Flipp/website price check results
+//                   (price_check_started_at stamps when the current
+//                   check began; getHitList fails a check still
+//                   pending ten minutes later — its task never
+//                   reported back). The synced_at column is a
+//                   leftover of the retired app-to-app sync bridge
+//                   and is no longer read or written with meaning.
 //
 // Meal Planner tab (ported from the standalone Meal Planner app):
 //   meals / meal_proteins / meal_ingredients / picks / meal_matches /
@@ -193,6 +197,103 @@ export const listMeta = sqliteTable("list_meta", {
   refreshedAt: integer("refreshed_at", { mode: "timestamp_ms" }),
 });
 
+// The Shopping List tab's on-demand sale search (the Refresh
+// button): one row (id 1) recording the latest run's state, so
+// the tab can show "searching", land on the run's real outcome,
+// and surface a failure's actual reason instead of spinning
+// until a timeout. `refreshList` stamps a run "running" when it
+// starts the background search task; `saveSaleSearchResults`
+// stamps it "done" (with the counts) or "failed" (with the
+// search's own error text) when the task reports back. A run
+// still "running" long past the stuck limit is read as failed
+// (see getList) — the task died without reporting.
+export const listSaleSearch = sqliteTable("list_sale_search", {
+  id: integer("id").primaryKey(),
+  // "idle" (never run) | "running" | "done" | "failed"
+  status: text("status").notNull().default("idle"),
+  startedAt: integer("started_at", { mode: "timestamp_ms" }),
+  finishedAt: integer("finished_at", { mode: "timestamp_ms" }),
+  error: text("error"),
+  searchedCount: integer("searched_count"),
+  updatedCount: integer("updated_count"),
+});
+
+// Sale search area (Derek, 2026-11-22): the household's
+// inputted home address and chosen search radius, entered in
+// HIT Settings. Every sale search (the daily morning run and a
+// manual Refresh press alike) reads this one row: the search
+// builds its store list from the stores near this address
+// within this radius. Both null until the household sets them —
+// the search then falls back to the list's own stores around
+// Newmarket, Ontario, as it did before.
+// Per-item quick flyer scan (Derek, 2026-11-28): when an item
+// goes onto the Shopping List out of stock — its inventory
+// count reaches zero — a quick scan of just that item runs
+// against the current flyer update. One row per item tracks
+// the scan for the item's current out-of-stock episode:
+// recordStockChange starts it on the transition to zero and
+// deletes the row when the item is restocked above zero, so
+// running out again later starts a fresh scan. The scan task
+// reports through saveOutOfStockScan, which prices the item's
+// Out of Stock row and — when the item's usual store is a
+// membership store (membershipStore holds its name) — files
+// the best verified non-membership alternative under
+// Membership Alternatives. A row still "running" long past
+// the stuck limit is read as failed (see getList), like the
+// sale search above.
+export const outOfStockScans = sqliteTable("out_of_stock_scans", {
+  // The inventory item's name, exactly as the inventory
+  // stores it (lookups compare case-insensitively).
+  item: text("item").primaryKey(),
+  // "running" | "done" | "failed"
+  status: text("status", { enum: ["running", "done", "failed"] })
+    .notNull()
+    .default("running"),
+  // The item's usual store when it is a membership store
+  // (Costco / Amazon), else null.
+  membershipStore: text("membership_store"),
+  startedAt: integer("started_at", { mode: "timestamp_ms" }),
+  finishedAt: integer("finished_at", { mode: "timestamp_ms" }),
+  error: text("error"),
+});
+
+export const saleSearchSettings = sqliteTable("sale_search_settings", {
+  id: integer("id").primaryKey(),
+  homeAddress: text("home_address"),
+  radiusKm: integer("radius_km"),
+});
+
+// Per-store flyer status (Derek, 2026-11-22): one row per store
+// the sale search checks, persisted across searches. Status
+// flow: a search that finds the store's flyer (on Flipp or on
+// the store's own website) sets "found" and resets the miss
+// count; a search that completes the full Flipp + website
+// check with no flyer increments the consecutive miss count —
+// the FIRST miss makes the store "provisional_flyerless" (the
+// user is notified through the alerts feed at that point), and
+// only after 7 MORE consecutive no-flyer searches (miss count
+// 8) does it become "confirmed_flyerless". A flyer turning up
+// at any point resets the store to "found" with miss count 0.
+export const storeFlyerStatus = sqliteTable("store_flyer_status", {
+  store: text("store").primaryKey(),
+  status: text("status", {
+    enum: [
+      "found",
+      "not_found",
+      "provisional_flyerless",
+      "confirmed_flyerless",
+    ],
+  })
+    .notNull()
+    .default("not_found"),
+  // Where the flyer was last found: "flipp" | "website".
+  flyerSource: text("flyer_source", { enum: ["flipp", "website"] }),
+  flyerUrl: text("flyer_url"),
+  missCount: integer("miss_count").notNull().default(0),
+  lastCheckedAt: integer("last_checked_at", { mode: "timestamp_ms" }),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+});
+
 export const checkedItems = sqliteTable("checked_items", {
   itemKey: text("item_key").primaryKey(),
   // 1 = currently struck off the list; 0 = un-struck. Kept as a flag
@@ -213,7 +314,33 @@ export const hitItems = sqliteTable("hit_items", {
   item: text("item").notNull(),
   stock: integer("stock").notNull(),
   store: text("store").notNull(),
+  // The item's formal product name / SKU, set by an in-app edit
+  // (updateHitItem writes them here directly since the sheet
+  // retirement; before that they lived in the hit_item_edits
+  // overlay). Null until set.
+  formalName: text("formal_name"),
+  sku: text("sku"),
   sortOrder: integer("sort_order").notNull(),
+});
+
+// Sheet retirement (Phase 1, Derek's direction 2026-11-22): a
+// single row (id 1) stamped by the retireGoogleSheet action when
+// the Google Sheet was retired and the app's database became the
+// inventory's authority — when it happened, how many queued
+// stock adjustments were folded into the counts, how many item
+// counts were updated by the fold, how many app-deleted items
+// were removed for good, and how many in-app edit overlays were
+// baked into their items. No row = not retired yet. Derek's
+// curated inventory itself lives only in this instance's
+// hit_items / hit_added_items rows — it is never seed data: the
+// base app ships with an empty inventory.
+export const sheetRetirement = sqliteTable("sheet_retirement", {
+  id: integer("id").primaryKey(),
+  retiredAt: integer("retired_at", { mode: "timestamp_ms" }).notNull(),
+  foldedAdjustments: integer("folded_adjustments").notNull().default(0),
+  itemsUpdated: integer("items_updated").notNull().default(0),
+  removedItems: integer("removed_items").notNull().default(0),
+  editsApplied: integer("edits_applied").notNull().default(0),
 });
 
 export const hitMeta = sqliteTable("hit_meta", {
@@ -255,6 +382,33 @@ export const accountSettings = sqliteTable("account_settings", {
     .notNull()
     .default("primary"),
   policyJson: text("policy_json").notNull().default("{}"),
+  // The app's one clock (Derek, 2026-11-22): the IANA time zone
+  // every timestamp, "today", and day/month boundary in the app
+  // is computed and displayed in, on both sides. Defaults to
+  // Eastern (America/Toronto); changeable from Settings on
+  // either side (AccountPolicy.tsx) via setTimeZone.
+  timeZone: text("time_zone").notNull().default("America/Toronto"),
+  // Recipe Generator preferences (Derek, 2026-11-25): the
+  // household's food restriction — "none" | "dairy-free" |
+  // "vegetarian" | "vegan" — and its allergies as free text
+  // (comma-separated, e.g. "peanuts, shellfish"). Both optional:
+  // "none" / "" means generation runs with no limitations. Set
+  // from the Recipe Generator panel via setRecipePreferences;
+  // serveReserveRecipe honours them against each recipe's
+  // ingredient list.
+  foodRestriction: text("food_restriction").notNull().default("none"),
+  allergies: text("allergies").notNull().default(""),
+  // Recipe Swipe settings (Derek, 2026-11-27): the HIT Settings
+  // "Recipe Swipe" page's adjustments for the Meal Planner's
+  // Suggest-a-meal swipe flow. swipe_include_saved: 1 lets
+  // recipes already on the Meal List into the swipe deck (for
+  // fun); 0 (the default) keeps the deck all fresh, under the
+  // generator's usual saved-recipe exclusion. swipe_custom_proteins
+  // is a JSON array of protein names the user added in the swipe
+  // questionnaire — they join the choice list alongside the
+  // defaults and the inventory's own proteins.
+  swipeIncludeSaved: integer("swipe_include_saved").notNull().default(0),
+  swipeCustomProteins: text("swipe_custom_proteins").notNull().default("[]"),
 });
 
 export const hitAddedItems = sqliteTable("hit_added_items", {
@@ -294,10 +448,25 @@ export const meals = sqliteTable("meals", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   name: text("name").notNull(),
   note: text("note"),
+  // TheMealDB's own meal id when this meal was saved from the
+  // Recipe Generator's library (Derek, 2026-11-25): the saved
+  // recipe's permanent identity in the generator — a library
+  // recipe whose id is recorded on ANY meal is excluded from
+  // the generator completely (never served, never held in a
+  // reserve), with a normalised name match as the backstop for
+  // copies saved through other paths that carry no id. Null for
+  // every meal that didn't come from the library.
+  libraryRecipeId: text("library_recipe_id"),
   // "breakfast" | "lunch" | "dinner" | "snack" — which meal of the
   // day this idea is for. Existing ideas predate the column and are
   // all dinners (the migration default).
   mealType: text("meal_type").notNull().default("dinner"),
+  // 1 for the built-in "Leftovers" option (one per meal type,
+  // created on first use by setLeftoversPick): a system row that
+  // backs Leftovers picks so they ride the normal pick machinery,
+  // but is never listed as a meal idea — it has no proteins and no
+  // ingredients, so it never affects inventory counts.
+  isSystem: integer("is_system").notNull().default(0),
   sortOrder: integer("sort_order").notNull().default(0),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
@@ -330,6 +499,26 @@ export const shoppingFlags = sqliteTable("shopping_flags", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   sheetName: text("sheet_name").notNull().unique(),
   flaggedAt: integer("flagged_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// Low-stock upgrades (Derek, 2026-11-22): the items the user has
+// chosen to "upgrade" from the Shopping List's Low Stock on Sale
+// Now section onto the main Shopping List. The sheet owns the
+// low-stock section and every refresh rebuilds the cached rows
+// from it, so the choice can't be a section edit on the row
+// itself — it stands in this table, keyed by the item's name as
+// it appears on its low-stock row, and getList shows an upgraded
+// item in the Out of Stock (Shopping List) section as a copy of
+// its low-stock row — sale price, buy-at store, end of sale and
+// source carried over — for as long as the upgrade stands. An
+// item the sheet itself lists in Out of Stock is never copied
+// (it is already on the list; see getList).
+export const lowStockUpgrades = sqliteTable("low_stock_upgrades", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  item: text("item").notNull().unique(),
+  upgradedAt: integer("upgraded_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
 });
@@ -368,21 +557,94 @@ export const mealMatches = sqliteTable("meal_matches", {
     .$defaultFn(() => new Date()),
 });
 
+// ---- Google Calendar sync (HIT Meal Planner clash check) ----------
+// The user's own Google Calendar, read through the Muse
+// google_calendar connector (events.list) by a background task the
+// requestCalendarSync action spawns; the task writes what it read
+// through saveCalendarEvents. calendar_events holds the synced
+// events for the current sync window (replaced in-window on every
+// sync, so events deleted from Google disappear here too);
+// calendar_sync_state is a single row (id = 1) carrying the
+// connection status the Connect page and the Meal Planner show.
+// Times are "HH:MM" 24-hour strings in the app's configured time
+// zone; date / endDate are yyyy-mm-dd day keys in the same zone
+// (endDate is the event's last day, inclusive — Google's exclusive
+// all-day end is converted by the sync task before saving).
+export const calendarEvents = sqliteTable("calendar_events", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  // "<calendarId>:<eventId>" from Google — unique per event.
+  externalId: text("external_id").notNull().unique(),
+  calendarName: text("calendar_name").notNull().default(""),
+  title: text("title").notNull(),
+  date: text("date").notNull(),
+  endDate: text("end_date").notNull(),
+  allDay: integer("all_day").notNull().default(0),
+  startTime: text("start_time"),
+  endTime: text("end_time"),
+  location: text("location"),
+  fetchedAt: integer("fetched_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+export const calendarSyncState = sqliteTable("calendar_sync_state", {
+  id: integer("id").primaryKey(),
+  // "never" | "syncing" | "connected" | "not_connected" | "error"
+  status: text("status").notNull().default("never"),
+  accountLabel: text("account_label"),
+  note: text("note"),
+  connectUrl: text("connect_url"),
+  windowFrom: text("window_from"),
+  windowTo: text("window_to"),
+  lastSyncedAt: integer("last_synced_at", { mode: "timestamp_ms" }),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// The Gmail connection offered beside Calendar and Cloud in HIT
+// Settings → Connect: a single row (id = 1) carrying the honest
+// connection status a background task reads from the Muse Gmail
+// connector (requestGmailConnect spawns it; saveGmailState records
+// what it found — connected with the account label, not connected
+// with Google's own connect link, or an error such as Google
+// refusing the sign-in with access denied). No mail is read or
+// stored by the app; the row is the connection's state only.
+export const gmailConnectionState = sqliteTable("gmail_connection_state", {
+  id: integer("id").primaryKey(),
+  // "never" | "checking" | "connected" | "not_connected" | "error"
+  status: text("status").notNull().default("never"),
+  accountLabel: text("account_label"),
+  note: text("note"),
+  connectUrl: text("connect_url"),
+  lastCheckedAt: integer("last_checked_at", { mode: "timestamp_ms" }),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
 // ---- Stock adjustments, watch stars, forecasts, price trends ------
-// The sheet connection is read-only, so stock changes made in the app
-// (the Shopping List per-item "Purchased" confirmations and the HIT
-// List +/− steppers) are recorded as pending adjustments. The app shows
-// effective stock = sheet stock + unapplied deltas; Muse's 2-hour
-// auto-scan applies them to the sheet via
-// getPendingStockAdjustments / markStockAdjustmentsApplied, mirroring
-// the app-added items' pending-sync outbox.
+// Every stock change made in the app (the Shopping List per-item
+// "Purchased" confirmations, the HIT List +/− steppers, usage
+// deductions, receipt confirmations, stocktakes) is applied to the
+// inventory count immediately — the database is the authority —
+// and recorded here as the change's audit trail: the Activity log
+// reads these rows and the Settings Undo reverses them. applied_at
+// is stamped at recording time (the change is in the count from
+// the moment it is recorded); before the sheet retirement it
+// marked the changes the auto-scan still had to write to the
+// Google Sheet, and the retirement folded every then-pending row
+// into the counts and stamped it applied.
 export const stockAdjustments = sqliteTable("stock_adjustments", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   item: text("item").notNull(),
   delta: integer("delta").notNull(),
   // "finish-shop" | "quick-adjust" | "usage" | "usage-undo" |
   // "stocktake" | "purchase-undo" | "receipt" | "receipt-undo" |
-  // "adjustment-undo"
+  // "adjustment-undo" | "voice" (a voice-update proposal the
+  // user confirmed on the HIT List — the Activity log labels
+  // it "Voice entry"; "quick-adjust" entries label "Manual
+  // entry")
   source: text("source").notNull(),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
@@ -415,7 +677,7 @@ export const watchedItems = sqliteTable("watched_items", {
     .$defaultFn(() => new Date()),
 });
 
-// One stock snapshot per item per day (local date), recorded by
+// One stock snapshot per item per day (Toronto date), recorded by
 // saveHitList, pruned to the last ~60 days. Run-out forecasts are
 // estimated from declines between snapshots — nothing is forecast
 // without at least two snapshots showing change. The unique index
@@ -475,7 +737,7 @@ export const itemSources = sqliteTable(
     // "flipp" | "website"
     sourceType: text("source_type", { enum: ["flipp", "website"] }).notNull(),
     store: text("store"),
-    // Local date key ("2026-11-13") the source was last recorded.
+    // Toronto date key ("2026-11-13") the source was last recorded.
     updatedDate: text("updated_date").notNull(),
     updatedAt: integer("updated_at", { mode: "timestamp_ms" })
       .notNull()
@@ -604,9 +866,18 @@ export const recipeVideoRequests = sqliteTable("recipe_video_requests", {
 // own stated servings — the client scales them to the number of
 // people chosen. A "failed" row (page blocked / no structured
 // recipe) is retried only once it is more than a day old.
-export const webRecipeLoads = sqliteTable("web_recipe_loads", {
+export const webRecipeLoads = sqliteTable(
+  "web_recipe_loads",
+  {
   id: integer("id").primaryKey({ autoIncrement: true }),
-  url: text("url").notNull().unique(),
+  url: text("url").notNull(),
+  // The specific dish to extract from the page, when the page
+  // holds more than one recipe (the Ground Bison web reserve's
+  // source pages are roundups — one load per dish). Null for
+  // the curated single-recipe pages generateRecipe reads, where
+  // the page's one recipe is the load. Uniqueness is per
+  // (url, dish_name) — see the index below.
+  dishName: text("dish_name"),
   // "pending" | "done" | "failed"
   status: text("status").notNull().default("pending"),
   // The dish title as it appears on the page.
@@ -623,7 +894,11 @@ export const webRecipeLoads = sqliteTable("web_recipe_loads", {
     .notNull()
     .$defaultFn(() => new Date()),
   resolvedAt: integer("resolved_at", { mode: "timestamp_ms" }),
-});
+  },
+  (t) => [
+    uniqueIndex("web_recipe_loads_url_dish_unique").on(t.url, t.dishName),
+  ],
+);
 
 // The web source of a Meal List meal that was saved from a generated
 // web recipe. Keyed by meal id. Shown only on the meal's Recipe
@@ -676,6 +951,101 @@ export const itemExpiries = sqliteTable("item_expiries", {
     .$defaultFn(() => new Date()),
 });
 
+// RETIRED with the Google Sheet: in-app edits to a HIT List
+// item's contents used to live in this overlay because the sheet
+// connection was read-only. Edits now write the item's own row
+// directly (updateHitItem), and retireGoogleSheet baked every
+// standing overlay into its item and emptied this table. The
+// table stays in the schema so older backups still restore; no
+// code reads or writes it anymore. (Historical shape: keyed by
+// item name; a null column meant "no override"; for formal_name
+// / sku an empty string meant the user cleared the value.)
+export const hitItemEdits = sqliteTable("hit_item_edits", {
+  item: text("item").primaryKey(),
+  category: text("category"),
+  store: text("store"),
+  formalName: text("formal_name"),
+  sku: text("sku"),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// RETIRED with the Google Sheet: items the user deleted from
+// the HIT List used to be recorded here because the read-only
+// sheet kept sending them back on every refresh. Deletion now
+// removes the item's row outright (deleteHitItem), and
+// retireGoogleSheet removed every item still named here for
+// good and emptied this table. The table stays in the schema so
+// older backups still restore; no code reads or writes it
+// anymore.
+export const hitRemovedItems = sqliteTable("hit_removed_items", {
+  item: text("item").primaryKey(),
+  removedAt: integer("removed_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// HIT item pars (user request, 2026-11-19): an optional par level
+// per HIT List item — the amount to keep on hand. The on/off
+// switch lives in its own single-row settings table (id 1);
+// turning pars off hides them everywhere (HIT List badges and
+// the Shopping List's below-par rows) but the per-item values
+// stay stored here, so turning pars back on restores them
+// exactly. Keyed by item name (the sheet's spelling), like
+// item_expiries / hit_item_edits, so the values survive sheet
+// refreshes, which replace hit_items wholesale. A par of 0 (or
+// no row) means no par set for that item.
+export const hitParSettings = sqliteTable("hit_par_settings", {
+  id: integer("id").primaryKey(),
+  enabled: integer("enabled").notNull().default(0),
+});
+
+export const hitItemPars = sqliteTable("hit_item_pars", {
+  item: text("item").primaryKey(),
+  par: integer("par").notNull().default(0),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// HIT Analytics monthly reports (Derek, 2026-11-22): one stored
+// snapshot per month, generated on the 1st of the following month
+// by generateHitMonthlyReport (the artifact's monthly refresh
+// trigger) from the household's real records — receipt log
+// records, price observations, stock snapshots, purchase and
+// usage logs, item expiries. The payload is the whole computed
+// report as JSON, frozen as written: later edits to the live
+// data never change a stored report. The current month is never
+// stored — the tab computes it live and labels it "so far".
+export const hitAnalyticsReports = sqliteTable("hit_analytics_reports", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  // "2026-11" — the month the report covers.
+  month: text("month").notNull().unique(),
+  payloadJson: text("payload_json").notNull(),
+  generatedAt: integer("generated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// HIT Analytics budget settings (Derek, 2026-11-22): a single
+// row (id 1) holding the household's monthly grocery budget and
+// last pay date, set from the Analytics tab itself. Both null
+// until set — the pacing / payday-cycle sections of a report
+// stay an honest "not set" state until then. Paydays run on a
+// fortnightly cycle: every 14 days from the last pay date
+// (Derek, 2026-11-22 — the card asks for the last pay date
+// rather than a day of the month, because people are paid in
+// a fortnight). The payday_day column is the retired
+// day-of-month setting, kept only so the original table shape
+// stays intact; nothing reads it any more.
+export const hitBudgetSettings = sqliteTable("hit_budget_settings", {
+  id: integer("id").primaryKey(),
+  monthlyBudgetCents: integer("monthly_budget_cents"),
+  paydayDay: integer("payday_day"),
+  lastPayDate: text("last_pay_date"),
+});
+
 // Store-receipt photo quick-restock scan requests (the app's
 // "Receipt scans" area). The receipt photo itself lives in
 // ctx.blobs under image_blob_key (the MIME type is kept here so
@@ -720,6 +1090,13 @@ export const receiptScans = sqliteTable("receipt_scans", {
   // Per-line prices ride in lines_json (each entry's optional
   // price, dollars) — no column needed for those.
   total: real("total"),
+  // The store the receipt is from and the receipt's own date
+  // (yyyy-mm-dd), as read off the photo (Beta 0.27); null when
+  // the read couldn't make them out or the scan was read before
+  // they were captured — the Receipt log record falls back to
+  // the scan's note and send date for those.
+  store: text("store"),
+  receiptDate: text("receipt_date"),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -735,6 +1112,47 @@ export const receiptScans = sqliteTable("receipt_scans", {
   // Attribution (audit #5, Primary vs Connected): the role that
   // confirmed this scan; null reads as "primary".
   actor: text("actor", { enum: ["primary", "connected"] }),
+  // Amount-only logging (Derek, 2026-11-19): 1 when the scan
+  // was completed by "Log amount only" — its total was saved
+  // to the Receipt log (and so counts toward that month's
+  // spending) with NO items added to the inventory. The scan
+  // still completes as "confirmed" and its record is written
+  // by the same recordReceiptLog path as an item confirmation,
+  // so a receipt's total enters the month's spending exactly
+  // once, whichever way it was completed.
+  amountOnly: integer("amount_only").notNull().default(0),
+});
+
+// Receipt log records (Beta 0.27): one durable record per
+// CONFIRMED receipt scan, written automatically by
+// confirmReceiptScan at the moment the scan is confirmed — the
+// in-app counterpart of the Receipt Logs spreadsheet's monthly
+// tabs (date, store, item, qty, price, receipt total), so a new
+// receipt never needs adding to a log by hand. The record is a
+// snapshot of the receipt as confirmed: receipt_date is the
+// receipt's own date (yyyy-mm-dd; the scan's structured date
+// when read, else parsed from its note, else its send date in
+// America/Toronto) and decides which month the record files
+// under; lines_json is an array of { name, receiptText,
+// quantity, price } — name the matched HIT List item name, or
+// the printed receipt text for a line that matched nothing.
+// image_blob_key points at the scan's saved receipt photo (the
+// photo itself stays in ctx.blobs under the scan's key). A
+// later totals re-read refreshes the record's total / prices /
+// store / date from the scan; undoing the scan's stock does NOT
+// remove the record — the receipt still happened, exactly as a
+// line stays in the spreadsheet's log.
+export const receiptRecords = sqliteTable("receipt_records", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  receiptScanId: integer("receipt_scan_id").notNull().unique(),
+  receiptDate: text("receipt_date").notNull(),
+  store: text("store"),
+  total: real("total"),
+  linesJson: text("lines_json").notNull(),
+  imageBlobKey: text("image_blob_key"),
+  recordedAt: integer("recorded_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
 });
 
 // Recipe needs (ingredient coverage) additions:
@@ -956,18 +1374,24 @@ export const bitBusiness = sqliteTable("bit_business", {
   }),
   posSkuCacheJson: text("pos_sku_cache_json"),
   posConnectedAt: integer("pos_connected_at", { mode: "timestamp_ms" }),
-  // Requisition workflow (Alpha 0.71): uses_requisition gates the
-  // whole requisition flow — set from the setup wizard when the
-  // business orders by requisition; every other business keeps the
-  // Order Email tab exactly as before. division and preparer_name
-  // are the requisition form's header fields, stored on the
-  // business and editable from the Requisition tab; both start
-  // blank until the user sets them.
+  // Quartermaster requisition workflow (Alpha 0.71, TFS SOG F-SUPP
+  // "Supplies and Ordering"): uses_requisition gates the whole
+  // requisition flow — set for TFS station 226 only; every other
+  // business keeps the Order Email tab exactly as before. division
+  // and duty_officer_name are the requisition form's header fields,
+  // stored on the business and editable from the Requisition tab;
+  // both start blank until the user sets them.
   usesRequisition: integer("uses_requisition").notNull().default(0),
   division: text("division"),
-  preparerName: text("preparer_name"),
+  dutyOfficerName: text("duty_officer_name"),
+  // Remembered Duty Officer names (Derek's request): every D.O.
+  // name recorded for this business is kept in this JSON list so
+  // the D.O. name fields can offer a dropdown of the names
+  // already used — per business / hall.
+  dutyOfficerNamesJson: text("duty_officer_names_json"),
   // Approver separation (Beta 0.06, audit #15): the requisition's
-  // approver is recorded separately from the preparer who prepared
+  // approver is the District Chief (the form's DC name/signature
+  // line), recorded separately from the Duty Officer who prepared
   // it — the two names must differ, and no requisition can be
   // marked sent until an approver is recorded. The recorded-at
   // stamps say when each name was last recorded (set when the
@@ -976,7 +1400,7 @@ export const bitBusiness = sqliteTable("bit_business", {
   approverRecordedAt: integer("approver_recorded_at", {
     mode: "timestamp_ms",
   }),
-  preparerRecordedAt: integer("preparer_recorded_at", {
+  dutyOfficerRecordedAt: integer("duty_officer_recorded_at", {
     mode: "timestamp_ms",
   }),
   // Setup questionnaire team size (Alpha 0.90): the band picked on
@@ -984,6 +1408,28 @@ export const bitBusiness = sqliteTable("bit_business", {
   // 50") or a custom entry typed through Other. Null for businesses
   // set up before the step existed.
   teamSize: text("team_size"),
+  // Shift rotation (Derek, 2026-11-19): the business's platoon
+  // rotation as entered in the setup questionnaire's rotation
+  // step and edited in the business's Settings Specifics — a
+  // JSON object { anchorDate: "YYYY-MM-DD", pattern: ["A", …] }:
+  // pattern[0] is the shift on duty on the anchor date and the
+  // pattern then repeats every pattern.length days, so the
+  // shift on duty on any date can be worked out. Null until a
+  // rotation is entered. The Inventory Checks calendar reads it
+  // to colour each recommended requisition day with the shift
+  // working that day.
+  shiftRotationJson: text("shift_rotation_json"),
+  // Uploaded SOG (Derek, 2026-11-19): the business's standard
+  // operating guideline document, uploaded from the business's
+  // Settings Specifics so the crew can follow it — the file's
+  // bytes live in ctx.blobs under sog_blob_key; the name, type
+  // and upload stamp are kept here. The Inventory Checks
+  // calendar's SOG link opens this document when one is on
+  // file. All null = no SOG uploaded.
+  sogName: text("sog_name"),
+  sogMimeType: text("sog_mime_type"),
+  sogBlobKey: text("sog_blob_key"),
+  sogUploadedAt: integer("sog_uploaded_at", { mode: "timestamp_ms" }),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -996,11 +1442,18 @@ export const bitBusiness = sqliteTable("bit_business", {
 export const bitRequisitions = sqliteTable("bit_requisitions", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   businessId: integer("business_id").notNull().default(1),
-  // Business code-YY-MM-DD, e.g. B2-26-11-14.
+  // Fire Station-YY-MM-DD, e.g. 226-26-11-14.
   reqNo: text("req_no").notNull(),
   status: text("status", { enum: ["outstanding", "closed"] })
     .notNull()
     .default("outstanding"),
+  // The shift (platoon) that ran the inventory check this
+  // requisition was finished from — the Checks tab's Shift
+  // selector letter (A–D), recorded at send time so the
+  // Requisitions tab can file the requisition under its
+  // shift's folder and label which shift saved it. Null on
+  // requisitions sent before the shift was recorded.
+  shift: text("shift"),
   // Who prepared / approved this requisition, snapshotted from
   // the business's header fields at send time (Beta 0.06, audit
   // #15) so the state — Prepared by → Approved by → Sent — stays
@@ -1012,7 +1465,7 @@ export const bitRequisitions = sqliteTable("bit_requisitions", {
   approvedAt: integer("approved_at", { mode: "timestamp_ms" }),
   sentAt: integer("sent_at", { mode: "timestamp_ms" }).notNull(),
   closedAt: integer("closed_at", { mode: "timestamp_ms" }),
-  // The approved filled requisition form (PDF), saved when the form is
+  // The approved filled REQ form (PDF), saved when the form is
   // approved from the review pop-up that opens the moment an
   // inventory check finishes: the exact bytes the reviewer
   // approved, kept as base64 so the Requisition tab's Download
@@ -1022,6 +1475,19 @@ export const bitRequisitions = sqliteTable("bit_requisitions", {
   formPdfBase64: text("form_pdf_base64"),
   formPageCount: integer("form_page_count"),
   formSavedAt: integer("form_saved_at", { mode: "timestamp_ms" }),
+  // The review pop-up's fill-out, retained on the requisition
+  // when its form is approved (Derek, 2026-11-19): the
+  // Division, the typed D.O. initials, the Notes and the
+  // typed Filled by initials exactly as reviewed, so editing
+  // that requisition later reopens the review stage
+  // auto-populated with them instead of blank. (The D.O. name
+  // rides in preparedBy, as before.) Null on requisitions
+  // sent before the retention existed or by the older send
+  // path.
+  formDivision: text("form_division"),
+  formDoInitials: text("form_do_initials"),
+  formNotes: text("form_notes"),
+  formFilledByInitials: text("form_filled_by_initials"),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -1030,7 +1496,7 @@ export const bitRequisitions = sqliteTable("bit_requisitions", {
 // One line of a sent requisition. item_id links back to the
 // tracked inventory item when the line came from stock (null for
 // catalogue lines ordered straight onto the requisition). status
-// is the delivery check-off: "pending" until the preparer checks
+// is the SOG check-off: "pending" until the Duty Officer checks
 // the delivery, then "received" (qty_received applied to stock) or
 // "not_received". A not-received line is NEVER back-ordered: it
 // resurfaces on the next requisition build badged "Resubmitted"
@@ -1072,9 +1538,13 @@ export const bitRequisitionLines = sqliteTable("bit_requisition_lines", {
     .$defaultFn(() => new Date()),
 });
 
-// Catalogue reference entries (Alpha 0.71): a supplier catalogue's
-// items (description + item number), seeded by the seed action.
-// These rows are kept on file as the original reference list and
+// Quartermaster catalogue reference entries (Alpha 0.71): for TFS,
+// the OfficiallyDressed "SHORELINE" PPE catalogue items 125–208
+// (description + Material # = the catalogue number), seeded by the
+// seed action. Since Alpha 0.72 the catalogue items are regular
+// tracked inventory (bit_items, category "Quartermaster
+// catalogue", converted by convertBitTfsCatalogueToInventory);
+// these rows are kept on file as the original reference list and
 // for any draft extras that still point at them.
 export const bitCatalogue = sqliteTable(
   "bit_catalogue",
@@ -1135,6 +1605,15 @@ export const bitItems = sqliteTable(
   onHand: real("on_hand").notNull().default(0),
   unit: text("unit").notNull().default("units"),
   par: integer("par").notNull().default(0),
+  // Amount needed for the order (Beta 0.24): requisition
+  // businesses (TFS) don't work to pars — on a check the crew
+  // walks the storage areas and enters how many of an item to
+  // order, and that amount is kept here as the item's standing
+  // entry on the order list. The requisition draft is built
+  // from these amounts; sending / approving a requisition
+  // clears the amounts it carried. Always 0 for businesses
+  // that count against pars.
+  neededQty: integer("needed_qty").notNull().default(0),
   packSize: integer("pack_size").notNull().default(1),
   supplier: text("supplier"),
   sku: text("sku"),
@@ -1145,6 +1624,20 @@ export const bitItems = sqliteTable(
   // as before.
   expiryDate: text("expiry_date"),
   tagsJson: text("tags_json").notNull().default("[]"),
+  // Manifest model (Beta 0.16): a business's items split into the
+  // ACTIVE LIST (on_list = 1 — the items its category sections in
+  // Inventory Checks, the Inventory tab lists, the order /
+  // requisition builders and the weekly cycle count work from)
+  // and the MANIFEST (on_list = 0 — the full searchable catalogue:
+  // the supplied TFS manifest and every imported manifest's items
+  // wait here, out of the category sections, until the user picks
+  // one from a search, which puts it on the list, stars it, and
+  // asks for its par). Manually added items, starter-pack items
+  // and POS items are on the list; manifest imports land in the
+  // manifest. starred = 1 marks an item the user picked from a
+  // search — starred items sort first in manifest search results.
+  onList: integer("on_list").notNull().default(1),
+  starred: integer("starred").notNull().default(0),
   sortOrder: integer("sort_order").notNull().default(0),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
@@ -1249,9 +1742,12 @@ export const bitItemSnapshots = sqliteTable("bit_item_snapshots", {
 // Dated stock-in / adjustment events (Alpha 0.79): one row each
 // time an item's on-hand changes OUTSIDE a finished check — a
 // requisition Received check-off ("requisition_received") or an
-// Inventory-tab count change ("manual_count") — so usage between
-// checks can be computed as previous count + receipts − current
-// count. `delta` is the signed change applied to on-hand.
+// Inventory-tab count change ("manual_count", or "voice_count"
+// when the change was a voice update the user confirmed — the
+// Recent changes list labels the two "Manual entry" / "Voice
+// entry") — so usage between checks can be computed as previous
+// count + receipts − current count. `delta` is the signed
+// change applied to on-hand.
 export const bitStockEvents = sqliteTable("bit_stock_events", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   businessId: integer("business_id").notNull().default(1),
@@ -1259,7 +1755,7 @@ export const bitStockEvents = sqliteTable("bit_stock_events", {
   itemName: text("item_name").notNull(),
   delta: real("delta").notNull(),
   source: text("source", {
-    enum: ["requisition_received", "manual_count"],
+    enum: ["requisition_received", "manual_count", "voice_count"],
   }).notNull(),
   // Undo coverage (Beta 0.01 batch, audit #5): an undone event's
   // stock change has been reversed (a manual count from the
@@ -1294,6 +1790,105 @@ export const bitManifestImports = sqliteTable("bit_manifest_imports", {
   // confirmed this import; null reads as "primary".
   actor: text("actor", { enum: ["primary", "connected"] }),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// Saved manifest files (Beta 0.16): every manifest uploaded to
+// the app is kept as its own file in the app's own file storage
+// — one row per file, listed in the Inventory tab's Saved
+// manifests library. (Beta 0.17: when the business has connected
+// its own Google Drive — bit_drive_connections below — each
+// saved file is ALSO backed up there as a new Drive file; the
+// drive_* columns record that backup. The app's storage stays
+// the copy searches and downloads read.) kind "file" is
+// an uploaded CSV / TSV / text manifest (its text is kept in
+// content_text so the exact file can be downloaded again —
+// ctx.blobs has no byte-read, the same reason requisition forms
+// keep their PDF in-row); kind "photo" is a manifest photo (its
+// bytes are the scan's blob, blob_key mirrors the scan's image
+// key, scan_id links the scan); kind "builtin" is a manifest
+// that shipped with the app (the TFS Station 226 catalogue —
+// content_text holds its bundled export). Searches read the
+// manifest ITEMS (bit_items with on_list = 0) these files
+// produced; this table is the file record of where they came
+// from.
+export const bitManifestFiles = sqliteTable("bit_manifest_files", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  businessId: integer("business_id").notNull(),
+  name: text("name").notNull(),
+  kind: text("kind", { enum: ["file", "photo", "builtin"] })
+    .notNull()
+    .default("file"),
+  itemCount: integer("item_count").notNull().default(0),
+  contentText: text("content_text"),
+  blobKey: text("blob_key"),
+  mimeType: text("mime_type"),
+  scanId: integer("scan_id"),
+  // Google Drive backup (Beta 0.17): the id and view link of the
+  // backup copy in the business's connected Drive, when it was
+  // backed up, and the last backup failure for this file (null
+  // when the last attempt succeeded or none was made). A failed
+  // backup never affects the copy kept here.
+  driveFileId: text("drive_file_id"),
+  driveUrl: text("drive_url"),
+  driveBackedUpAt: integer("drive_backed_up_at", {
+    mode: "timestamp_ms",
+  }),
+  driveError: text("drive_error"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// Cloud backup connections (Beta 0.17 as Google Drive only;
+// Beta 0.18 generalized to the cloud providers the app can
+// reach): ONE connection per business, saved from the setup
+// wizard's Cloud step or the Inventory tab's Connect Cloud
+// panel. Bring-your-own: each business connects its OWN cloud
+// account with its OWN credentials — nothing is shared between
+// businesses. The credential columns are provider-shaped:
+//  - OAuth providers (google / dropbox / onedrive / box):
+//    client_id / client_secret are the owner's own OAuth client,
+//    refresh_token is the refresh token minted for that client.
+//  - webdav (Nextcloud, ownCloud, a NAS…): client_id is the
+//    username, client_secret the password or app password,
+//    refresh_token is empty; config_json holds { url } — the
+//    server's base address.
+//  - s3 (Amazon S3 or an S3-compatible store): client_id is the
+//    access key id, client_secret the secret access key,
+//    refresh_token is empty; config_json holds
+//    { bucket, region, endpoint } (endpoint null = Amazon).
+// folder_name is the backup folder / path / key prefix inside
+// the cloud; folder_id is its provider-side id where the
+// provider has one (Google, Box). Secrets are stored server-side
+// only and NEVER returned by getBitState (it reports the
+// provider, the connected account's label, the folder name and
+// when it was connected). account_email holds that account
+// label (an email where the provider reports one; the bucket or
+// server host otherwise). Deleting the row disconnects.
+export const bitDriveConnections = sqliteTable("bit_drive_connections", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  businessId: integer("business_id").notNull().unique(),
+  provider: text("provider", {
+    enum: ["google", "dropbox", "onedrive", "box", "webdav", "s3"],
+  })
+    .notNull()
+    .default("google"),
+  clientId: text("client_id").notNull(),
+  clientSecret: text("client_secret").notNull(),
+  refreshToken: text("refresh_token").notNull(),
+  configJson: text("config_json"),
+  accountEmail: text("account_email"),
+  folderId: text("folder_id"),
+  folderName: text("folder_name")
+    .notNull()
+    .default("HitBit manifest backups"),
+  lastError: text("last_error"),
+  connectedAt: integer("connected_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
 });
@@ -1478,4 +2073,219 @@ export const recipeNeedChecks = sqliteTable("recipe_need_checks", {
   checkedAt: integer("checked_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
+});
+
+// Whole-app backups (Beta 0.29, HIT To Do item 15 — "Backups and
+// safeguards", slice 1): one row per saved backup of the ENTIRE
+// app database (both sides — HIT lists/planner and every BIT
+// business), taken from the Backups & safeguards page in Settings.
+// `payload` is the backup file itself as JSON text: every app
+// table's rows, keyed by table name, in raw stored form so a
+// restore round-trips exactly. `kind` is "manual" for a backup
+// the user asked for, or "safety" for the automatic snapshot the
+// restore path takes of the CURRENT data immediately before it
+// replaces anything — a restore can therefore always be undone
+// by restoring its safety snapshot. `summary` is JSON counts
+// (per-table row counts + headline figures) computed at creation
+// and re-verified against the live tables after a restore.
+// Receipt / manifest / requisition photos live in blob storage,
+// not the database; their rows (and blob keys) are backed up
+// here, the photo bytes stay in the app's own file storage.
+// Recipe Generator library rotation (Derek, 2026-11-25): one row
+// per recipe TheMealDB library search has ever suggested, keyed by
+// the library's own meal id. `suggested_round` is the search round
+// (each search stamps one past the highest round stamped so far)
+// in which the recipe was most recently shown as a suggestion;
+// `acted_round`
+// is the round in which the user last USED one of its suggestions
+// (opened it in full) or SAVED it to the Meal List — 0 when neither
+// has ever happened. A recipe whose latest suggestion round is
+// newer than its last acted round was passed over, so the next
+// search sorts it behind recipes never suggested (or acted on
+// since) — the end of the line — while matched-item count stays
+// the ranking within each group. RETIRED the same day by the
+// reserve-library rework: suggestion ordering went random, then
+// the reserve model (library_recipe_reserve below) replaced the
+// search outright. The table and its rows stay in place,
+// untouched, as history; nothing reads or writes it any more.
+export const libraryRecipeRotation = sqliteTable(
+  "library_recipe_rotation",
+  {
+    recipeId: text("recipe_id").primaryKey(),
+    suggestedRound: integer("suggested_round").notNull().default(0),
+    actedRound: integer("acted_round").notNull().default(0),
+  },
+);
+
+// Recipe Generator reserve library (Derek, 2026-11-25): the
+// mini library the generator serves from. One row per recipe
+// held in reserve for ONE pool — a pool is a (meal type ×
+// protein option) pair, plus a vegetarian pool per meal type
+// (protein_key "__vegetarian__"). Each pool holds 5 recipes:
+// built automatically for every food protein option in the
+// user's inventory (ensureRecipeReserves) and topped back up
+// to 5 whenever it drops below (a pick, a second denial, or a
+// newly added protein). `term` is the TheMealDB ingredient the
+// pool's recipes were found under (a protein's own name, or a
+// protein keyword inside it when the name itself lists
+// nothing). `denies` counts the times this recipe was served
+// from this pool and NOT picked: at 2 the row is deleted, the
+// recipe is recorded in library_recipe_exclusions, and the
+// pool tops up with a fresh recipe. `last_served_at` drives
+// the round-robin serve order (never-served first, then
+// longest-ago) — a passed recipe goes to the back of the
+// rotation for one more round. Rows are written only by the
+// reserve actions in actions.ts (ensure / serve / pick).
+export const libraryRecipeReserve = sqliteTable(
+  "library_recipe_reserve",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    mealType: text("meal_type").notNull(),
+    proteinKey: text("protein_key").notNull(),
+    proteinName: text("protein_name").notNull(),
+    term: text("term").notNull(),
+    recipeId: text("recipe_id").notNull(),
+    recipeName: text("recipe_name").notNull(),
+    thumb: text("thumb"),
+    // Web-sourced reserve rows only (the Ground Bison web
+    // reserve, Derek 2026-11-26): the source page the recipe is
+    // read from when served, and the site's name for the source
+    // link. Null on TheMealDB rows, whose details come from the
+    // library by recipeId instead.
+    sourceUrl: text("source_url"),
+    sourceSite: text("source_site"),
+    denies: integer("denies").notNull().default(0),
+    lastServedAt: integer("last_served_at", { mode: "timestamp_ms" }),
+    createdAt: integer("created_at", { mode: "timestamp_ms" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+  (t) => [
+    uniqueIndex("library_recipe_reserve_pool_idx").on(
+      t.mealType,
+      t.proteinKey,
+      t.recipeId,
+    ),
+  ],
+);
+
+// Library recipes removed from the generator for good (Derek,
+// 2026-11-25): one row per TheMealDB recipe id that must never
+// be suggested, served, or held in reserve again — reason
+// "saved" when the user picked it onto the Meal List, "denied"
+// when it was served and passed over twice. Written by
+// pickReserveRecipe and serveReserveRecipe (the second-denial
+// path); read by the exclusion loader alongside the saved
+// meals' own library ids and names.
+export const libraryRecipeExclusions = sqliteTable(
+  "library_recipe_exclusions",
+  {
+    recipeId: text("recipe_id").primaryKey(),
+    recipeName: text("recipe_name").notNull(),
+    reason: text("reason", { enum: ["saved", "denied"] }).notNull(),
+    createdAt: integer("created_at", { mode: "timestamp_ms" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+);
+
+// Recipe Swipe web searches (Derek, 2026-11-27): the swipe
+// deck's third search tier. When the reserve pool and the wider
+// TheMealDB search both come up empty for the picked proteins,
+// startSwipeWebSearch opens one of these rows and a background
+// agent task searches the wider web for "recipe" + the protein
+// names, handing whatever recipes it finds — however unusual —
+// back through saveSwipeWebResults, one swipe_web_recipes row
+// each. A row is reused while an identical protein set has a
+// search pending, or one that finished within the last hour.
+export const swipeWebSearches = sqliteTable("swipe_web_searches", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  // The picked proteins as a JSON array of display names.
+  proteinsJson: text("proteins_json").notNull(),
+  // The questionnaire's limitation choices for this search, as
+  // JSON { foodRestriction, allergies } — honoured when the
+  // results are read back, exactly as the other tiers honour
+  // them.
+  prefsJson: text("prefs_json").notNull().default("{}"),
+  // "pending" | "done" | "failed"
+  status: text("status").notNull().default("pending"),
+  note: text("note"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  resolvedAt: integer("resolved_at", { mode: "timestamp_ms" }),
+});
+
+// One recipe found by a swipe web search: its name, where it
+// lives (the exact page URL and the site's name), its photo
+// copied into the app's own blob storage when one could be
+// fetched (image_blob_key; null renders without a photo — never
+// a remote URL), and its ingredients / method exactly as the
+// reader task extracted them from the page.
+export const swipeWebRecipes = sqliteTable("swipe_web_recipes", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  searchId: integer("search_id").notNull(),
+  name: text("name").notNull(),
+  sourceUrl: text("source_url").notNull(),
+  sourceSite: text("source_site").notNull(),
+  imageBlobKey: text("image_blob_key"),
+  // JSON array of { name, quantity, unit }.
+  ingredientsJson: text("ingredients_json").notNull().default("[]"),
+  // JSON array of step strings, in order.
+  stepsJson: text("steps_json").notNull().default("[]"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+/**
+ * Idempotency ledger for the offline counting outbox: when a
+ * count action (applyStockUpdate, adjustStock, recordStocktake,
+ * setBitItemCount, finishBitRound) arrives carrying a clientOpId,
+ * its response is stored here under that id. A replay of the same
+ * op id (the device re-sending an action whose first response it
+ * never saw) returns the stored response instead of applying the
+ * count a second time, so outbox replay is exactly-once.
+ */
+export const clientOps = sqliteTable("client_ops", {
+  opId: text("op_id").primaryKey(),
+  action: text("action").notNull(),
+  responseJson: text("response_json").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+export const appBackups = sqliteTable("app_backups", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  label: text("label").notNull(),
+  kind: text("kind", { enum: ["manual", "safety"] })
+    .notNull()
+    .default("manual"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  payload: text("payload").notNull(),
+  summary: text("summary").notNull().default("{}"),
+  byteSize: integer("byte_size").notNull().default(0),
+  // Cloud copy (2026-11-28): when a cloud is connected in
+  // Settings (Connect → Cloud), that connected cloud is the
+  // app's save path — every backup (manual and safety alike)
+  // is ALSO written there as a new file in the connection's
+  // backup folder, so nobody has to share a file out by hand
+  // and hunt for it afterwards. These columns record that
+  // copy: the provider and account it went to, the provider's
+  // file id / path / key, a view link where the provider gives
+  // one, when it landed — or the failure instead. The app's
+  // own list always keeps the full backup; Download / Share
+  // stays the outside-copy route when no cloud is connected.
+  cloudProvider: text("cloud_provider"),
+  cloudAccount: text("cloud_account"),
+  cloudFileId: text("cloud_file_id"),
+  cloudFileName: text("cloud_file_name"),
+  cloudUrl: text("cloud_url"),
+  cloudBackedUpAt: integer("cloud_backed_up_at", {
+    mode: "timestamp_ms",
+  }),
+  cloudError: text("cloud_error"),
 });

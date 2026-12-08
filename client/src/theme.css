@@ -3,17 +3,21 @@
    other rule is a build error, and it is reported against a line number in the
    expanded Tailwind output, far past the end of this file, so the message
    cannot point you at the mistake. */
-@import url('https://fonts.googleapis.com/css2?family=Great+Vibes&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Great+Vibes&family=Manrope:wght@500;600;700;800&display=swap');
 @import "tailwindcss";
 @import "tailwindcss-safe-area";
 
 @theme {
   /* Scheme D text floor: the smallest named text size is ~13px.
-     Explicitly-sized elements (the 10.4px Savings/Source
+     Derek's explicitly-sized elements (the Savings/Source
      toggles, the half-size Week-view meal choices, the 20px group
-     titles, the Sales by Store header, the Membership Alternatives
-     shrink-to-fit steps) set their own pixel sizes and are not
-     affected by this token. */
+     titles, the 15px Sales by Store header title) set their own
+     pixel sizes and are not affected by this token. The
+     shrink-to-fit scales — the Sales by Store store rows, the
+     count-banner titles, the Membership Alternatives formal-name
+     headings — step down only to this same 13px floor, never
+     below it (audit fix, 2026-11-26), as do the Updated stamp
+     and the status bell's timestamps. */
   --text-xs: 13px;
   --text-xs--line-height: 18px;
   --text-sm: 14px;
@@ -35,20 +39,35 @@
 }
 
 /* Scheme D — "Calm High-Contrast" (Alpha 0.55): legibility-first.
-   Near-white background, deep ink text, stronger borders, household
-   accent deep green, business accent blue (in .bit-scope below).
-   ONE colour breakdown serves both sides: the household scheme is
-   the baseline and the business side replicates the same palette
-   roles — status colours included — with blue in place of green.
-   Every token has a dark-mode counterpart. */
+   Deep ink text, stronger borders, household accent deep green,
+   business accent blue (in .bit-scope below). ONE colour breakdown
+   serves both sides: the household scheme is the baseline and the
+   business side replicates the same palette roles — status colours
+   included — with blue in place of green.
+
+   Day / Night appearance (2026-11-22): the app no longer follows
+   the device colour scheme. The base `:root` palette below is DAY
+   mode — the regular look, a soft beige background with warm ivory
+   surfaces and the same deep-ink text, so everything stays
+   legible. NIGHT mode is the app's previous dark palette, kept
+   exactly as it was and declared under `[data-theme="night"]`
+   further down (with its .bit-scope counterpart). The choice is
+   PER SIDE (themeMode.ts): each side's Accessibility / Appearance
+   tab carries its own toggle, each side's root element carries
+   data-theme="night" while that side is in Night mode, and each
+   choice is remembered separately. With no stamp, Day mode. */
 :root {
-  color-scheme: light dark;
-  --bg: #fafaf7;
-  --surface: #ffffff;
-  --surface-alt: #efefe9;
-  --text: #14201a;
-  --dim: #46564c;
-  --border: #c9cfc9;
+  color-scheme: light;
+  /* Softer beige (Derek, 2026-11-22): the Day background and
+     its surfaces lightened to a gentler beige; text, dim, and
+     border keep enough depth against the lighter ground that
+     everything stays legible. Night mode is untouched. */
+  --bg: #f7efdd;
+  --surface: #fffdf7;
+  --surface-alt: #f0e7d2;
+  --text: #211a10;
+  --dim: #5d5340;
+  --border: #d6c69e;
   --accent: #14532d;
   --accent-text: #ffffff;
   --accent-soft: #dde9dc;
@@ -60,10 +79,29 @@
   --ok-text: #1e4d24;
   --out-bg: #f6d7cb;
   --out-text: #8a2a15;
+  /* Attention window (Meal Planner calendar clash heads-up,
+     Derek, 2026-11-28): orange, matching the passive calendar
+     "!" mark's #e86a17 — border in that orange, a soft orange
+     fill, and a deep orange heading tone readable on it. */
+  --attn-border: #e86a17;
+  --attn-bg: #fbe3c8;
+  --attn-text: #8a4a08;
   --unknown-bg: #e7e7de;
   --unknown-text: #52503f;
   --heart: #b92c44;
   --heart-text: #ffffff;
+  /* SALE pill (Shopping List price lines): a vivid sale yellow
+     with deep-brown text, declared as tokens (audit fix,
+     2026-11-26) so the pill is defined in ONE place and can
+     adapt per mode instead of carrying hard-coded hex in the
+     row markup. */
+  --sale-bg: #ffd21f;
+  --sale-text: #3d2e00;
+  /* Popup shadow (the ⓘ info boxes, the status bell popup):
+     one token for every small pop-over's drop shadow, so Day
+     and Night each carry the depth that reads on their
+     surfaces (audit fix, 2026-11-26). */
+  --popup-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
   --radius: 12px;
   --space-surface: var(--surface);
   --space-surface-alt: var(--surface-alt);
@@ -110,8 +148,12 @@
   --scene-shadow: rgba(20, 40, 25, 0.18);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
+/* NIGHT mode: the app's previous dark palette, unchanged. The
+   stamp sits on whichever element roots a Night-mode side — a
+   side's own root element, or <html> mirroring the open side —
+   so the tokens below skin exactly that subtree (themeMode.ts). */
+[data-theme="night"] {
+    color-scheme: dark;
     --bg: #111511;
     --surface: #1c211c;
     --surface-alt: #272c26;
@@ -129,10 +171,19 @@
     --ok-text: #abdcb0;
     --out-bg: #4c2b1f;
     --out-text: #f2b394;
+    --attn-border: #e86a17;
+    --attn-bg: #4a2e12;
+    --attn-text: #f7bc7d;
     --unknown-bg: #2f2e25;
     --unknown-text: #c0bda6;
     --heart: #e0607a;
     --heart-text: #ffffff;
+    /* SALE pill and popup shadow, Night values: the sale
+       yellow stays the same vivid marker; the pop-over shadow
+       deepens so the boxes still lift off the dark surfaces. */
+    --sale-bg: #ffd21f;
+    --sale-text: #3d2e00;
+    --popup-shadow: 0 6px 20px rgba(0, 0, 0, 0.55);
 
     --cat-1-bg: hsl(140 24% 21%);
     --cat-1-fg: hsl(140 42% 79%);
@@ -161,7 +212,6 @@
     --scene-roof: #9a5638;
     --scene-road: #454b53;
     --scene-shadow: rgba(0, 0, 0, 0.35);
-  }
 }
 
 /* BIT (Business Inventory Tracker) side: Scheme D replicated in
@@ -172,6 +222,31 @@
 .bit-scope {
   --accent: #1e4f8a;
   --accent-soft: #dbe7f5;
+
+  /* Shift colour coding (Inventory Checks): each platoon
+     shift A–D has its own colour pair — a tint background
+     (-bg) and a readable text colour on it (-fg) — used in
+     the Checks Shift selector, the Requisitions shift
+     picker, and the Checks calendar, where a day a
+     requisition was sent on highlights in the colour of the
+     shift that sent it. The letter always accompanies the
+     colour, so colour is never the only signal. The mapping
+     is the verified TPFFA platoon colours (Derek, 2026-11-22):
+     A red, B GREY, C blue, D yellow — every surface reads
+     these tokens through shiftColorVars (the calendar day
+     borders, the legend swatches under the calendar, the
+     Requisitions shift folders), so they all agree by
+     construction. B was green here until 2026-11-22 — the
+     legend (and every other B marking) showed green where
+     the platoon colour is grey. */
+  --shift-a-bg: hsl(8 45% 88%);
+  --shift-a-fg: hsl(8 55% 30%);
+  --shift-b-bg: hsl(0 0% 86%);
+  --shift-b-fg: hsl(0 0% 30%);
+  --shift-c-bg: hsl(212 45% 87%);
+  --shift-c-fg: hsl(215 55% 30%);
+  --shift-d-bg: hsl(42 55% 85%);
+  --shift-d-fg: hsl(38 65% 27%);
 
   /* The unified category palette, hue-shifted into the blue
      family: same slot count, same tint/text/dot structure and
@@ -195,11 +270,25 @@
   --cat-6-fg: hsl(218 45% 29%);
   --cat-6-dot: hsl(218 30% 50%);
 }
-@media (prefers-color-scheme: dark) {
-  .bit-scope {
+/* BIT side, NIGHT mode: the same dark overrides as before, now
+   keyed to the data-theme stamp instead of the device scheme.
+   The stamp may sit on an ancestor of the BIT root (the <html>
+   mirror while BIT is open) or on the .bit-scope root itself
+   (the doorway snapshot), so both shapes are covered. */
+[data-theme="night"] .bit-scope,
+.bit-scope[data-theme="night"] {
     --accent: #93bde9;
     --accent-text: #0d2036;
     --accent-soft: #1d3049;
+
+    --shift-a-bg: hsl(8 32% 22%);
+    --shift-a-fg: hsl(8 60% 78%);
+    --shift-b-bg: hsl(0 0% 21%);
+    --shift-b-fg: hsl(0 0% 78%);
+    --shift-c-bg: hsl(215 32% 22%);
+    --shift-c-fg: hsl(215 55% 79%);
+    --shift-d-bg: hsl(42 30% 20%);
+    --shift-d-fg: hsl(42 60% 76%);
 
     --cat-1-bg: hsl(212 32% 22%);
     --cat-1-fg: hsl(212 55% 80%);
@@ -219,50 +308,453 @@
     --cat-6-bg: hsl(218 28% 22%);
     --cat-6-fg: hsl(218 45% 80%);
     --cat-6-dot: hsl(218 32% 60%);
-  }
 }
 
-/* Phone tap targets: at least 32px tall. */
+/* Bakar Sneaker BIT skin (Derek, 2026-11-27 — replacing the
+   reverted Tickety trial at his direction): the "Sneaker
+   Inventory and Profit Tracking App UI — Dark Mode
+   Dashboard" (Bakar, Dribbble) implemented into the BIT
+   side with the TEMPLATE leading: BIT's screens are
+   reshaped to the template's structure — a dashboard header
+   of KPI stat cards over every tab, a floating pill tab bar
+   with the active tab in a filled teal circle-pills, and
+   near-black green ground with dark rounded cards, big
+   white numerals and a teal accent throughout — and BIT's
+   existing information (Inventory Checks, Requisitions,
+   Inventory, Analytics; their data, controls and flows) is
+   poured into that structure unchanged in behaviour. The
+   skin is the BIT side's permanent look, not a preview or
+   toggle: the BIT root always carries .bit-sneaker. It is
+   a dark template, so the tokens below hold in both of
+   BIT's Day/Night choices (the rules sit after both
+   .bit-scope blocks and outrank them while the class is
+   present). HIT carries none of this. */
+.bit-scope.bit-sneaker {
+  color-scheme: dark;
+  font-family: "Manrope", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --bg: #0a0e0c;
+  --surface: #141816;
+  --surface-alt: #1c211e;
+  --text: #f2f5f1;
+  --dim: #98a29a;
+  --border: #252b27;
+  --accent: #2ec4a6;
+  --accent-text: #052e25;
+  --accent-soft: rgba(46, 196, 166, 0.14);
+  --amber: #f5b84f;
+  --amber-soft: #2e2410;
+  --red: #f2764f;
+  --red-soft: #331c14;
+  --ok-bg: #123528;
+  --ok-text: #5fd9a4;
+  --out-bg: #3a1e13;
+  --out-text: #f59a76;
+  --unknown-bg: #1c211e;
+  --unknown-text: #98a29a;
+  --heart: #e0607a;
+  --heart-text: #ffffff;
+  --sale-bg: #ffd21f;
+  --sale-text: #3d2e00;
+  --popup-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  --radius: 18px;
+
+  /* Platoon shift pairs, dark register. */
+  --shift-a-bg: hsl(8 32% 22%);
+  --shift-a-fg: hsl(8 60% 78%);
+  --shift-b-bg: hsl(0 0% 21%);
+  --shift-b-fg: hsl(0 0% 78%);
+  --shift-c-bg: hsl(215 32% 22%);
+  --shift-c-fg: hsl(215 55% 79%);
+  --shift-d-bg: hsl(42 30% 20%);
+  --shift-d-fg: hsl(42 60% 76%);
+
+  /* Category slots in the template's dark register: teal
+     family first, then the chart-legend hues (orange,
+     blue, yellow) the template's statistics card uses. */
+  --cat-1-bg: hsl(168 30% 18%);
+  --cat-1-fg: hsl(168 55% 76%);
+  --cat-1-dot: hsl(168 45% 52%);
+  --cat-2-bg: hsl(28 32% 19%);
+  --cat-2-fg: hsl(30 70% 76%);
+  --cat-2-dot: hsl(30 60% 55%);
+  --cat-3-bg: hsl(212 30% 20%);
+  --cat-3-fg: hsl(212 60% 79%);
+  --cat-3-dot: hsl(212 45% 58%);
+  --cat-4-bg: hsl(45 30% 18%);
+  --cat-4-fg: hsl(45 65% 74%);
+  --cat-4-dot: hsl(45 55% 52%);
+  --cat-5-bg: hsl(150 26% 18%);
+  --cat-5-fg: hsl(150 45% 76%);
+  --cat-5-dot: hsl(150 35% 54%);
+  --cat-6-bg: hsl(190 26% 19%);
+  --cat-6-fg: hsl(190 48% 77%);
+  --cat-6-dot: hsl(190 38% 55%);
+}
+
+/* SM Rubel HIT skin (Derek, 2026-11-27 — implemented over
+   the whole HIT side after he approved the preview in the
+   hit-task-dashboard-previews artifact): the "Task Management
+   App — Productivity Dashboard & Daily Planner" look as the
+   HIT side's permanent palette — warm off-white ground, white
+   cards, near-black ink and primary buttons, a lime accent,
+   soft pastel category tints, Manrope type. It is NOT a
+   preview or a toggle: the HIT root (App.tsx) and the HIT
+   doorway snapshot always carry .hit-rubel, and every HIT tab
+   — Dashboard (the new first tab, HitDashboard.tsx),
+   Meal Planner, Shopping List, HIT List — renders through
+   these tokens. Layout, controls, order, behaviour and data
+   on the existing tabs are unchanged; where the template and
+   the app disagreed, the app won. The values are the preview
+   artifact's own (:root there), mapped onto the app's
+   semantic tokens: black primary -> --accent, lime ->
+   --sale-bg and the dashboard's --dash-lime family, the
+   pastel pills -> the status pairs and category slots.
+   Night mode keeps its per-side choice: the
+   [data-theme="night"] restamp below carries the preview's
+   dark palette. BIT carries none of this — its root is
+   .bit-scope only, exactly its pre-Tickety stock self. */
+.hit-rubel {
+  font-family: "Manrope", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --bg: #f3f3f0;
+  --surface: #ffffff;
+  --surface-alt: #f8f8f5;
+  --text: #17191c;
+  --dim: #767c85;
+  --border: #e6e6df;
+  --accent: #17191c;
+  --accent-text: #ffffff;
+  --accent-soft: #f0f7d8;
+  --amber: #7a5410;
+  --amber-soft: #fef3c7;
+  --red: #8a1f1f;
+  --red-soft: #fee2e2;
+  --ok-bg: #f0f7d8;
+  --ok-text: #2e3a12;
+  --out-bg: #fee2e2;
+  --out-text: #8a1f1f;
+  --attn-border: #e86a17;
+  --attn-bg: #ffedd5;
+  --attn-text: #9a3412;
+  --unknown-bg: #ecece8;
+  --unknown-text: #767c85;
+  --sale-bg: #cde86b;
+  --sale-text: #2e3a12;
+  --popup-shadow: 0 10px 28px rgba(20, 22, 26, 0.12);
+  --radius: 16px;
+  /* The dashboard's lime family (HitDashboard.tsx): the
+     template's signature accent, used for the stocked ring,
+     the today marker on the week strip, and Done pills. */
+  --dash-lime: #cde86b;
+  --dash-lime-ink: #2e3a12;
+  --dash-lime-soft: #f0f7d8;
+
+  /* Category slots in the template's pastel tints: lime,
+     sky, peach, pink, amber, warm grey. A category's name
+     in text always accompanies its colour. */
+  --cat-1-bg: #f0f7d8;
+  --cat-1-fg: #2e3a12;
+  --cat-1-dot: #7fa31e;
+  --cat-2-bg: #dce9ff;
+  --cat-2-fg: #24457a;
+  --cat-2-dot: #4a6fa5;
+  --cat-3-bg: #ffe3d3;
+  --cat-3-fg: #7a3b1e;
+  --cat-3-dot: #c97a4a;
+  --cat-4-bg: #fde2ec;
+  --cat-4-fg: #7a2447;
+  --cat-4-dot: #c95a84;
+  --cat-5-bg: #fef3c7;
+  --cat-5-fg: #7a5410;
+  --cat-5-dot: #c9a227;
+  --cat-6-bg: #ecece8;
+  --cat-6-fg: #3e434b;
+  --cat-6-dot: #767c85;
+}
+/* HIT side, NIGHT mode: the preview's dark palette. The
+   stamp may sit on an ancestor of the HIT root (the <html>
+   mirror while HIT is open) or on the .hit-rubel root
+   itself (the doorway snapshot), so both shapes are
+   covered — the same pattern as the BIT Night block. */
+[data-theme="night"] .hit-rubel,
+.hit-rubel[data-theme="night"] {
+    --bg: #101215;
+    --surface: #1b1e23;
+    --surface-alt: #22262c;
+    --text: #f2f3f0;
+    --dim: #9aa0a9;
+    --border: #2c3037;
+    --accent: #f2f3f0;
+    --accent-text: #17191c;
+    --accent-soft: #2a3316;
+    --amber: #fcd34d;
+    --amber-soft: #3a3016;
+    --red: #fca5a5;
+    --red-soft: #3a1f1f;
+    --ok-bg: #2a3316;
+    --ok-text: #cde86b;
+    --out-bg: #3a1f1f;
+    --out-text: #fca5a5;
+    --attn-border: #e86a17;
+    --attn-bg: #431f07;
+    --attn-text: #fdba74;
+    --unknown-bg: #22262c;
+    --unknown-text: #9aa0a9;
+    --sale-bg: #b9d94f;
+    --sale-text: #10130a;
+    --popup-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+    --dash-lime: #b9d94f;
+    --dash-lime-ink: #10130a;
+    --dash-lime-soft: #2a3316;
+
+    --cat-1-bg: #2a3316;
+    --cat-1-fg: #cde86b;
+    --cat-1-dot: #b9d94f;
+    --cat-2-bg: #22334f;
+    --cat-2-fg: #b9d2ff;
+    --cat-2-dot: #7ea6e8;
+    --cat-3-bg: #3a2a21;
+    --cat-3-fg: #ffc9a8;
+    --cat-3-dot: #e89a6a;
+    --cat-4-bg: #3a2230;
+    --cat-4-fg: #ffb9d2;
+    --cat-4-dot: #e87ea6;
+    --cat-5-bg: #3a3016;
+    --cat-5-fg: #fcd34d;
+    --cat-5-dot: #d9b23a;
+    --cat-6-bg: #22262c;
+    --cat-6-fg: #c9cdd3;
+    --cat-6-dot: #9aa0a9;
+}
+
+/* Phone tap targets: the industry-standard 48px minimum
+   (Alpha 0.24 sizing pass, Derek's request). Every tappable
+   control's hit area is at least 48px; the visible icon or text
+   stays its own size — the tappable area grows with padding or
+   an invisible overlay, never by enlarging the glyph. Adjacent
+   hit areas in the item rows keep at least 8px of clear space
+   between them (real layout gaps in the priority rows; see the
+   HIT List and BIT row clusters). */
 @layer base {
   button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
-    min-height: 2rem;
+    min-height: 3rem;
   }
 }
 
-/* Touch-target floor (Beta 0.01, audit #10): standalone controls
-   meet the app's 32px line and controls inside locked one-line
-   rows get at least a 24px (WCAG AA) hit area. Controls that must
-   stay visually small inside those locked rows — the 18×18 ⓘ
-   buttons, the Shopping Savings / Source pills, the reusable
-   Source pill — keep their layout box and grow only their
-   TAPPABLE area, via an invisible ::after overlay. The layout
-   never changes, so one-line row heights and the HIT label-fit
-   measurement are untouched. .hit24 grows an 18px box to 24×24;
-   .hit24y / .hit24y-lg grow a wide-but-short pill's height to
-   24px / 24.5px. */
-.hit24, .hit24y, .hit24y-lg {
+/* Touch-target overlays (Beta 0.01, audit #10; raised to the
+   48px standard in the Alpha 0.24 sizing pass): controls that
+   must stay visually small inside locked one-line rows — the
+   18×18 ⓘ buttons, the Shopping Savings / Source pills, the
+   reusable Source pill — keep their layout box and grow only
+   their TAPPABLE area, via an invisible ::after overlay. The
+   layout never changes, so one-line row heights and the HIT
+   label-fit measurement are untouched. The overlay expands the
+   box to at least 48px in the covered axes and never shrinks a
+   box that is already bigger: each inset is
+   min(0, (100% − 48px) / 2), which is negative (expanding)
+   exactly when that side of the box is under 48px. .hit24 /
+   .hit48 grow both axes to 48px; .hit24y / .hit24y-lg grow
+   only the height, for wide-but-short pills whose horizontal
+   neighbours are close. (The class names keep their audit #10
+   spellings; the sizes they produce are the 48px standard.) */
+.hit24, .hit48, .hit24y, .hit24y-lg {
   position: relative;
 }
-.hit24::after {
+.hit24::after, .hit48::after {
   content: "";
   position: absolute;
-  inset: -3px;
+  left: min(0px, calc((100% - 48px) / 2));
+  right: min(0px, calc((100% - 48px) / 2));
+  top: min(0px, calc((100% - 48px) / 2));
+  bottom: min(0px, calc((100% - 48px) / 2));
 }
-.hit24y::after {
+.hit24y::after, .hit24y-lg::after {
   content: "";
   position: absolute;
   left: 0;
   right: 0;
-  top: -2.5px;
-  bottom: -2.5px;
+  top: min(0px, calc((100% - 48px) / 2));
+  bottom: min(0px, calc((100% - 48px) / 2));
 }
-.hit24y-lg::after {
-  content: "";
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: -4px;
-  bottom: -4px;
+
+/* Item Pars sliding toggle (HitParSettings.tsx): the knob
+   slides between off and on; under prefers-reduced-motion it
+   snaps instead. */
+@media (prefers-reduced-motion: reduce) {
+  .par-toggle-knob {
+    transition: none !important;
+  }
+}
+
+/* Search-results dropdown motion (Derek, 2026-11-19): every
+   search bar's results dropdown — HIT List, BIT Inventory,
+   BIT Inventory Checks, and any added later — opens and
+   closes with the same gentle motion: a soft fade with a
+   slight slide down as it opens, back up as it closes. Quick
+   (160ms in, 140ms out) with plain ease curves — never slow,
+   never bouncy. AnimatedDropdown.tsx applies the classes and
+   keeps the dropdown mounted for the close. Under
+   prefers-reduced-motion there is no animation at all: the
+   dropdowns appear and disappear instantly, as they did
+   before. */
+@keyframes search-dropdown-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.search-dropdown {
+  animation: search-dropdown-in 0.16s ease-out;
+}
+@keyframes search-dropdown-out {
+  from {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+.search-dropdown-out {
+  animation: search-dropdown-out 0.14s ease-in forwards;
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .search-dropdown,
+  .search-dropdown-out {
+    animation: none;
+  }
+}
+
+/* Long-press callout suppression (Beta 0.48, BIT Inventory
+   Checks search row): long-pressing in the search field —
+   e.g. while dictating into it with the device keyboard —
+   must not raise the device's text-selection / copy-paste
+   callout; on iOS that menu is switched by
+   -webkit-touch-callout, which Tailwind's select-none does
+   not cover. (The in-app microphone button this originally
+   also covered was removed in Beta 0.50; the search row
+   keeps the class.) */
+.no-callout {
+  -webkit-touch-callout: none;
+}
+
+/* Info pop-overs (popupHooks.ts ⓘ boxes, Derek's app-wide
+   pop-up rule, 2026-11-25): the small non-modal info boxes are
+   clamped fully on screen by their hook; this cap is the hard
+   backstop — a box can never grow past the visible screen, and
+   if its text ever runs longer than the screen it scrolls
+   inside its own box instead of running off the edge. The
+   modal pop-ups themselves live in TopPopup.tsx
+   (TopPopupShell): top-anchored, one scroll container, pinned
+   to the visual viewport so every button stays reachable with
+   the on-screen keyboard open. */
+.info-popover {
+  max-height: calc(100dvh - 1rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* Barcode scanner looking state (both scanners): while the
+   camera is looking for a barcode pattern anywhere in the
+   view, the guide frame pulses in a vivid orange that stays
+   visible over a live camera feed. The previous looking
+   colour was the muted --amber token at a 2px border — a
+   dark brown in light mode that disappeared against the
+   video on Derek's phone, so the looking state never read
+   as showing at all. The pulse is a plain border/glow
+   animation on the frame element itself (no state or JS
+   involved, so it cannot fail to run when the frame is on
+   screen); under prefers-reduced-motion the frame sits at
+   the steady vivid orange instead. */
+@keyframes scanner-looking-pulse {
+  0%, 100% {
+    border-color: #ff9f0a;
+    box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.35),
+      0 0 0 0 rgba(255, 159, 10, 0);
+  }
+  50% {
+    border-color: #ffb340;
+    box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.35),
+      0 0 18px 2px rgba(255, 159, 10, 0.55);
+  }
+}
+.scanner-looking-frame {
+  border-color: #ff9f0a;
+  animation: scanner-looking-pulse 1.6s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .scanner-looking-frame {
+    animation: none;
+  }
+}
+
+/* Pending-delta chip (HIT List tab): the yellow "+N" badge that
+   pops up beside an item's name when stock is added. Derek's
+   request: after five seconds it fades away. The fade is this
+   pure CSS animation — full opacity held, then a fade across
+   the last stretch of the five seconds while the chip's width
+   collapses so the row's store label gets the space back;
+   `forwards` holds the end state. (The previous build drove
+   the fade from a JS timer + opacity state; Derek reported the
+   number never faded on his phone, so the visual fade no
+   longer depends on that timer — the component still unmounts
+   the chip on a timer afterwards as cleanup.) Under
+   prefers-reduced-motion there is no fade; the chip is simply
+   removed at the five-second mark. */
+@keyframes pending-delta-fade {
+  0%, 82% {
+    opacity: 1;
+    max-width: 4rem;
+    padding-left: 0.375rem;
+    padding-right: 0.375rem;
+  }
+  100% {
+    opacity: 0;
+    max-width: 0;
+    padding-left: 0;
+    padding-right: 0;
+  }
+}
+.pending-delta-chip {
+  overflow: hidden;
+  white-space: nowrap;
+  animation: pending-delta-fade 5s ease-out forwards;
+}
+@media (prefers-reduced-motion: reduce) {
+  .pending-delta-chip {
+    animation: none;
+  }
+}
+
+/* Recipe read progress bar (Meal Planner tab, RecipeReadProgress):
+   while a recipe from a link is being read, the bar's fill eases
+   toward each staged value as the read advances; under
+   prefers-reduced-motion it steps to the new value instead. */
+.recipe-read-fill {
+  transition: width 0.3s ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .recipe-read-fill {
+    transition: none;
+  }
+}
+
+/* Budget wheel (HIT Analytics Budget & payday card): the
+   donut ring's fill sweeps smoothly when the spent share of
+   the budget changes; under prefers-reduced-motion it snaps
+   to the new value instead. */
+.budget-wheel-arc {
+  transition: stroke-dashoffset 0.9s cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  .budget-wheel-arc {
+    transition: none;
+  }
 }
 
 /* Typed-initials signature (BIT Requisition tab): the initials
@@ -409,6 +901,693 @@
   }
 }
 
+/* Walk-through entry (Beta 0.40, LaunchChooser in App.tsx):
+   tapping a chooser card opens its door and walks the view
+   through it. The scene sits in a .scene-zoom frame (overflow
+   hidden, so the zoom stays inside the picture); on entry the
+   scene's frame scales up with its transform-origin on the
+   doorway — the house's front door (50% / 71% of the 320×120
+   scene) or the truck's cargo side door (44% / 53%). Since
+   Beta 0.42 the doorway carries a live snapshot of the side's
+   first screen (.doorway-preview), so the walk-in is into
+   that page itself. No text shows during the transition. The
+   card that wasn't tapped fades back. Under
+   prefers-reduced-motion none of this runs — and the chooser
+   skips the walk entirely in JS, going straight in on the tap.
+
+   Smooth entry (Beta 0.43): the Beta 0.42 walk stalled
+   mid-approach — the doorway snapshot only mounted 350ms
+   after the tap, so a full first-screen render landed on
+   the main thread mid-zoom, and the zoom's own keyframes
+   crawled (scale 1→1.12 over the first 30%) before jumping.
+   The snapshots pre-render, hidden, shortly after the
+   chooser appears, so nothing heavy mounts during the walk,
+   and the approach zoom is ONE continuous motion (a single
+   keyframe pair, steady easing).
+
+   Synchronized finish (Beta 0.44): the approach and the
+   expansion run on one clock. The zoom below runs the
+   whole entry — 2.6s, matching ENTRY_TOTAL_MS in App.tsx —
+   at a steady pace from the tap to the landing, never
+   pausing for a second stage. The snapshot fades in over
+   the opening door and is fully in just as the door
+   finishes opening (~1.15s); at that moment App.tsx takes
+   over with the fill overlay (.entry-fill-overlay), which
+   expands the snapshot out of the doorway while the zoom
+   keeps approaching, its duration trimmed to the time
+   remaining so the expansion and the zoom finish at the
+   same instant. The real side mounts under the full-screen
+   snapshot, which then fades out over it. Total entry:
+   2.6s to the swap, ~3s to clear. */
+.scene-zoom {
+  position: relative;
+  overflow: hidden;
+  border-radius: 10px;
+}
+/* The frame holds the scene and its doorway snapshot together,
+   so the zoom below carries both: the snapshot sits in the
+   doorway opening and grows with the scene as the view walks
+   in. */
+.scene-zoom-frame {
+  position: relative;
+}
+.scene-zoom-house .scene-zoom-frame {
+  animation: scene-zoom-in-house 2.6s cubic-bezier(0.35, 0, 0.25, 1) forwards;
+  transform-origin: 50% 71%;
+  will-change: transform;
+}
+.scene-zoom-truck .scene-zoom-frame {
+  animation: scene-zoom-in-truck 2.6s cubic-bezier(0.35, 0, 0.25, 1) forwards;
+  transform-origin: 44% 53%;
+  will-change: transform;
+}
+/* The approach: one uninterrupted scale from the full scene
+   to close on the doorway — no intermediate keyframes, so the
+   pace never stalls or jumps mid-walk. The house's door is
+   the narrower opening, so its approach runs deeper. */
+@keyframes scene-zoom-in-house {
+  from { transform: scale(1); }
+  to { transform: scale(5); }
+}
+@keyframes scene-zoom-in-truck {
+  from { transform: scale(1); }
+  to { transform: scale(2.8); }
+}
+/* Doorway snapshot (Beta 0.42, DoorwayPreview in App.tsx): the
+   side's live first screen, clipped to the doorway opening.
+   It is mounted (invisible) before any tap — Beta 0.43
+   pre-warms it — and only the entering side's copy goes live:
+   .doorway-preview-live fades it in over the opening door
+   while the approach is already moving (the door animations
+   run 0.3s–1.15s; the fade runs 0.35s–1.1s, so the snapshot
+   is fully in just as the door finishes opening and the
+   fill overlay's expansion takes over), over the painted
+   interior the scene draws behind it. */
+.doorway-preview {
+  position: absolute;
+  overflow: hidden;
+  pointer-events: none;
+  /* Black, not the app background (Derek, 2026-11-28): during
+     entry nothing beige may show around the incoming screen —
+     wherever the snapshot doesn't cover the doorway yet, the
+     surround reads as part of the dark scene. */
+  background: #000;
+  opacity: 0;
+}
+.doorway-preview-live {
+  animation: doorway-preview-in 0.75s ease-out 0.35s forwards;
+}
+@keyframes doorway-preview-in {
+  to { opacity: 1; }
+}
+.doorway-preview-inner {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+}
+/* Fill overlay (Beta 0.43, EntryFillOverlay in App.tsx;
+   synchronized in Beta 0.44): the moment the door has
+   finished opening, this fixed, full-viewport layer takes
+   over the side's first screen from the doorway's exact
+   on-screen rectangle at that instant and expands it out to
+   fill the whole screen — the snapshot rendered at natural
+   size, transform-scaled down onto the doorway and clipped
+   to it, then the transform and the clip both open to the
+   full screen while the scene's zoom keeps approaching
+   underneath (transitions set inline from App.tsx, which
+   measures the doorway and trims the duration so the
+   expansion ends with the zoom). When the real side has
+   mounted beneath it, it fades out. */
+.entry-fill-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  pointer-events: none;
+  /* Black all around during the expansion (Derek, 2026-11-28):
+     the snapshot grows out of the doorway from its top-left
+     while the clip opens on all sides, so until the expansion
+     lands there is always surround not yet covered by the
+     incoming screen — with the app background there, a beige
+     sidebar flashed at the side; black reads as the dark
+     scene around the door instead. */
+  background: #000;
+  will-change: clip-path, opacity;
+}
+.entry-fill-inner {
+  will-change: transform;
+}
+.chooser-fade {
+  animation: chooser-fade-out 2.6s ease-out forwards;
+  will-change: opacity;
+}
+/* The Concept A HIT entry and the Concept D BIT entry both
+   run on identical 2.25s key-unlock clocks
+   (HIT_ENTRY_TOTAL_MS / BIT_ENTRY_TOTAL_MS in App.tsx —
+   shortened from 2.9s in the 2026-11-28 entry speedup), so
+   an entering chooser's fade runs the same length. */
+.chooser-fade-long {
+  animation-duration: 2.25s;
+}
+@keyframes chooser-fade-out {
+  0%, 55% { opacity: 1; }
+  100% { opacity: 0; }
+}
+/* The side being entered fades in as it mounts (Beta 0.41):
+   paired with the chooser's fade-out above, the handoff reads
+   as one continuous crossfade instead of a hard cut to a fully
+   opaque page. Opacity only, no transform, so fixed-position
+   children (the settings drawer) are never re-anchored once
+   the fade lands on opacity 1. */
+.side-enter {
+  animation: side-enter-in 0.55s ease-out both;
+}
+@keyframes side-enter-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.chooser-card-away {
+  animation: chooser-card-away 0.6s ease-out forwards;
+}
+@keyframes chooser-card-away {
+  to { opacity: 0.35; transform: scale(0.98); }
+}
+/* The house's front door swings in on its left hinge, into the
+   warm-lit hall behind it; light spills onto the step. */
+.scene-door-leaf {
+  transform-box: fill-box;
+  transform-origin: 0% 50%;
+}
+.scene-door-leaf-open {
+  animation: scene-door-open 0.85s ease-out 0.3s forwards;
+}
+@keyframes scene-door-open {
+  from { transform: perspective(260px) rotateY(0deg); }
+  to { transform: perspective(260px) rotateY(-104deg); }
+}
+.scene-light-spill {
+  opacity: 0;
+}
+.scene-light-spill-open {
+  animation: scene-spill-in 0.7s ease-out 0.75s forwards;
+}
+@keyframes scene-spill-in {
+  to { opacity: 0.55; }
+}
+/* The truck's cargo side door slides back along the box,
+   revealing the shelved interior. The truck itself stops for
+   the walk-in: bob, wheels, road, scenery and puffs pause. */
+.scene-truck-door {
+  transform-box: fill-box;
+}
+.scene-truck-door-open {
+  animation: scene-truck-door-slide 0.85s ease-in-out 0.3s forwards;
+}
+@keyframes scene-truck-door-slide {
+  to { transform: translateX(46px); }
+}
+.scene-entering .scene-truck, .scene-entering .scene-wheel,
+.scene-entering .scene-road-dash, .scene-entering .scene-scenery,
+.scene-entering .scene-puff {
+  animation-play-state: paused;
+}
+@media (prefers-reduced-motion: reduce) {
+  .scene-zoom-house .scene-zoom-frame, .scene-zoom-truck .scene-zoom-frame,
+  .chooser-fade, .chooser-card-away, .scene-door-leaf-open,
+  .scene-light-spill-open, .scene-truck-door-open, .side-enter,
+  .doorway-preview-live {
+    animation: none;
+  }
+}
+
+/* Concept A HIT entry (Derek, 2026-11-27; HousePhotoScene in
+   App.tsx): the photoreal front door from outside, with the
+   door-unlock system from the preview he approved. The beats
+   ride the phase classes the chooser sets (.hit-photo-key-in /
+   -unlocking / -walking): the brass key slides into the lock
+   medallion dead centre of the scene and turns; the medallion
+   ring and the lock pill flip teal; warm light blooms at the
+   door; then the photograph dollies forward in one smooth
+   glide while the doorway snapshot expands out of the door
+   (the fill overlay above) and lands on the HIT Dashboard.
+   Under prefers-reduced-motion the chooser skips the walk in
+   JS, so none of these transitions ever run. */
+.hit-photo-scene {
+  position: relative;
+  overflow: hidden;
+  border-radius: 10px;
+  /* Fit-to-screen chooser (Derek, 2026-11-27 — "make the
+     entries fit the screen perfectly so theres no scroll"):
+     no fixed aspect ratio or height cap — the scene flexes
+     to whatever height the chooser card is given inside the
+     100dvh chooser layout, so both entries always fit the
+     viewport exactly with no scrolling. The photo inside is
+     object-fit: cover, so it crops cleanly at any shape. */
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  flex: 1 1 0%;
+  background: #201812;
+}
+.hit-photo-zoom {
+  position: absolute;
+  inset: 0;
+  transform-origin: 50% 50%;
+  /* Walking dolly: 0.85s since the 2026-11-28 entry speedup
+     (was 1.7s) — it runs with the doorway expansion on the
+     shared entry clock, and .bit-cargo-zoom carries the
+     identical duration so both doors walk at the same speed. */
+  transition:
+    transform 0.85s cubic-bezier(0.22, 1, 0.36, 1),
+    filter 0.85s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+.hit-photo-walking .hit-photo-zoom {
+  transform: scale(2.45);
+  filter: brightness(1.22) saturate(1.05);
+}
+.hit-photo-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  /* The cover crop centres on the door (its middle sits a
+     little above the frame's middle in the source photo). */
+  object-position: 50% 42%;
+  display: block;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+.hit-door-glow {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 64%;
+  height: 58%;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: radial-gradient(
+    50% 50% at 50% 50%,
+    rgba(255, 214, 130, 0.95),
+    rgba(255, 170, 70, 0.35) 55%,
+    transparent 72%
+  );
+  opacity: 0;
+  pointer-events: none;
+  z-index: 2;
+  transition:
+    opacity 0.7s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.85s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.hit-photo-unlocking .hit-door-glow,
+.hit-photo-walking .hit-door-glow {
+  opacity: 1;
+}
+.hit-photo-walking .hit-door-glow {
+  transform: translate(-50%, -50%) scale(1.5);
+}
+.hit-photo-vignette {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+  box-shadow:
+    inset 0 -46px 44px -30px rgba(0, 0, 0, 0.5),
+    inset 0 30px 30px -22px rgba(0, 0, 0, 0.35);
+}
+.hit-photo-hud {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  right: 12px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  z-index: 6;
+  pointer-events: none;
+}
+.hit-hud-chip,
+.hit-lock-pill {
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: #fff;
+  background: rgba(16, 12, 8, 0.55);
+  padding: 6px 10px;
+  border-radius: 999px;
+}
+.hit-lock-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  letter-spacing: 0.08em;
+  color: #ffd9d4;
+  transition: color 0.3s;
+}
+.hit-lock-pill i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #e5484d;
+  box-shadow: 0 0 8px rgba(229, 72, 77, 0.8);
+  display: block;
+  transition: background 0.3s, box-shadow 0.3s;
+}
+.hit-lock-pill-open {
+  color: #c9f7e9;
+}
+.hit-lock-pill-open i {
+  background: #2dd4bf;
+  box-shadow: 0 0 10px #2dd4bf;
+}
+/* The lock medallion: dead centre of the scene (Derek,
+   2026-11-27 — "center the key lock animation on the
+   screen"). Photoreal pass (Derek, 2026-11-27 — "make the
+   key and lock look more realistic like the pictures in
+   the back"): the face is a photograph of a brass
+   deadbolt (lock-brass.webp), clipped to the medallion's
+   circle; this rule seats it on the door photo with a
+   soft cast shadow, and the unlock beat rings it in
+   teal. Door-scale sizing (Derek, 2026-11-27): the lock
+   and key are sized almost like they are actually on the
+   door itself — 26px here, down from the 48px medallion. */
+.hit-lock-medallion {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 26px;
+  height: 26px;
+  margin: -13px 0 0 -13px;
+  border-radius: 50%;
+  overflow: hidden;
+  z-index: 5;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
+  display: grid;
+  place-items: center;
+  transition: box-shadow 0.3s;
+}
+.hit-lock-medallion img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+.hit-photo-unlocking .hit-lock-medallion,
+.hit-photo-walking .hit-lock-medallion {
+  box-shadow:
+    0 2px 8px rgba(0, 0, 0, 0.5),
+    0 0 0 2px rgba(45, 212, 191, 0.85),
+    0 0 0 4px rgba(45, 212, 191, 0.22),
+    0 0 12px rgba(45, 212, 191, 0.55);
+}
+/* The brass key: rests at the lower left, on the stone
+   path where it shows against the light stone, slides
+   into the medallion on key-in, turns on unlocking, and
+   fades away as the walk begins. */
+.hit-keywrap {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 0;
+  height: 0;
+  z-index: 6;
+  pointer-events: none;
+}
+/* The key photograph (key-brass.png, transparent): a real
+   photo of a classic antique brass skeleton key, flipped
+   so its bit leads. Positioned so the bit — the left
+   edge, at the shaft's centreline ~47% down the cut-out —
+   lands on the lock's centre, and turning on that point.
+   The drop shadows follow the cut-out's silhouette.
+   Visibility pass (Derek, 2026-11-27 — "I don't see any
+   key in the animation when I go into the space"). Root
+   cause, found by template-matching the audit captures:
+   the key was never painted at all — Tailwind's preflight
+   sets `img { max-width: 100% }`, and this img's
+   containing block is the 0-width .hit-keywrap, so its
+   used width collapsed to 0 (the medallion img was
+   unaffected: its wrapper is a real 26px box). Hence
+   `max-width: none` below — without it nothing else here
+   matters. On top of that, the key is now 84px wide with
+   a brightness lift so the brass reads as brass, and at
+   rest it lies on the light stone path instead of the
+   dark flower bed, where even a painted 46px key was
+   camouflaged. The lock keeps its door-scale 26px. */
+.hit-key {
+  position: absolute;
+  width: 84px;
+  max-width: none;
+  left: -2px;
+  top: -13px;
+  transform-origin: 0px 13px;
+  transform: translate(-64px, 150px) rotate(-18deg);
+  transition:
+    transform 0.75s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.3s;
+  filter:
+    brightness(1.28) contrast(1.05)
+    drop-shadow(0 2px 2px rgba(0, 0, 0, 0.6))
+    drop-shadow(0 6px 10px rgba(0, 0, 0, 0.45));
+  user-select: none;
+  -webkit-user-drag: none;
+}
+.hit-photo-key-in .hit-key {
+  transform: translate(0, 0) rotate(0deg);
+}
+.hit-photo-unlocking .hit-key {
+  transform: translate(0, 0) rotate(74deg);
+}
+.hit-photo-walking .hit-key {
+  transform: translate(0, 0) rotate(74deg);
+  opacity: 0;
+}
+
+/* Concept D BIT entry (Derek, 2026-11-27; CargoPhotoScene in
+   App.tsx): the photoreal cargo truck from behind at night,
+   with the same centred key-unlock system as Concept A. The
+   beats ride the phase classes the chooser sets
+   (.bit-cargo-key-in / -unlocking / -walking): the silver
+   padlock key slides into the lock medallion dead centre
+   of the scene and turns; the medallion ring and the lock pill (the HIT
+   scene's HUD classes, reused) flip teal; a teal glow blooms
+   at the cargo door and the seam of light under the roll-up
+   door lights; then the closed photograph crossfades to the
+   rolled-up one while the view dollies forward in one smooth
+   glide and the doorway snapshot expands out of the cargo
+   door (the fill overlay above), landing on the BIT side.
+   Under prefers-reduced-motion the chooser skips the walk in
+   JS, so none of these transitions ever run. */
+.bit-cargo-scene {
+  position: relative;
+  overflow: hidden;
+  border-radius: 10px;
+  /* Fit-to-screen chooser (Derek, 2026-11-27): same flex
+     sizing as .hit-photo-scene — no fixed aspect ratio or
+     height cap, so the truck scene shares the viewport
+     height with the house scene and neither scrolls. */
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  flex: 1 1 0%;
+  background: #0d1b1f;
+}
+.bit-cargo-zoom {
+  position: absolute;
+  inset: 0;
+  transform-origin: 50% 46%;
+  /* Identical to .hit-photo-zoom (0.85s since the 2026-11-28
+     entry speedup) — both doors walk at the same speed. */
+  transition:
+    transform 0.85s cubic-bezier(0.22, 1, 0.36, 1),
+    filter 0.85s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+.bit-cargo-walking .bit-cargo-zoom {
+  transform: scale(2.4);
+  filter: brightness(1.2) saturate(1.05);
+}
+.bit-cargo-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 50% 50%;
+  display: block;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+/* The rolled-up photograph crossfades in over the closed one
+   as the walking beat begins — the preview's opening. */
+.bit-cargo-open-img {
+  opacity: 0;
+  transition: opacity 0.65s ease;
+}
+.bit-cargo-walking .bit-cargo-open-img {
+  opacity: 1;
+}
+.bit-cargo-glow {
+  position: absolute;
+  left: 50%;
+  top: 46%;
+  width: 76%;
+  height: 62%;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: radial-gradient(
+    50% 50% at 50% 50%,
+    rgba(191, 252, 242, 0.85),
+    rgba(45, 212, 191, 0.3) 55%,
+    transparent 72%
+  );
+  opacity: 0;
+  pointer-events: none;
+  z-index: 2;
+  transition:
+    opacity 0.7s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.85s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.bit-cargo-unlocking .bit-cargo-glow,
+.bit-cargo-walking .bit-cargo-glow {
+  opacity: 1;
+}
+.bit-cargo-walking .bit-cargo-glow {
+  transform: translate(-50%, -50%) scale(1.5);
+}
+/* The seam of cargo light along the bottom of the roll-up
+   door (its bottom edge sits at 71.5% of the displayed
+   frame, the door spanning x 13–86%): dark until the unlock,
+   lit teal on the unlock beat, widening and softening as
+   the door rolls up on the walking beat. */
+.bit-cargo-seam {
+  position: absolute;
+  left: 13%;
+  right: 14%;
+  bottom: 28.5%;
+  height: 3px;
+  border-radius: 3px;
+  background: rgba(94, 234, 212, 0);
+  z-index: 2;
+  pointer-events: none;
+  transition: all 0.7s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.bit-cargo-unlocking .bit-cargo-seam,
+.bit-cargo-walking .bit-cargo-seam {
+  background: rgba(153, 246, 228, 0.95);
+  box-shadow: 0 0 18px 6px rgba(45, 212, 191, 0.55);
+}
+.bit-cargo-walking .bit-cargo-seam {
+  height: 15px;
+  filter: blur(1px);
+}
+/* The lock medallion: dead centre of the scene, exactly as
+   on the HIT door (Derek, 2026-11-27 — the key lock
+   animation centred on the screen, both sides). Its ring
+   flips teal on the unlock beat. */
+/* The cargo lock: the HIT medallion's photoreal pass in
+   brushed steel — a photograph of a steel lock face
+   (lock-steel.webp) clipped to the medallion's circle,
+   at the same door-scale 26px as the HIT lock; this rule
+   seats it on the truck photo with a cast shadow, and
+   the unlock beat rings it in teal. */
+.bit-lock-medallion {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 26px;
+  height: 26px;
+  margin: -13px 0 0 -13px;
+  border-radius: 50%;
+  overflow: hidden;
+  z-index: 5;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
+  display: grid;
+  place-items: center;
+  transition: box-shadow 0.3s;
+}
+.bit-lock-medallion img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+.bit-cargo-unlocking .bit-lock-medallion,
+.bit-cargo-walking .bit-lock-medallion {
+  box-shadow:
+    0 2px 8px rgba(0, 0, 0, 0.5),
+    0 0 0 2px rgba(45, 212, 191, 0.85),
+    0 0 0 4px rgba(45, 212, 191, 0.22),
+    0 0 12px rgba(45, 212, 191, 0.55);
+}
+/* The silver padlock key: rests at the lower left, on the
+   roll-up door's lit slats, slides into the medallion on
+   key-in, turns on unlocking, and fades away as the walk
+   begins. */
+.bit-keywrap {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 0;
+  height: 0;
+  z-index: 6;
+  pointer-events: none;
+}
+/* The key photograph (key-silver.png, transparent): a
+   brushed-silver padlock key lifted out of the Vecteezy
+   photo Derek picked (2026-11-28, "Look 3 — silver key
+   on black"), rotated so its bit leads at the left edge
+   with the pin cuts facing down, at the same 84px width
+   as the HIT side's brass key. Its cut-out's shaft
+   centreline at the bit sits ~40% down its 256x96 frame,
+   which lands on the same 13px origin below at this
+   width — so the placement geometry is the HIT key's,
+   unchanged: the bit lands and turns on the lock's
+   centre, drop shadows following the cut-out. The
+   brightness lift is gentler than the brass key's 1.28:
+   the silver is already bright, and the full lift blew
+   out the bow's knurled texture. Same visibility pass
+   as the HIT key (Derek, 2026-11-27), including the
+   same root cause: this img also sits in a 0-width
+   wrap, so Tailwind preflight's `img { max-width: 100% }`
+   collapsed it to 0px wide — `max-width: none` below is
+   what lets it paint. At rest it lies on the lit
+   corrugated slats of the roll-up door — the old rest
+   spot sat lower, on the near-black concrete under the
+   door, where the dark key could not be seen at all. */
+.bit-key {
+  position: absolute;
+  width: 84px;
+  max-width: none;
+  left: -2px;
+  top: -13px;
+  transform-origin: 0px 13px;
+  transform: translate(-70px, 70px) rotate(-18deg);
+  transition:
+    transform 0.75s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.3s;
+  filter:
+    brightness(1.12) contrast(1.04)
+    drop-shadow(0 2px 2px rgba(0, 0, 0, 0.6))
+    drop-shadow(0 6px 10px rgba(0, 0, 0, 0.45));
+  user-select: none;
+  -webkit-user-drag: none;
+}
+.bit-cargo-key-in .bit-key {
+  transform: translate(0, 0) rotate(0deg);
+}
+.bit-cargo-unlocking .bit-key {
+  transform: translate(0, 0) rotate(74deg);
+}
+.bit-cargo-walking .bit-key {
+  transform: translate(0, 0) rotate(74deg);
+  opacity: 0;
+}
+
 /* Settings drawer (SettingsDrawer.tsx): the panel slides in from
    the left edge of the screen and the backdrop fades in. Under
    prefers-reduced-motion both appear without motion. */
@@ -428,6 +1607,75 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .settings-drawer-panel, .settings-drawer-backdrop {
+    animation: none;
+  }
+}
+
+/* Settings in-panel pages (SettingsDrawer.tsx, Derek,
+   2026-11-27): when a Settings entry's page fills the panel,
+   the page view slides in gently from the right — the panel
+   reads as turning to that page — while the app screen behind
+   the panel stays untouched. Under prefers-reduced-motion the
+   page simply appears. */
+@keyframes settings-view-in {
+  from {
+    transform: translateX(28px);
+    opacity: 0;
+  }
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+.settings-view-in {
+  animation: settings-view-in 0.25s ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .settings-view-in {
+    animation: none;
+  }
+}
+
+/* Recipe Swipe loading bar (RecipeSwipe.tsx): while the deck
+   populates — the reserve scan, the wider library search, or
+   the web tier — the bar's fill slides back and forth so the
+   wait is visible (Derek, 2026-11-27). Under
+   prefers-reduced-motion the fill sits still at partial width. */
+@keyframes swipe-progress-slide {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(280%); }
+}
+.swipe-progress-fill {
+  background-color: var(--accent);
+  animation: swipe-progress-slide 1.3s ease-in-out infinite alternate;
+}
+@media (prefers-reduced-motion: reduce) {
+  .swipe-progress-fill {
+    animation: none;
+    transform: translateX(60%);
+  }
+}
+
+/* Meal List page (MealListPage.tsx): the Meal List moved into
+   HIT Settings (2026-11-27), and opening it from the settings
+   drawer slides the view in from the right — the settings
+   view sliding over to the Meal List, as Derek described.
+   Under prefers-reduced-motion it appears without motion. */
+@keyframes meal-list-page-in {
+  from {
+    transform: translateX(56px);
+    opacity: 0;
+  }
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+.meal-list-page {
+  animation: meal-list-page-in 0.28s ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .meal-list-page {
     animation: none;
   }
 }
