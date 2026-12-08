@@ -1,12 +1,13 @@
-// Actions for the HitBit app (household HIT + business BIT).
+// Actions for the Shopping List artifact.
 //
-// An optional Google Sheet ("Shopping List" tab) can be the system
-// of record for the household side — set SPREADSHEET_ID below to
-// your sheet's ID to enable it. This app caches its rows in ctx.db:
-//   getList     — client reads the cached rows + check-off state
-//   saveList    — the refresh agent task writes freshly read sheet rows
-//   refreshList — spawns that agent task (also the daily cron target)
-//   setChecked  — local check-off toggle (never written back to the sheet)
+// The app's own database is the system of record. (The Google
+// Sheet HIT-VANDERLANCAL was the record until it was retired —
+// see the retireGoogleSheet action and the sheet_retirement
+// table; nothing in this file reads or writes any spreadsheet.)
+//   getList     — client reads the Shopping List rows + check-off state
+//   saveList    — rewrites the Shopping List rows (list import path)
+//   refreshList — spawns the on-demand sale search (prices only)
+//   setChecked  — local check-off toggle
 
 import {
 defineAction,
@@ -14,24 +15,27 @@ z,
 type ActionsModule,
 type Ctx,
 } from "@hatch/space-sdk";
-import { and, asc, desc, eq, isNotNull, isNull, lt } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lt, lte, sql } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema";
+import hitListExportJson from "./migration/hit-list.json";
+import shoppingListExportJson from "./migration/shopping-list.json";
+import mealPlannerExportJson from "./migration/meal-planner.json";
+import bitTfsExportJson from "./migration/bit-tfs-station-226.json";
+import tfsCombinedManifestJson from "./migration/tfs-226-manifest-combined.json";
 import bitScoopExportJson from "./migration/bit-daily-scoop.json";
 import bitAnalyticsExportJson from "./migration/bit-scoop-analytics.json";
 import accountSettingsExportJson from "./migration/account-settings.json";
-import { PDFDocument } from "pdf-lib";
-import { buildReqFormPdf } from "./reqFormTemplate";
-
-// Your household Google Sheet's ID (its "Shopping List" and
-// "HIT List" tabs), or "" when no sheet is connected: the refresh
-// actions refuse until an ID is set, and everything else runs off
-// the app's own data. Never commit a real sheet ID here.
-const SPREADSHEET_ID = "";
+import { PDFDocument, rgb } from "pdf-lib";
+import { REQ_FORM_TEMPLATE_BASE64 } from "./reqFormTemplate";
 
 const priceTrendShape = z.object({
   lowestCents: z.number(),
   lowestDate: z.string(),
+  // The store the lowest price was seen at (the buy-at store
+  // recorded on that price observation); null when that
+  // observation carried no store.
+  lowestStore: z.string().nullable(),
   // vs the previous observation: the price went down, up, or stayed.
   direction: z.enum(["down", "up", "same"]),
 });
@@ -41,8 +45,21 @@ const sourceShape = z.object({
   // "flipp" = found on Flipp; "website" = found on a store website.
   sourceType: z.enum(["flipp", "website"]),
   store: z.string().nullable(),
-  // Local date key the source was last recorded.
+  // Toronto date key the source was last recorded.
   updatedDate: z.string(),
+});
+
+// One out-of-stock item's quick flyer scan (Derek,
+// 2026-11-28): when the item went onto the Shopping List out
+// of stock, a scan of just that item ran against the current
+// flyer update. getList attaches the scan's state to the
+// item's Out of Stock row so the tab can show it checking,
+// done, or failed (with the reason). Null when no scan is on
+// record for the item's current out-of-stock episode — the
+// tab then asks for one (scanOutOfStockItem).
+const flyerScanShape = z.object({
+  status: z.enum(["running", "done", "failed"]),
+  error: z.string().nullable(),
 });
 
 const itemShape = z.object({
@@ -74,11 +91,44 @@ const itemShape = z.object({
   // recorded for the item — the UI then says so plainly and never
   // guesses a link.
   source: sourceShape.nullable(),
+  // True only for the copy getList makes of a Low Stock on Sale
+  // Now row the user upgraded onto the main Shopping List (see
+  // low_stock_upgrades): the copy exists solely because of that
+  // upgrade record, so the row carries a Remove control that
+  // deletes the record and drops the copy off the list. Stored
+  // rows, flagged items and below-par items are always false.
+  upgradedFromLowStock: z.boolean(),
+  // The item's quick flyer scan state (see flyerScanShape) —
+  // only ever set on "Out of Stock" rows; null everywhere else.
+  flyerScan: flyerScanShape.nullable(),
+});
+
+// The latest on-demand sale search (Shopping List Refresh
+// button): the tab reads this to show the search running, to
+// land when it finishes, and to show the real reason when it
+// fails. "idle" until the first search runs.
+const saleSearchShape = z.object({
+  status: z.enum(["idle", "running", "done", "failed"]),
+  startedAt: z.string().nullable(),
+  finishedAt: z.string().nullable(),
+  error: z.string().nullable(),
+  searchedCount: z.number().nullable(),
+  updatedCount: z.number().nullable(),
+});
+
+const saleSearchSettingsSavedResponse = z.object({
+  ok: z.literal(true),
 });
 
 const getListResponse = z.object({
   updatedStamp: z.string().nullable(),
   refreshedAt: z.string().nullable(),
+  saleSearch: saleSearchShape,
+  // Retired with the sheet: always 0. (It counted the stock
+  // changes still waiting to be written to the sheet; changes
+  // now save to the counts directly, so nothing is ever
+  // pending.)
+  syncPendingCount: z.number(),
   items: z.array(itemShape),
 });
 
@@ -87,9 +137,9 @@ function itemKey(section: string, item: string): string {
 }
 
 // Shopping List section titles are normalized to the canonical
-// current titles on save: the sheet's headers have been renamed over
+// current titles on save: the headers have been renamed over
 // time ("0 Stock" → "Out of Stock"; "Costco Alt." → "FFS (Frequent
-// Flyer Alternatives)" → "Membership Alternatives"), and cached rows
+// Flyer Alternatives)" → "Membership Alternatives"), and stored rows
 // must not keep carrying retired spellings. A title that matches no
 // known spelling is kept as-is (trimmed), so an unfamiliar section
 // still groups under its own name.
@@ -116,6 +166,50 @@ function itemNameOfKey(key: string): string {
   return sep >= 0 ? key.slice(sep + 2) : key;
 }
 
+/**
+ * The Shopping List section a row belongs in once its HIT
+ * inventory stock is laid over the row's stored count (Derek,
+ * 2026-11-22, correction to the getList stock overlay). A row's
+ * stored section was assigned from an older count, so a row
+ * whose stock has since moved would otherwise sit in the
+ * section the stale count earned — Coconut Milk read stock 7
+ * yet stayed in "Out of Stock". Only the two stock-state
+ * sections are re-derived; "Membership Alternatives" is a
+ * where-else-to-buy axis, not a stock state (the same item
+ * legitimately sits there beside its Out of Stock row, and
+ * folding it in would collide the two rows' keys), and any other
+ * title is returned untouched.
+ *
+ * Returns the section the row should carry — the stored section
+ * verbatim when it doesn't change — or null when the row should
+ * not be shown at all: an item back in stock (above zero, and
+ * at/above its par when pars are on) with no price has nothing
+ * to show on a shopping list. A priced row in that state moves
+ * to "Low Stock on Sale Now". An item at zero, or below its par
+ * while pars are on, belongs in "Out of Stock" wherever it was
+ * filed. `par` is the item's stored par (> 0) when pars are
+ * turned on, otherwise undefined.
+ */
+function deriveListSection(args: {
+  section: string;
+  stock: number;
+  priceCents: number | null;
+  par: number | undefined;
+}): string | null {
+  const canonical = canonicalSectionTitle(args.section);
+  if (
+    canonical !== "Out of Stock" &&
+    canonical !== "Low Stock on Sale Now"
+  )
+    return args.section;
+  const needsBuying =
+    args.stock <= 0 || (args.par != null && args.stock < args.par);
+  if (needsBuying) return "Out of Stock";
+  if (canonical === "Out of Stock")
+    return args.priceCents != null ? "Low Stock on Sale Now" : null;
+  return args.section;
+}
+
 /** Parse "$10.00 (save $5.59, …)" into price cents + savings note. */
 function parsePrice(raw: string | null | undefined): {
   priceCents: number | null;
@@ -140,11 +234,70 @@ function shortDateLabel(dateKey: string): string {
   return `${month} ${parts[2] ?? ""}`;
 }
 
-/** Today's date key in the household's timezone. */
-function todayKeyToronto(): string {
+/** The app's one clock (Derek, 2026-11-22): every timestamp,
+    "today", and day/month boundary in the app is computed in
+    ONE IANA time zone, chosen in Settings on either side and
+    stored on the account settings row. The default is Eastern
+    (America/Toronto). The helpers below take the configured
+    zone when the caller has loaded the settings, and fall back
+    to the default — historically hard-coded as Toronto across
+    this file (hence the older helper names). */
+const DEFAULT_TIME_ZONE = "America/Toronto";
+
+function isValidTimeZone(tz: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-CA", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeTimeZone(tz: string | null | undefined): string {
+  return tz && isValidTimeZone(tz) ? tz : DEFAULT_TIME_ZONE;
+}
+
+/** Today's date key in the app's configured time zone. */
+function todayKeyToronto(tz?: string): string {
   return new Date().toLocaleDateString("en-CA", {
-    timeZone: "America/Toronto",
+    timeZone: normalizeTimeZone(tz),
   });
+}
+
+/** An instant's date key (yyyy-mm-dd) in the given zone. */
+function dayKeyInZone(d: Date, tz?: string): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: normalizeTimeZone(tz),
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(d);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+  return `${get("year")}-${get("month")}-${get("day")}`;
+}
+
+/**
+ * The "Updated" stamp the Shopping List header shows after an
+ * on-demand sale search lands, e.g. "Updated Nov 22, 2026 ·
+ * 10:24 PM" — the current date AND time in the app's configured
+ * time zone, so a finished search visibly moves the stamp off
+ * whatever older date the sheet last carried.
+ */
+function saleSearchStamp(now: Date, tz?: string): string {
+  const zone = normalizeTimeZone(tz);
+  const date = new Intl.DateTimeFormat("en-US", {
+    timeZone: zone,
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  }).format(now);
+  const time = new Intl.DateTimeFormat("en-US", {
+    timeZone: zone,
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  }).format(now);
+  return `Updated ${date} · ${time}`;
 }
 
 /**
@@ -169,50 +322,161 @@ function base64ToBytes(dataBase64: string): Uint8Array {
 
 // ---- Stock adjustments / watch / forecast helpers -------------------
 //
-// Effective stock = the stock the sheet (or an app add) last reported
-// plus the deltas of adjustments the auto-scan hasn't applied to the
-// sheet yet. Every surface that shows a stock count uses the
-// effective number, with the pending delta exposed alongside.
+// The database is the inventory's authority (the Google Sheet was
+// retired — see retireGoogleSheet): an item's stock IS the count
+// stored on its hit_items / hit_added_items row, and every stock
+// change writes that count directly through recordStockChange
+// below. stock_adjustments rows are the changes' audit trail
+// (Activity log + Settings Undo), never a pending queue — there
+// is nothing left to sync anywhere.
 
 type StockMaps = {
-  /** Effective stock by lowercased item name. */
+  /** The item's stock — its stored count — by lowercased item name. */
   effective: Map<string, number>;
-  /** Unapplied adjustment total by lowercased item name. */
+  /** Always empty since the sheet retirement: changes are in the
+   * count the moment they are recorded, so no delta is ever
+   * pending. Kept in the shape because getHitList still reports
+   * a per-item pendingDelta (always 0) to the client. */
   pendingDelta: Map<string, number>;
+  /** Always 0 since the sheet retirement (see pendingDelta). */
+  pendingAdjustmentCount: number;
 };
 
 async function loadStockMaps(ctx: Ctx): Promise<StockMaps> {
   const db = ctx.db<typeof schema>();
-  const [hitRows, addedRows, adjRows] = await Promise.all([
+  const [hitRows, addedRows] = await Promise.all([
     db.select().from(schema.hitItems),
     db.select().from(schema.hitAddedItems),
-    db.select().from(schema.stockAdjustments),
   ]);
-  const base = new Map<string, number>();
-  for (const r of hitRows) base.set(r.item.trim().toLowerCase(), r.stock);
+  const effective = new Map<string, number>();
+  for (const r of hitRows)
+    effective.set(r.item.trim().toLowerCase(), Math.max(0, r.stock));
   for (const r of addedRows) {
     const key = r.item.trim().toLowerCase();
-    if (!base.has(key)) base.set(key, r.stock);
+    if (!effective.has(key)) effective.set(key, Math.max(0, r.stock));
   }
-  const pendingDelta = new Map<string, number>();
-  for (const a of adjRows) {
-    if (a.appliedAt != null) continue;
-    // An undone adjustment (audit #5 undo coverage) no longer
-    // counts: undoing a still-pending adjustment reverses it
-    // exactly by excluding it here and from the pending list the
-    // auto-scan applies.
-    if (a.undone === 1) continue;
-    const key = a.item.trim().toLowerCase();
-    pendingDelta.set(key, (pendingDelta.get(key) ?? 0) + a.delta);
+  return { effective, pendingDelta: new Map(), pendingAdjustmentCount: 0 };
+}
+
+/**
+ * Offline counting outbox — exactly-once replay (Derek's offline
+ * counting build, agreed 2026-11-27). The client records each
+ * count action on the device the moment it's tapped and replays
+ * the exact action, with a stable clientOpId, when the connection
+ * returns. If that id was already applied here — the first
+ * attempt reached the server but its response never reached the
+ * device — the stored response is returned and the count is NOT
+ * applied a second time. Without an id the action just runs, as
+ * before. A handler that throws records nothing, so a genuine
+ * failure is still retried by the outbox.
+ */
+async function withClientOp<T>(
+  ctx: Ctx,
+  action: string,
+  clientOpId: string | undefined,
+  run: () => Promise<T>,
+): Promise<T> {
+  if (!clientOpId) return run();
+  const db = ctx.db<typeof schema>();
+  const existing = await db
+    .select()
+    .from(schema.clientOps)
+    .where(eq(schema.clientOps.opId, clientOpId));
+  const prior = existing[0];
+  if (prior) {
+    ctx.invalidateQueries();
+    return JSON.parse(prior.responseJson) as T;
   }
-  const effective = new Map<string, number>();
-  for (const [key, stock] of base) {
-    effective.set(key, Math.max(0, stock + (pendingDelta.get(key) ?? 0)));
+  const result = await run();
+  await db.insert(schema.clientOps).values({
+    opId: clientOpId,
+    action,
+    responseJson: JSON.stringify(result),
+  });
+  return result;
+}
+
+/** The optional clientOpId every outbox-replayable count action
+ * accepts: minted by the device when the count is tapped, stable
+ * across every replay of that one action. */
+const clientOpIdField = z.string().min(1).max(80).optional();
+
+/**
+ * Records ONE stock change against the authoritative inventory:
+ * the item's stored count moves by `delta` (never below 0) and
+ * the change is written to the stock_adjustments audit trail
+ * with applied_at stamped — it is in the count from this moment.
+ * Returns the audit row's id (purchase-log entries link to it),
+ * or null when the item isn't in the inventory, in which case
+ * nothing is recorded. Every HIT stock writer goes through here
+ * (steppers, voice updates, purchases, usage, receipts,
+ * stocktakes, and every Undo reversal), so there is exactly one
+ * place where a count changes.
+ */
+async function recordStockChange(
+  ctx: Ctx,
+  args: {
+    item: string;
+    delta: number;
+    source: string;
+    actor?: "primary" | "connected" | null;
+    receiptScanId?: number | null;
+  },
+): Promise<{ id: number | null; stock: number | null }> {
+  const db = ctx.db<typeof schema>();
+  const key = args.item.trim().toLowerCase();
+  const [hitRows, addedRows] = await Promise.all([
+    db.select().from(schema.hitItems),
+    db.select().from(schema.hitAddedItems),
+  ]);
+  const hit = hitRows.find((r) => r.item.trim().toLowerCase() === key);
+  const added = hit
+    ? undefined
+    : addedRows.find((r) => r.item.trim().toLowerCase() === key);
+  const row = hit ?? added;
+  if (!row) return { id: null, stock: null };
+  const next = Math.max(0, row.stock + args.delta);
+  if (hit) {
+    await db
+      .update(schema.hitItems)
+      .set({ stock: next })
+      .where(eq(schema.hitItems.id, hit.id));
+  } else if (added) {
+    await db
+      .update(schema.hitAddedItems)
+      .set({ stock: next })
+      .where(eq(schema.hitAddedItems.id, added.id));
   }
-  for (const [key, delta] of pendingDelta) {
-    if (!effective.has(key)) effective.set(key, Math.max(0, delta));
+  const [adj] = await db
+    .insert(schema.stockAdjustments)
+    .values({
+      item: row.item,
+      delta: args.delta,
+      source: args.source,
+      appliedAt: new Date(),
+      actor: args.actor ?? null,
+      receiptScanId: args.receiptScanId ?? null,
+    })
+    .returning({ id: schema.stockAdjustments.id });
+  // Out-of-stock quick scan (Derek, 2026-11-28): the moment a
+  // count lands an item on zero it has gone onto the Shopping
+  // List out of stock, so a quick scan of just that item runs
+  // against the current flyer update (startOutOfStockScan —
+  // it prices the item's row, and for a membership-store item
+  // also looks for a non-membership alternative). Every stock
+  // writer funnels through here, so this one hook covers
+  // stocktakes, steppers, voice counts, usage deductions and
+  // receipt flows alike. A restock back above zero ends the
+  // episode: the scan record is cleared, so running out again
+  // later scans afresh.
+  if (row.stock > 0 && next === 0) {
+    await startOutOfStockScan(ctx, row.item, row.store ?? "", true);
+  } else if (row.stock === 0 && next > 0) {
+    await db
+      .delete(schema.outOfStockScans)
+      .where(eq(schema.outOfStockScans.item, row.item));
   }
-  return { effective, pendingDelta };
+  return { id: adj?.id ?? null, stock: next };
 }
 
 /**
@@ -294,7 +558,7 @@ async function settleShoppingPurchaseFromRestock(
     // Already settled: fold this increase into the purchase entry
     // of the restock that settled it when that entry is the
     // item's latest open one and links back to a HIT-side
-    // adjustment (quick-adjust / stocktake) — never into a
+    // adjustment (quick-adjust / stocktake / voice) — never into a
     // Shopping List Purchased confirmation's own entry.
     const [logRows, adjRows] = await Promise.all([
       db.select().from(schema.purchaseLog),
@@ -308,7 +572,8 @@ async function settleShoppingPurchaseFromRestock(
           r.undone === 0 &&
           r.adjustmentId != null &&
           (adjSource.get(r.adjustmentId) === "quick-adjust" ||
-            adjSource.get(r.adjustmentId) === "stocktake"),
+            adjSource.get(r.adjustmentId) === "stocktake" ||
+            adjSource.get(r.adjustmentId) === "voice"),
       )
       .sort((a, b) => b.id - a.id);
     const latest = candidates[0];
@@ -323,6 +588,43 @@ async function settleShoppingPurchaseFromRestock(
   }
   const [first, ...rest] = statements;
   if (first) await db.batch([first, ...rest]);
+}
+
+/**
+ * The already-counted check (Beta 0.25, from a live double
+ * count): the set of "item|quantity" keys for purchases the
+ * Shopping List's own Purchased confirmation (confirmPurchased)
+ * has already recorded — a purchase-log entry that hasn't been
+ * undone, linked to a stock adjustment with source
+ * 'finish-shop' that hasn't been undone either. When a receipt
+ * is logged for the same shopping trip, a line whose item AND
+ * quantity are in this set was already added to the inventory
+ * by that confirmation, so confirmReceiptScan skips it instead
+ * of adding it a second time, and getReceiptScans flags it on
+ * the proposal so the scan pop-up and the review card can show
+ * "already counted" before Confirm is ever pressed. Only
+ * finish-shop counts: a HIT stepper / stocktake restock of the
+ * same size is a different event, not the shopping trip's
+ * purchase confirmation.
+ */
+async function loadFinishShopCountedKeys(
+  ctx: Ctx,
+): Promise<Set<string>> {
+  const db = ctx.db<typeof schema>();
+  const [purchaseRows, adjRows] = await Promise.all([
+    db.select().from(schema.purchaseLog),
+    db.select().from(schema.stockAdjustments),
+  ]);
+  const adjById = new Map(adjRows.map((a) => [a.id, a]));
+  const keys = new Set<string>();
+  for (const p of purchaseRows) {
+    if (p.undone !== 0 || p.adjustmentId == null) continue;
+    const adj = adjById.get(p.adjustmentId);
+    if (adj && adj.source === "finish-shop" && adj.undone === 0) {
+      keys.add(`${p.item.trim().toLowerCase()}|${p.quantity}`);
+    }
+  }
+  return keys;
 }
 
 /**
@@ -418,6 +720,615 @@ function matchExistingByName(
   return null;
 }
 
+// ---- Crowdsourced barcode library (Open * Facts) -------------------
+// The big crowdsourced barcode library the user asked to connect:
+// Open Food Facts (food) and its sister projects Open Products
+// Facts (general products) and Open Beauty Facts (cosmetics) —
+// volunteer-scanned product databases, free for commercial use
+// under the Open Database Licence (attribution: the source name
+// travels with every result and is shown in the UI). Each project
+// answers the same read-only API:
+//   GET https://world.openfoodfacts.org/api/v2/product/<code>.json
+//   GET https://world.openproductsfacts.org/api/v2/product/<code>.json
+//   GET https://world.openbeautyfacts.org/api/v2/product/<code>.json
+// with { status: 1, product: {...} } for a hit and status 0 (often
+// with an HTTP 404) for a miss.
+// CANADA ONLY (user's instruction): a hit counts only when the
+// product's countries_tags include "en:canada" — the library's
+// own "countries where sold" tagging. Verified live at build
+// time: code 0060383053024 (and its UPC-A spelling 060383053024)
+// → "Ascolana Olives" (President's Choice, 450 g), tagged
+// en:canada only; code 3017620422003 → "Nutella" tagged for
+// Belgium / France / Germany / Luxembourg only, so it is NOT
+// referenced. A product the library knows only for other
+// countries is treated exactly like a miss.
+// This is the FIRST external check for a code the app itself
+// doesn't know: it is fast and exact where the old path — a
+// background agent searching the web — was slow. A crowdsourced
+// miss never invents a product; callers fall back exactly as
+// before (HIT: the background web lookup; BIT: an honest
+// no-match). Canada coverage in the library is decent but not
+// complete, so a miss means "not a known Canadian product in
+// the library", not "no such product".
+
+/** The note stored on a barcode_lookups row the USER
+    confirmed themselves (confirmBarcodeProduct action): the
+    user, holding the physical product, attested it is sold
+    in Canada and supplied its name. lookupBarcode's
+    stored-name gate accepts this marker alongside the
+    library's "(Canadian product)" tag and the fallback's
+    "Canadian source:" citation — three distinct kinds of
+    Canadian confirmation, each labelled as what it is. */
+const USER_CONFIRMED_BARCODE_NOTE =
+  "Confirmed by you as a Canadian product — the name stored for this code is the one you gave.";
+
+interface CrowdsourcedProduct {
+  /** Full formal name: brand + product name + quantity. */
+  formalName: string;
+  brand: string | null;
+  quantity: string | null;
+  categories: string | null;
+  /** Display name of the library that answered. */
+  source: string;
+}
+
+const CROWDSOURCED_SOURCES: { host: string; label: string }[] = [
+  { host: "world.openfoodfacts.org", label: "Open Food Facts" },
+  { host: "world.openproductsfacts.org", label: "Open Products Facts" },
+  { host: "world.openbeautyfacts.org", label: "Open Beauty Facts" },
+];
+
+/** True when a code could be a GTIN the libraries index
+    (EAN-8 / UPC-A / EAN-13 / GTIN-14, digits only). Internal
+    numbers like TFS 9-digit Material #s are not GTINs, but a
+    9-digit code still gets one cheap check only when it is
+    all digits and at least 8 long — TFS codes simply miss. */
+function isGtinLike(code: string): boolean {
+  return /^\d{8,14}$/.test(code);
+}
+
+/** The code spellings worth asking the libraries about: the code
+    as scanned, plus its UPC-A ↔ EAN-13 padding twin. */
+function crowdsourcedCodeVariants(code: string): string[] {
+  const out = [code];
+  if (/^\d{12}$/.test(code)) out.push(`0${code}`);
+  if (/^0\d{12}$/.test(code)) out.push(code.slice(1));
+  return [...new Set(out)];
+}
+
+function crowdsourcedFormalName(product: {
+  product_name?: unknown;
+  product_name_en?: unknown;
+  brands?: unknown;
+  quantity?: unknown;
+}): { formalName: string; brand: string | null; quantity: string | null } | null {
+  const str = (v: unknown): string =>
+    typeof v === "string" ? v.trim() : "";
+  const name = str(product.product_name_en) || str(product.product_name);
+  if (!name) return null;
+  const brand = str(product.brands).split(",")[0]?.trim() || null;
+  // OFF quantity strings carry the ℮ mark ("400 g e"); drop a
+  // trailing standalone "e" so the formal name reads cleanly.
+  const quantity =
+    str(product.quantity).replace(/\s+e$/i, "").trim() || null;
+  let formal = name;
+  if (brand && !name.toLowerCase().includes(brand.toLowerCase())) {
+    formal = `${brand} ${formal}`;
+  }
+  if (
+    quantity &&
+    !formal.toLowerCase().replace(/\s+/g, "").includes(
+      quantity.toLowerCase().replace(/\s+/g, ""),
+    )
+  ) {
+    formal = `${formal}, ${quantity}`;
+  }
+  return { formalName: formal.slice(0, 200), brand, quantity };
+}
+
+/**
+ * Ask the crowdsourced libraries about one code. Returns the
+ * product the first library that knows the code reports, or
+ * null when none of them do (or none could be reached — the
+ * caller cannot tell those apart and must treat both as "not
+ * in the library"). Every fetch carries a hard 6s timeout so a
+ * slow library never stalls a scan.
+ *
+ * All the requests — every library × every code spelling — go
+ * out IN PARALLEL (speed fix, Derek 2026-11-19: a scan of a
+ * Purell hand sanitizer, code 073852043433, took far longer
+ * than normal). The libraries are separate hosts, so asking
+ * them one at a time made even a plain "not in the library"
+ * answer cost the SUM of up to six sequential round trips
+ * (~1s each for a miss, 6s each at the timeout — over half a
+ * minute before the fallback search even started). Asked
+ * together, the whole check costs about one round trip, and
+ * the timeout caps the phase at 6s total instead of 36s.
+ * Priority is unchanged: when more than one library confirms
+ * the code as Canadian, the earliest library in
+ * CROWDSOURCED_SOURCES order wins, exactly as the sequential
+ * version chose.
+ */
+async function lookupCrowdsourcedBarcode(
+  rawCode: string,
+): Promise<CrowdsourcedProduct | null> {
+  const code = rawCode.replace(/\s/g, "");
+  if (!isGtinLike(code)) return null;
+  const fields =
+    "product_name,product_name_en,brands,quantity,categories,countries_tags";
+  const askOne = async (
+    source: { host: string; label: string },
+    variant: string,
+  ): Promise<CrowdsourcedProduct | null> => {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 6000);
+      let res: Response;
+      try {
+        res = await fetch(
+          `https://${source.host}/api/v2/product/${variant}.json?fields=${fields}`,
+          {
+            headers: {
+              "User-Agent":
+                "HitBit/0.23 (barcode lookup; crowdsourced library check)",
+              Accept: "application/json",
+            },
+            signal: controller.signal,
+          },
+        );
+      } finally {
+        clearTimeout(timer);
+      }
+      // A miss is often an HTTP 404 carrying the same JSON
+      // shape; the body's status field is the real answer.
+      const body: unknown = await res.json().catch(() => null);
+      if (
+        typeof body !== "object" ||
+        body === null ||
+        (body as { status?: unknown }).status !== 1
+      ) {
+        return null;
+      }
+      const product = (body as { product?: unknown }).product;
+      if (typeof product !== "object" || product === null) return null;
+      // Canada only: the product must be tagged as sold in
+      // Canada in the library's own countries tagging.
+      const countryTags = (product as { countries_tags?: unknown })
+        .countries_tags;
+      if (
+        !Array.isArray(countryTags) ||
+        !countryTags.some(
+          (t) => typeof t === "string" && t.toLowerCase() === "en:canada",
+        )
+      ) {
+        return null;
+      }
+      const built = crowdsourcedFormalName(
+        product as {
+          product_name?: unknown;
+          product_name_en?: unknown;
+          brands?: unknown;
+          quantity?: unknown;
+        },
+      );
+      if (!built) return null;
+      const cats = (product as { categories?: unknown }).categories;
+      return {
+        formalName: built.formalName,
+        brand: built.brand,
+        quantity: built.quantity,
+        categories:
+          typeof cats === "string" && cats.trim()
+            ? cats.trim().slice(0, 200)
+            : null,
+        source: source.label,
+      };
+    } catch {
+      // Library unreachable / timed out: counts as no answer
+      // from that library, same as a miss.
+      return null;
+    }
+  };
+  const jobs: Promise<CrowdsourcedProduct | null>[] = [];
+  for (const source of CROWDSOURCED_SOURCES) {
+    for (const variant of crowdsourcedCodeVariants(code)) {
+      jobs.push(askOne(source, variant));
+    }
+  }
+  // Promise.all preserves job order, so the first non-null
+  // answer is the highest-priority library's, as before.
+  const answers = await Promise.all(jobs);
+  return answers.find((a) => a !== null) ?? null;
+}
+
+// ---- Name search over the crowdsourced libraries -------------------
+// The reverse direction of the library check above, for the
+// HIT List item Edit flow (Derek, 2026-11-28): an item with no
+// SKU recorded can be searched BY NAME in the same libraries,
+// and a candidate's barcode is the SKU the user can apply to
+// their item. The Canadian rule is the scanner's own: a
+// candidate counts only when the library tags the product as
+// sold in Canada (countries_tags carries "en:canada") — the
+// search asks each library for its Canada-tagged results AND
+// re-checks the tag on every product it gets back, so a
+// product the library knows only for other countries is never
+// offered, exactly like a code lookup treats it as a miss.
+// The candidate's front photo is copied into the app's own
+// storage (a small thumbnail blob per code) so the Edit flow
+// shows the app's copy, and the user confirms the match from
+// the picture and details before anything is applied.
+//
+// The search itself runs as a short plan (Derek, 2026-11-28):
+// a generic item name ("Green Box Bags") matches too much on
+// its own, so when the item has a store picked the store joins
+// the search first ("Green Box Bags Amazon") to narrow it;
+// then the name alone; then the name broadens in steps —
+// contiguous word groups, longest first ("Green Box",
+// "Box Bags", then the single words) — and the steps keep
+// running until at least three candidates have accumulated,
+// so the user is rarely left with an empty or one-item list.
+// Every step goes through the same Canada-only check above.
+
+interface BarcodeNameCandidate {
+  /** The product's barcode — the SKU the user can apply. */
+  code: string;
+  formalName: string;
+  brand: string | null;
+  quantity: string | null;
+  categories: string | null;
+  /** Display name of the library that answered. */
+  source: string;
+  /** The app's own copy of the product's front photo, or null
+      when the library has none or it couldn't be fetched. */
+  imageUrl: string | null;
+}
+
+async function searchCrowdsourcedByNameRaw(
+  query: string,
+): Promise<BarcodeNameCandidate[]> {
+  const fields =
+    "code,product_name,product_name_en,brands,quantity,categories,countries_tags,image_front_small_url";
+  const askOne = async (
+    source: { host: string; label: string },
+  ): Promise<BarcodeNameCandidate[]> => {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      let res: Response;
+      try {
+        res = await fetch(
+          `https://${source.host}/cgi/search.pl?action=process` +
+            `&search_terms=${encodeURIComponent(query)}` +
+            `&tagtype_0=countries&tag_contains_0=contains&tag_0=Canada` +
+            `&json=1&page_size=12&fields=${fields}`,
+          {
+            headers: {
+              "User-Agent":
+                "HitBit/0.23 (barcode lookup; crowdsourced library check)",
+              Accept: "application/json",
+            },
+            signal: controller.signal,
+          },
+        );
+      } finally {
+        clearTimeout(timer);
+      }
+      const body: unknown = await res.json().catch(() => null);
+      if (typeof body !== "object" || body === null) return [];
+      const products = (body as { products?: unknown }).products;
+      if (!Array.isArray(products)) return [];
+      const out: BarcodeNameCandidate[] = [];
+      for (const raw of products) {
+        if (typeof raw !== "object" || raw === null) continue;
+        const product = raw as Record<string, unknown>;
+        const code =
+          typeof product.code === "string"
+            ? product.code.replace(/\s/g, "")
+            : "";
+        if (!isGtinLike(code)) continue;
+        // Canada only — the scanner's rule, re-checked here on
+        // every product: tagged as sold in Canada or not
+        // offered at all.
+        const countryTags = product.countries_tags;
+        if (
+          !Array.isArray(countryTags) ||
+          !countryTags.some(
+            (t) => typeof t === "string" && t.toLowerCase() === "en:canada",
+          )
+        ) {
+          continue;
+        }
+        const built = crowdsourcedFormalName(
+          product as {
+            product_name?: unknown;
+            product_name_en?: unknown;
+            brands?: unknown;
+            quantity?: unknown;
+          },
+        );
+        if (!built) continue;
+        const cats = product.categories;
+        out.push({
+          code,
+          formalName: built.formalName,
+          brand: built.brand,
+          quantity: built.quantity,
+          categories:
+            typeof cats === "string" && cats.trim()
+              ? cats.trim().slice(0, 200)
+              : null,
+          source: source.label,
+          imageUrl:
+            typeof product.image_front_small_url === "string" &&
+            product.image_front_small_url
+              ? product.image_front_small_url
+              : null,
+        });
+      }
+      return out;
+    } catch {
+      // Library unreachable / timed out: no candidates from
+      // that library, same as it listing nothing.
+      return [];
+    }
+  };
+  // All three libraries are asked together; the candidate list
+  // keeps library priority order (Promise.all preserves it)
+  // and dedupes by code, the first library that lists a code
+  // winning — the same priority the code lookup uses.
+  const perSource = await Promise.all(
+    CROWDSOURCED_SOURCES.map((s) => askOne(s)),
+  );
+  const byCode = new Map<string, BarcodeNameCandidate>();
+  for (const list of perSource) {
+    for (const c of list) {
+      if (!byCode.has(c.code)) byCode.set(c.code, c);
+    }
+  }
+  return [...byCode.values()];
+}
+
+/**
+ * Copies each candidate's front photo into the app's own
+ * storage so the Edit flow renders the app's copy (the
+ * candidate arrives carrying the library's remote photo URL);
+ * a photo that can't be fetched leaves the candidate
+ * imageless rather than failing the search.
+ */
+async function copyCandidateImages(
+  ctx: Ctx,
+  candidates: BarcodeNameCandidate[],
+): Promise<void> {
+  await Promise.all(
+    candidates.map(async (c) => {
+      const remote = c.imageUrl;
+      c.imageUrl = null;
+      if (!remote) return;
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5000);
+        let res: Response;
+        try {
+          res = await fetch(remote, { signal: controller.signal });
+        } finally {
+          clearTimeout(timer);
+        }
+        if (!res.ok) return;
+        const contentType = res.headers.get("content-type") ?? "";
+        if (!contentType.startsWith("image/")) return;
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        if (bytes.length === 0) return;
+        const key = `barcode-name-search/${c.code}.jpg`;
+        await ctx.blobs.put(key, bytes, { contentType });
+        c.imageUrl = await ctx.blobs.getUrl(key);
+      } catch {
+        // Photo unreachable: the candidate stands on its
+        // details alone.
+      }
+    }),
+  );
+}
+
+// ---- The Edit flow's search plan: narrow, then broaden -------------
+// Derek (2026-11-28): an item name on its own can be too
+// generic, so when the item has a store picked the store joins
+// the search to narrow it — item "Green Box Bags" with store
+// "Amazon" searches "Green Box Bags Amazon" first. If that
+// doesn't fill the list, the search broadens in steps: the
+// name on its own, then its word groups longest-first
+// ("Green Box", "Box Bags", then "Green", "Box", "Bags") —
+// until at least three candidates have accumulated. The plan
+// is capped so a hopeless name can't stall the Edit pop-up
+// behind a long chain of library round-trips.
+
+/** Candidates the broadening keeps hunting for. */
+const BARCODE_NAME_TARGET = 3;
+/** Most library searches one Edit-flow lookup may run. */
+const BARCODE_NAME_MAX_QUERIES = 7;
+
+function barcodeNameQueryPlan(
+  query: string,
+  store: string | null,
+): string[] {
+  const plan: string[] = [];
+  const push = (raw: string) => {
+    const q = raw.trim().replace(/\s+/g, " ");
+    if (q.length < 2) return;
+    if (plan.some((p) => p.toLowerCase() === q.toLowerCase())) return;
+    if (plan.length >= BARCODE_NAME_MAX_QUERIES) return;
+    plan.push(q);
+  };
+  const name = query.trim().replace(/\s+/g, " ");
+  const storeName = (store ?? "").trim().replace(/\s+/g, " ");
+  // Narrowest first: name + store, then the name alone.
+  if (storeName) push(`${name} ${storeName}`);
+  push(name);
+  // Then broaden: contiguous word groups of the name, longest
+  // first, left to right — "Green Box" before "Bags".
+  const words = name.split(" ").filter(Boolean);
+  for (let len = words.length - 1; len >= 1; len--) {
+    for (let start = 0; start + len <= words.length; start++) {
+      push(words.slice(start, start + len).join(" "));
+    }
+  }
+  return plan;
+}
+
+/**
+ * Runs the plan above against the crowdsourced libraries,
+ * accumulating candidates (deduped by barcode, the narrower
+ * search's listing of a code winning) until at least
+ * BARCODE_NAME_TARGET have piled up or the plan runs out, then
+ * copies the surviving candidates' photos into the app's own
+ * storage. `searchedQueries` reports the searches that
+ * actually ran, in order, so the Edit flow can say the search
+ * broadened when it did.
+ */
+async function searchBarcodeLibraryPlanned(
+  ctx: Ctx,
+  query: string,
+  store: string | null,
+): Promise<{
+  candidates: BarcodeNameCandidate[];
+  searchedQueries: string[];
+}> {
+  const plan = barcodeNameQueryPlan(query, store);
+  const byCode = new Map<string, BarcodeNameCandidate>();
+  const searchedQueries: string[] = [];
+  for (const q of plan) {
+    if (byCode.size >= BARCODE_NAME_TARGET) break;
+    searchedQueries.push(q);
+    const found = await searchCrowdsourcedByNameRaw(q);
+    for (const c of found) {
+      if (!byCode.has(c.code)) byCode.set(c.code, c);
+    }
+  }
+  const candidates = [...byCode.values()].slice(0, 8);
+  await copyCandidateImages(ctx, candidates);
+  return { candidates, searchedQueries };
+}
+
+// ---- Canadian-source confirmation for the fallback barcode lookup --
+// When the crowdsourced library misses, lookupBarcode falls back to
+// a background agent searching the web. The user's rule for that
+// fallback (2026-11-18): it may only search Canadian websites, or
+// otherwise confirm the product is sold in Canada, before the
+// product is suggested. Enforcement is server-side, in
+// saveBarcodeLookup: the agent must cite the Canadian page it found
+// the code on (sourceUrl), and the name is stored only when that
+// page's host is Canadian — a .ca domain, or a Canadian retailer
+// whose site lives on a .com/.net domain — AND this server actually
+// fetches the page and re-checks it: the page must carry the
+// barcode digits or the product's name. Anything less rejects the
+// suggestion with an honest "couldn't be confirmed as a Canadian
+// product" outcome: a non-Canadian or missing source, a clean 404,
+// a fetched page that mentions neither the code nor the product,
+// or a page this server cannot re-open at all (retailer bot wall
+// 403/429, timeout, unreachable). A Canadian host alone is never
+// enough — an earlier build accepted un-re-openable pages on their
+// host, and verification showed an invented product name could be
+// accepted that way (citing canada.ca), so that standing was
+// removed at the user's direction the same day.
+
+/** Canadian retailers whose sites are not on .ca domains. */
+const CANADIAN_SOURCE_HOSTS = new Set([
+  "sobeys.com",
+  "saveonfoods.com",
+  "thriftyfoods.com",
+  "longos.com",
+  "dollarama.com",
+  "iga.net",
+  "londondrugs.com",
+]);
+
+/** The host of a cited source page when it is a Canadian website
+    (.ca, or a known Canadian retailer domain); null otherwise —
+    including unparseable or non-web URLs. */
+function canadianSourceHost(urlString: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(urlString);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+  const host = url.hostname.toLowerCase().replace(/^www\./, "");
+  if (host.endsWith(".ca") || CANADIAN_SOURCE_HOSTS.has(host)) return host;
+  return null;
+}
+
+/**
+ * Re-check one cited Canadian source page for a fallback barcode
+ * result. `confirmed` is true only when the suggestion may be
+ * stored: the host is Canadian AND the page was actually fetched
+ * here and backs the claim (it carries the barcode digits or the
+ * product's name). Any failure to re-open or re-check the page —
+ * bot wall, error status, timeout, unreachable — is NOT a
+ * confirmation. `rechecked` says whether the page itself was
+ * actually re-read here; a confirmed result always has it true.
+ */
+async function verifyCanadianBarcodeSource(
+  urlString: string,
+  code: string,
+  formalName: string,
+): Promise<{ confirmed: boolean; host: string | null; rechecked: boolean }> {
+  const host = canadianSourceHost(urlString);
+  if (!host) return { confirmed: false, host: null, rechecked: false };
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    let res: Response;
+    try {
+      res = await fetch(urlString, {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
+          Accept: "text/html,application/xhtml+xml",
+        },
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+    // A page that is simply not there is not evidence of anything.
+    if (res.status === 404 || res.status === 410) {
+      return { confirmed: false, host, rechecked: false };
+    }
+    if (!res.ok) {
+      // Bot walls (403/429) and server errors keep this server from
+      // re-reading the page, so the claim was never actually
+      // re-checked here — that is not a confirmation, however
+      // Canadian the host is.
+      return { confirmed: false, host, rechecked: false };
+    }
+    const page = (await res.text()).slice(0, 1_500_000);
+    // The page backs the claim when it carries the barcode digits
+    // (in any punctuation) or the product's own name words.
+    const pageDigits = page.replace(/\D/g, "");
+    const codeOnPage = crowdsourcedCodeVariants(code).some((v) =>
+      pageDigits.includes(v),
+    );
+    const nameWords = formalName
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      // Letters only: bare numbers (sizes, counts — "100" appears
+      // on nearly every page) are not evidence of the product.
+      .filter((w) => w.length >= 3 && /[a-z]/.test(w));
+    const lowerPage = page.toLowerCase();
+    const nameHits = nameWords.filter((w) => lowerPage.includes(w)).length;
+    const nameOnPage =
+      nameWords.length > 0 && nameHits >= Math.min(2, nameWords.length);
+    if (codeOnPage || nameOnPage) {
+      return { confirmed: true, host, rechecked: true };
+    }
+    return { confirmed: false, host, rechecked: true };
+  } catch {
+    // Unreachable from here (timeout, DNS, TLS): the page could not
+    // be re-checked, so the product is not confirmed as Canadian.
+    return { confirmed: false, host, rechecked: false };
+  }
+}
+
 // ---- Primary vs Connected accounts (Beta 0.01 batch, audit #5,
 // second half) ------------------------------------------------------
 // This copy of the app acts as one of two roles: the Primary user
@@ -434,7 +1345,6 @@ function matchExistingByName(
 // `actor` column; a null actor (records from before attribution)
 // reads as the Primary user's.
 type ActorRole = "primary" | "connected";
-type UndoMode = "permanent" | "reversible";
 
 const UNDO_POLICY_TYPES = [
   "purchases",
@@ -500,15 +1410,43 @@ function parseUndoPolicy(json: string): UndoPolicy {
 
 async function loadAccountSettings(
   ctx: Ctx,
-): Promise<{ role: ActorRole; policy: UndoPolicy }> {
+): Promise<{
+  role: ActorRole;
+  policy: UndoPolicy;
+  timeZone: string;
+  foodRestriction: FoodRestriction;
+  allergies: string;
+}> {
   const db = ctx.db<typeof schema>();
   const rows = await db.select().from(schema.accountSettings);
   const row = rows[0];
-  if (!row) return { role: "primary", policy: defaultUndoPolicy() };
+  if (!row)
+    return {
+      role: "primary",
+      policy: defaultUndoPolicy(),
+      timeZone: DEFAULT_TIME_ZONE,
+      foodRestriction: "none",
+      allergies: "",
+    };
   return {
     role: row.actingRole === "connected" ? "connected" : "primary",
     policy: parseUndoPolicy(row.policyJson),
+    timeZone: normalizeTimeZone(row.timeZone),
+    foodRestriction: parseFoodRestriction(row.foodRestriction),
+    allergies: row.allergies ?? "",
   };
+}
+
+/** The Recipe Generator's food restrictions (Derek, 2026-11-25):
+ *  the household picks at most one in the generator panel; the
+ *  generator only serves recipes whose ingredient lists honour
+ *  it. Anything unrecognised reads as "none". */
+type FoodRestriction = "none" | "dairy-free" | "vegetarian" | "vegan";
+
+function parseFoodRestriction(value: string | null | undefined): FoodRestriction {
+  return value === "dairy-free" || value === "vegetarian" || value === "vegan"
+    ? value
+    : "none";
 }
 
 /** The role a record was performed by; null (pre-attribution)
@@ -588,7 +1526,7 @@ async function performUndoUsage(
     .set({ undone: 1, undoneAt: new Date() })
     .where(eq(schema.usageLog.id, id));
   if (row.deducted > 0) {
-    await db.insert(schema.stockAdjustments).values({
+    await recordStockChange(ctx, {
       item: row.item,
       delta: row.deducted,
       source: "usage-undo",
@@ -624,26 +1562,19 @@ async function performUndoPickEaten(
     const gate = undoGate(settings, "eaten", row.actor);
     if (gate) return { ok: false, undoneCount: 0, error: gate };
   }
-  const statements: BatchItem<"sqlite">[] = [];
   for (const row of active) {
-    statements.push(
-      db
-        .update(schema.usageLog)
-        .set({ undone: 1, undoneAt: new Date() })
-        .where(eq(schema.usageLog.id, row.id)),
-    );
+    await db
+      .update(schema.usageLog)
+      .set({ undone: 1, undoneAt: new Date() })
+      .where(eq(schema.usageLog.id, row.id));
     if (row.deducted > 0) {
-      statements.push(
-        db.insert(schema.stockAdjustments).values({
-          item: row.item,
-          delta: row.deducted,
-          source: "usage-undo",
-        }),
-      );
+      await recordStockChange(ctx, {
+        item: row.item,
+        delta: row.deducted,
+        source: "usage-undo",
+      });
     }
   }
-  const [first, ...rest] = statements;
-  if (first) await db.batch([first, ...rest]);
   ctx.invalidateQueries();
   return { ok: true, undoneCount: active.length, error: null };
 }
@@ -661,7 +1592,11 @@ async function performUndoStockAdjustment(
   if (!row) {
     return { ok: false, error: "That adjustment no longer exists." };
   }
-  if (row.source !== "quick-adjust" && row.source !== "stocktake") {
+  if (
+    row.source !== "quick-adjust" &&
+    row.source !== "stocktake" &&
+    row.source !== "voice"
+  ) {
     return { ok: false, error: "That entry can't be undone here." };
   }
   if (row.undone === 1) {
@@ -687,25 +1622,146 @@ async function performUndoStockAdjustment(
         "That change settled a purchase — undo it from the purchase entry instead.",
     };
   }
-  const statements: BatchItem<"sqlite">[] = [
-    db
-      .update(schema.stockAdjustments)
-      .set({ undone: 1, undoneAt: new Date() })
-      .where(eq(schema.stockAdjustments.id, id)),
-  ];
-  if (row.appliedAt != null) {
+  await db
+    .update(schema.stockAdjustments)
+    .set({ undone: 1, undoneAt: new Date() })
+    .where(eq(schema.stockAdjustments.id, id));
+  // The change is in the item's count (every change applies
+  // immediately since the sheet retirement), so the reversal is
+  // a stock change of the opposite delta in its own right.
+  await recordStockChange(ctx, {
+    item: row.item,
+    delta: -row.delta,
+    source: "adjustment-undo",
+  });
+  ctx.invalidateQueries();
+  return { ok: true, error: null };
+}
+
+/**
+ * The one purchase-confirmation path, shared by the single-row
+ * Purchased button (confirmPurchased) and the Shopping List
+ * header's "Purchased all" (confirmPurchasedAll, Derek,
+ * 2026-11-22): records a pending stock adjustment (+quantity,
+ * source 'finish-shop') for the HIT List item the name matches,
+ * writes its purchase_log row, and stamps every checked row for
+ * the item so it shows "Purchased ✓" and can't be recorded
+ * twice. The guard is per inventory item across all sections.
+ * With `ensureChecked`, the item's own row is struck off first
+ * (the Purchased all tap stands in for ticking each checkbox);
+ * an item with no HIT List match is never struck or stamped —
+ * it reports matched: false and stays unpurchased. Returns the
+ * purchase_log id of a recording so a batch caller can offer
+ * an Undo of exactly the purchases it made.
+ */
+async function performConfirmPurchased(
+  ctx: Ctx,
+  args: { key: string; item: string; quantity: number },
+  opts?: { ensureChecked?: boolean },
+): Promise<{
+  matched: boolean;
+  alreadyConfirmed: boolean;
+  recorded: boolean;
+  purchaseId: number | null;
+}> {
+  const db = ctx.db<typeof schema>();
+  const [hitRows, addedRows] = await Promise.all([
+    db.select().from(schema.hitItems),
+    db.select().from(schema.hitAddedItems),
+  ]);
+  // Match by item name, preferring the inventory's own spelling.
+  const canonical = new Map<string, string>();
+  for (const r of hitRows) {
+    canonical.set(r.item.trim().toLowerCase(), r.item);
+  }
+  for (const r of addedRows) {
+    const key = r.item.trim().toLowerCase();
+    if (!canonical.has(key)) canonical.set(key, r.item);
+  }
+  const name = canonical.get(args.item.trim().toLowerCase());
+  if (!name) {
+    return {
+      matched: false,
+      alreadyConfirmed: false,
+      recorded: false,
+      purchaseId: null,
+    };
+  }
+  if (opts?.ensureChecked) {
+    await db
+      .insert(schema.checkedItems)
+      .values({ itemKey: args.key, checked: 1 })
+      .onConflictDoUpdate({
+        target: schema.checkedItems.itemKey,
+        set: { checked: 1 },
+      });
+  }
+  const allCheckedRows = await db.select().from(schema.checkedItems);
+  // The double-confirm guard is per inventory item across ALL
+  // sections: every checked row whose key names this item,
+  // whatever section it sits in. One purchase covers the item —
+  // if any of its rows is already stamped, nothing records
+  // again; if it has no checked row at all, there is nothing to
+  // stamp, so nothing records either.
+  const nameKey = name.trim().toLowerCase();
+  const itemRows = allCheckedRows.filter(
+    (r) => itemNameOfKey(r.itemKey).trim().toLowerCase() === nameKey,
+  );
+  if (itemRows.some((r) => r.restockedAt != null)) {
+    return {
+      matched: true,
+      alreadyConfirmed: true,
+      recorded: false,
+      purchaseId: null,
+    };
+  }
+  if (itemRows.length === 0) {
+    return {
+      matched: true,
+      alreadyConfirmed: false,
+      recorded: false,
+      purchaseId: null,
+    };
+  }
+  // Record the adjustment first so its id can link the
+  // purchase-log row (the Activity log's purchase entry, whose
+  // Undo reverses exactly this adjustment).
+  const { role } = await loadAccountSettings(ctx);
+  const adj = await recordStockChange(ctx, {
+    item: name,
+    delta: args.quantity,
+    source: "finish-shop",
+    actor: role,
+  });
+  const [log] = await db
+    .insert(schema.purchaseLog)
+    .values({
+      item: name,
+      quantity: args.quantity,
+      adjustmentId: adj.id,
+      actor: role,
+    })
+    .returning({ id: schema.purchaseLog.id });
+  // Stamp every checked row for the item, so its row in any
+  // other section also shows "Purchased ✓" and stays blocked.
+  const statements: BatchItem<"sqlite">[] = [];
+  for (const row of itemRows) {
     statements.push(
-      db.insert(schema.stockAdjustments).values({
-        item: row.item,
-        delta: -row.delta,
-        source: "adjustment-undo",
-      }),
+      db
+        .update(schema.checkedItems)
+        .set({ restockedAt: new Date() })
+        .where(eq(schema.checkedItems.itemKey, row.itemKey)),
     );
   }
   const [first, ...rest] = statements;
   if (first) await db.batch([first, ...rest]);
   ctx.invalidateQueries();
-  return { ok: true, error: null };
+  return {
+    matched: true,
+    alreadyConfirmed: false,
+    recorded: true,
+    purchaseId: log?.id ?? null,
+  };
 }
 
 async function performUndoPurchase(
@@ -730,13 +1786,21 @@ async function performUndoPurchase(
     row.actor,
   );
   if (purchaseGate) return { ok: false, error: purchaseGate };
-  const statements: BatchItem<"sqlite">[] = [
-    db
-      .update(schema.purchaseLog)
-      .set({ undone: 1, undoneAt: new Date() })
-      .where(eq(schema.purchaseLog.id, id)),
-  ];
-  // Reverse the stock effect.
+  await db
+    .update(schema.purchaseLog)
+    .set({ undone: 1, undoneAt: new Date() })
+    .where(eq(schema.purchaseLog.id, id));
+  // Reverse the stock effect. The purchase's change is in the
+  // item's count (every change applies immediately), so the
+  // reversal is a stock change of the opposite amount: when the
+  // purchase links to a stock-change record that is still
+  // active, that record is marked undone and its own delta is
+  // reversed (a receipt scan's record is marked undone, never
+  // deleted — the scan's own Undo / Restore bookkeeping works
+  // off these rows, Beta 0.25); when the linked record was
+  // already undone, its effect was already reversed and nothing
+  // happens twice; with no usable link, the purchase's own
+  // quantity is reversed.
   let reversed = false;
   if (row.adjustmentId != null) {
     const adjRows = await db
@@ -745,29 +1809,26 @@ async function performUndoPurchase(
       .where(eq(schema.stockAdjustments.id, row.adjustmentId));
     const adj = adjRows[0];
     if (adj && adj.undone === 1) {
-      // The adjustment's own Undo already reversed its stock
-      // effect — never reverse the same change twice.
       reversed = true;
-    } else if (adj && adj.appliedAt == null) {
-      // Still pending: deleting the row reverses it exactly.
-      statements.push(
-        db
-          .delete(schema.stockAdjustments)
-          .where(eq(schema.stockAdjustments.id, adj.id)),
-      );
+    } else if (adj) {
+      await db
+        .update(schema.stockAdjustments)
+        .set({ undone: 1, undoneAt: new Date() })
+        .where(eq(schema.stockAdjustments.id, adj.id));
+      await recordStockChange(ctx, {
+        item: adj.item,
+        delta: -adj.delta,
+        source: adj.source === "receipt" ? "receipt-undo" : "purchase-undo",
+      });
       reversed = true;
     }
   }
   if (!reversed) {
-    // Already applied to the sheet (or the link is missing):
-    // record the compensating negative adjustment.
-    statements.push(
-      db.insert(schema.stockAdjustments).values({
-        item: row.item,
-        delta: -row.quantity,
-        source: "purchase-undo",
-      }),
-    );
+    await recordStockChange(ctx, {
+      item: row.item,
+      delta: -row.quantity,
+      source: "purchase-undo",
+    });
   }
   // Clear the Purchased stamp on the item's checked rows (all
   // sections) so the purchase can be confirmed again.
@@ -778,16 +1839,12 @@ async function performUndoPurchase(
       cr.restockedAt != null &&
       itemNameOfKey(cr.itemKey).trim().toLowerCase() === itemKey
     ) {
-      statements.push(
-        db
-          .update(schema.checkedItems)
-          .set({ restockedAt: null })
-          .where(eq(schema.checkedItems.itemKey, cr.itemKey)),
-      );
+      await db
+        .update(schema.checkedItems)
+        .set({ restockedAt: null })
+        .where(eq(schema.checkedItems.itemKey, cr.itemKey));
     }
   }
-  const [first, ...rest] = statements;
-  if (first) await db.batch([first, ...rest]);
   ctx.invalidateQueries();
   return { ok: true, error: null };
 }
@@ -817,39 +1874,42 @@ async function performUndoReceiptScan(
     row.actor,
   );
   if (scanGate) return { ok: false, error: scanGate };
-  const statements: BatchItem<"sqlite">[] = [];
   const linked = await db
     .select()
     .from(schema.stockAdjustments)
     .where(eq(schema.stockAdjustments.receiptScanId, id));
   const activeLinked = linked.filter((a) => a.undone === 0);
-  if (activeLinked.length > 0) {
+  if (linked.length > 0) {
+    // The scan's stock changes are on record: reverse exactly
+    // the ones still counting — each is marked undone and its
+    // quantity comes back out of the item's count. (When every
+    // one was already retired — e.g. a settled purchase entry
+    // for one was undone from the Activity log, Beta 0.25 —
+    // there is nothing left to reverse here, and the legacy
+    // line-based fallback below must NOT run: it would reverse
+    // the same stock twice.)
     for (const adj of activeLinked) {
-      statements.push(
-        db
-          .update(schema.stockAdjustments)
-          .set({ undone: 1, undoneAt: new Date() })
-          .where(eq(schema.stockAdjustments.id, adj.id)),
-      );
-      if (adj.appliedAt != null) {
-        statements.push(
-          db.insert(schema.stockAdjustments).values({
-            item: adj.item,
-            delta: -adj.delta,
-            source: "receipt-undo",
-          }),
-        );
-      }
+      await db
+        .update(schema.stockAdjustments)
+        .set({ undone: 1, undoneAt: new Date() })
+        .where(eq(schema.stockAdjustments.id, adj.id));
+      await recordStockChange(ctx, {
+        item: adj.item,
+        delta: -adj.delta,
+        source: "receipt-undo",
+      });
     }
   } else {
-    // Legacy scan (confirmed before adjustments carried the
+    // Legacy scan (confirmed before stock changes carried the
     // scan link): reverse from the confirmed lines stored on
-    // the scan. Per line, retire a matching still-pending
-    // unlinked receipt adjustment when one is there;
-    // otherwise record the compensating adjustment (which is
-    // also the right correction when the original was already
-    // applied to the sheet).
-    let lines: { item: string | null; quantity: number }[] = [];
+    // the scan. Per line, a matching still-active unlinked
+    // receipt change is marked undone, and the line's quantity
+    // comes back out of the item's count either way.
+    let lines: {
+      item: string | null;
+      quantity: number;
+      alreadyCounted?: boolean;
+    }[] = [];
     if (row.linesJson) {
       try {
         const parsed: unknown = JSON.parse(row.linesJson);
@@ -865,12 +1925,20 @@ async function performUndoReceiptScan(
         .select()
         .from(schema.stockAdjustments)
         .where(eq(schema.stockAdjustments.source, "receipt"))
-    ).filter(
-      (a) =>
-        a.receiptScanId == null && a.undone === 0 && a.appliedAt == null,
-    );
+    ).filter((a) => a.receiptScanId == null && a.undone === 0);
     for (const line of lines) {
-      if (line.item == null || line.quantity <= 0) continue;
+      // Already-counted lines (Beta 0.25) recorded nothing at
+      // Confirm, so there is nothing of theirs to reverse —
+      // this matters for a scan whose every line was skipped:
+      // it has no linked adjustments, lands in this legacy
+      // path, and must still reverse nothing.
+      if (
+        line.item == null ||
+        line.quantity <= 0 ||
+        line.alreadyCounted
+      ) {
+        continue;
+      }
       const key = line.item.trim().toLowerCase();
       const idx = pool.findIndex(
         (a) =>
@@ -880,31 +1948,62 @@ async function performUndoReceiptScan(
       const match = idx >= 0 ? pool[idx] : undefined;
       if (match) {
         pool.splice(idx, 1);
-        statements.push(
-          db
-            .update(schema.stockAdjustments)
-            .set({ undone: 1, undoneAt: new Date() })
-            .where(eq(schema.stockAdjustments.id, match.id)),
-        );
-      } else {
-        statements.push(
-          db.insert(schema.stockAdjustments).values({
-            item: line.item,
-            delta: -line.quantity,
-            source: "receipt-undo",
-          }),
-        );
+        await db
+          .update(schema.stockAdjustments)
+          .set({ undone: 1, undoneAt: new Date() })
+          .where(eq(schema.stockAdjustments.id, match.id));
+      }
+      await recordStockChange(ctx, {
+        item: line.item,
+        delta: -line.quantity,
+        source: "receipt-undo",
+      });
+    }
+  }
+  // Shopping List settle reversal (Beta 0.25): the scan's
+  // confirmation settled some items as Purchased on the Shopping
+  // List through the inventory update — purchase entries linked
+  // to this scan's adjustments. Undo those entries and clear
+  // their Purchased stamps (the same stamp clearing
+  // performUndoPurchase does), so the list stops showing the
+  // items as Purchased now that the recording is reversed. A
+  // scan whose settle wrote no entry (the item wasn't on the
+  // list, or was already settled by hand) has nothing here —
+  // those stamps were never this scan's to clear.
+  const linkedIds = new Set(linked.map((a) => a.id));
+  const settleEntries = (
+    await db.select().from(schema.purchaseLog)
+  ).filter(
+    (p) =>
+      p.adjustmentId != null &&
+      linkedIds.has(p.adjustmentId) &&
+      p.undone === 0,
+  );
+  if (settleEntries.length > 0) {
+    const checkedRows = await db.select().from(schema.checkedItems);
+    for (const entry of settleEntries) {
+      await db
+        .update(schema.purchaseLog)
+        .set({ undone: 1, undoneAt: new Date() })
+        .where(eq(schema.purchaseLog.id, entry.id));
+      const entryKey = entry.item.trim().toLowerCase();
+      for (const cr of checkedRows) {
+        if (
+          cr.restockedAt != null &&
+          itemNameOfKey(cr.itemKey).trim().toLowerCase() === entryKey
+        ) {
+          await db
+            .update(schema.checkedItems)
+            .set({ restockedAt: null })
+            .where(eq(schema.checkedItems.itemKey, cr.itemKey));
+        }
       }
     }
   }
-  statements.push(
-    db
-      .update(schema.receiptScans)
-      .set({ undoneAt: new Date(), updatedAt: new Date() })
-      .where(eq(schema.receiptScans.id, id)),
-  );
-  const [first, ...rest] = statements;
-  if (first) await db.batch([first, ...rest]);
+  await db
+    .update(schema.receiptScans)
+    .set({ undoneAt: new Date(), updatedAt: new Date() })
+    .where(eq(schema.receiptScans.id, id));
   ctx.invalidateQueries();
   return { ok: true, error: null };
 }
@@ -947,7 +2046,7 @@ async function performUndoBitStockEvent(
   if (!row) {
     return { ok: false, error: "That count change no longer exists." };
   }
-  if (row.source !== "manual_count") {
+  if (row.source !== "manual_count" && row.source !== "voice_count") {
     return {
       ok: false,
       error:
@@ -1382,7 +2481,9 @@ async function findLastUndoableAction(
     (await db.select().from(schema.stockAdjustments)).filter(
       (r) =>
         r.undone === 0 &&
-        (r.source === "quick-adjust" || r.source === "stocktake") &&
+        (r.source === "quick-adjust" ||
+          r.source === "stocktake" ||
+          r.source === "voice") &&
         !settledAdjIds.has(r.id),
     ),
     (r) => r.createdAt,
@@ -1463,10 +2564,13 @@ async function findLastUndoableAction(
       (c) => performRestoreAlert(c, alert.id));
   }
 
-  // BIT count changes (Inventory-tab manual counts).
+  // BIT count changes (Inventory-tab counts, manual or
+  // confirmed voice updates).
   const countChange = latest(
     (await db.select().from(schema.bitStockEvents)).filter(
-      (r) => r.undone === 0 && r.source === "manual_count",
+      (r) =>
+        r.undone === 0 &&
+        (r.source === "manual_count" || r.source === "voice_count"),
     ),
     (r) => r.createdAt,
   );
@@ -1569,6 +2673,15 @@ const householdSetupAnswers = z.object({
   sharing: z.string().max(80).default(""),
 });
 
+// HIT starter packs (Smoother Inventory Input, slice S1): the
+// response of the bulk pack add — the names actually added and
+// the names skipped because they were already tracked.
+const addHitStarterPackItemsResponse = z.object({
+  ok: z.literal(true),
+  added: z.array(z.string()),
+  skipped: z.array(z.string()),
+});
+
 const SETUP_STARTER_MEALS: Record<
   string,
   { mealType: "breakfast" | "lunch" | "dinner" | "snack"; protein?: string }
@@ -1600,29 +2713,37 @@ const priceInfoShape = z.object({
 const hitListResponse = z.object({
   refreshedAt: z.string().nullable(),
   // Counted-last stamp (audit #16): the most recent daily stock
-  // snapshot date ("YYYY-MM-DD", local) — the last day the
+  // snapshot date ("YYYY-MM-DD", Toronto) — the last day the
   // household's stock was counted into the app. Null when no
   // snapshot exists yet; the page then reads "Not counted yet".
   lastCountedDate: z.string().nullable(),
   totalItems: z.number(),
   inStock: z.number(),
   outOfStock: z.number(),
+  // Retired with the sheet: always 0 (nothing syncs anywhere).
   pendingSyncCount: z.number(),
-  // Items with app-side stock changes the auto-scan hasn't written
-  // to the sheet yet.
+  // Retired with the sheet: always 0 (changes save directly).
   pendingStockCount: z.number(),
   // Every watched (sale-starred) item name, so scans can include
   // them regardless of stock.
   watchedItems: z.array(z.string()),
+  // HIT item pars (2026-11-19): whether the "Turn on Item Pars"
+  // switch in Settings is on. When off, the per-item par values
+  // below are still returned (they are remembered) but the UI
+  // hides them and the Shopping List ignores them.
+  parsEnabled: z.boolean(),
   items: z.array(
     z.object({
       category: z.string(),
       item: z.string(),
-      // Effective stock: last sheet count + unapplied app adjustments.
+      // The item's stock — its stored count in the app's database.
       stock: z.number(),
-      // The count the sheet itself last reported.
+      // Legacy field kept for the client: always the same count
+      // as `stock` (it was the sheet's own count before the sheet
+      // was retired).
       sheetStock: z.number(),
-      // Unapplied app-side change (+ bought / − used), 0 when none.
+      // Legacy field kept for the client: always 0 (changes are
+      // saved to the count directly; nothing is ever pending).
       pendingDelta: z.number(),
       store: z.string(),
       formalName: z.string().nullable(),
@@ -1636,6 +2757,12 @@ const hitListResponse = z.object({
       // Optional expiry date ("YYYY-MM-DD") set in the app; null
       // when none. App-side display data only.
       expiry: z.string().nullable(),
+      // Par level for this item (0 = no par set). Remembered even
+      // while pars are turned off.
+      par: z.number(),
+      // True when pars are on, a par is set, and effective stock
+      // is below that par.
+      belowPar: z.boolean(),
     }),
   ),
 });
@@ -1677,14 +2804,14 @@ function priceCheckPrompt(item: {
     `Price-check a newly added household inventory item: "${item.item}" (category ${item.category}, stock ${item.stock}, usual store ${item.store}).`,
     `The exact product to look up is "${product}"${item.sku ? ` (SKU / item number: ${item.sku})` : ""}.`,
     "",
-    "1. Search for this exact product (same brand and size — never a substitute) in this week's flyers for the household's area, and on the websites of the stores the household shops at. If the usual store above is a membership-only store, only a price from that store counts — never price a membership-store item at another store.",
+    "1. Search for this exact product (same brand and size — never a substitute) in this week's Flipp flyers for Newmarket, Ontario, and on the websites of the stores the household shops at: Walmart (walmart.ca), Real Canadian Superstore, Metro, No Frills, Food Basics, Costco (costco.ca), Canadian Tire, Giant Tiger, FreshCo, and Shoppers Drug Mart. If the usual store above is Costco, only a Costco price counts — never price a Costco item at another store.",
     "2. Determine, from pages you actually opened (never from a search snippet alone, and never guess a price):",
     "   - salePriceCents / saleStore / saleEnd: if the exact product is on sale anywhere in scope, the lowest sale price in cents, the store, and the sale end exactly as the flyer or page states it (e.g. \"6 days left\" if it gives a flyer end date relative to today, or the end date text) — nulls when it is not on sale.",
     "   - regularPriceCents / regularStore: the lowest verified current regular (non-sale) price for the exact product and where — nulls when no verified price can be found.",
     "   - altName / altPriceCents / altStore: ONLY when the exact product is not on sale — a similar alternative product whose price per comparable unit is at or below the exact product's regular price per unit. Nulls when there is no sale-free alternative that beats it, or when no verified regular price exists to compare against.",
     "   - note: one short line summarising what you found (e.g. \"No current sale; cheapest regular price at No Frills\" or \"Nothing verified in this week's flyers or store sites\").",
     `3. Call the saveItemPriceInfo action exactly once with { item: "${item.item}", ... } and the values above (integer cents, e.g. $1.49 is 149).`,
-    "Do not invent prices, SKUs, or sale dates.",
+    "Do not edit any spreadsheet. Do not invent prices, SKUs, or sale dates.",
   ];
   return lines.join("\n");
 }
@@ -1712,6 +2839,308 @@ async function spawnPriceCheck(
   });
   if (!result.ok) return { started: false, error: result.error };
   return { started: true, error: null };
+}
+
+// ---- Sale search / flyer scan shared helpers ------------------
+
+/** The membership stores (the same pair the Shopping List tab
+ * names in MEMBERSHIP_STORES): an item whose usual store is
+ * one of these is a membership item — its alternatives are
+ * priced against it and filed under Membership Alternatives.
+ * Matches the tab's rule: the usual store string IS the
+ * membership store's name (case-insensitive). Returns the
+ * canonical display name, or null for a non-membership store. */
+function membershipStoreOf(
+  store: string | null | undefined,
+): string | null {
+  const s = (store ?? "").trim().toLowerCase();
+  if (s === "costco") return "Costco";
+  if (s === "amazon") return "Amazon";
+  return null;
+}
+
+/** The sale search's anchoring lines — the household's
+ * inputted address + chosen radius and the persisted flyer
+ * tracking state — shared by the full Shopping List sale
+ * search (refreshList) and the per-item quick scan
+ * (startOutOfStockScan), so both searches work from the same
+ * area and the same tracked-store picture. */
+async function saleSearchContextLines(
+  ctx: Ctx,
+): Promise<{ areaLine: string; trackedLine: string }> {
+  const db = ctx.db<typeof schema>();
+  const areaRows = await db.select().from(schema.saleSearchSettings);
+  const area = areaRows[0];
+  const flyerRows = await db.select().from(schema.storeFlyerStatus);
+  const areaLine = area?.homeAddress
+    ? `The household's inputted address is: ${area.homeAddress}. Their chosen search radius is ${area.radiusKm != null ? `${area.radiusKm} km` : "not set — use 15 km"}.`
+    : "The household has not inputted a home address in Settings yet: run this search around Newmarket, Ontario for the stores on the list and the chains named below, as before.";
+  const trackedLine =
+    flyerRows.length > 0
+      ? `Stores already tracked for flyers (keep checking every one of them): ${flyerRows
+          .map((r) =>
+            r.status === "found"
+              ? `${r.store} (flyer found on ${r.flyerSource === "website" ? "its website" : "Flipp"})`
+              : r.status === "provisional_flyerless"
+                ? `${r.store} (no flyer in ${r.missCount} consecutive search${r.missCount === 1 ? "" : "es"} — provisionally flyerless, still being confirmed)`
+                : r.status === "confirmed_flyerless"
+                  ? `${r.store} (confirmed flyerless — keep checking in case a flyer appears)`
+                  : `${r.store} (no flyer found yet)`,
+          )
+          .join("; ")}.`
+      : "No stores are tracked for flyers yet — this search starts the tracking.";
+  return { areaLine, trackedLine };
+}
+
+type StoreFlyerOutcome = {
+  store: string;
+  outcome: "flipp" | "website" | "none";
+  flyerUrl: string | null;
+};
+
+/** Builds the statements applying one search's per-store
+ * flyer outcomes to the persisted store_flyer_status (Derek,
+ * 2026-11-22), shared by the full sale search's hand-back
+ * (saveSaleSearchResults) and the quick scan's
+ * (saveOutOfStockScan) so both advance flyer tracking by the
+ * same rules: a found flyer resets the store to "found" (with
+ * where it was found) and clears its miss count; a "none"
+ * outcome — a full Flipp + website check with no flyer —
+ * advances the consecutive miss count, the FIRST miss deems
+ * the store provisionally flyerless and notifies the user
+ * through the alerts feed (once, at that transition), and the
+ * store is confirmed flyerless only when the count reaches 8
+ * — the provisional search plus 7 MORE no-flyer searches. A
+ * store reported twice in one hand-back counts once. */
+async function buildFlyerOutcomeStatements(
+  ctx: Ctx,
+  outcomes: StoreFlyerOutcome[],
+  now: Date,
+): Promise<{
+  statements: BatchItem<"sqlite">[];
+  flyerlessNotified: string[];
+}> {
+  const db = ctx.db<typeof schema>();
+  const statements: BatchItem<"sqlite">[] = [];
+  const flyerlessNotified: string[] = [];
+  if (outcomes.length === 0) return { statements, flyerlessNotified };
+  const flyerRows = await db.select().from(schema.storeFlyerStatus);
+  const flyerByName = new Map(
+    flyerRows.map((r) => [r.store.trim().toLowerCase(), r]),
+  );
+  const seenStores = new Set<string>();
+  for (const sr of outcomes) {
+    const nameKey = sr.store.trim().toLowerCase();
+    if (!nameKey || seenStores.has(nameKey)) continue;
+    seenStores.add(nameKey);
+    const prev = flyerByName.get(nameKey);
+    const displayStore = prev?.store ?? sr.store.trim();
+    if (sr.outcome === "flipp" || sr.outcome === "website") {
+      statements.push(
+        db
+          .insert(schema.storeFlyerStatus)
+          .values({
+            store: displayStore,
+            status: "found",
+            flyerSource: sr.outcome,
+            flyerUrl: sr.flyerUrl ?? null,
+            missCount: 0,
+            lastCheckedAt: now,
+            updatedAt: now,
+          })
+          .onConflictDoUpdate({
+            target: schema.storeFlyerStatus.store,
+            set: {
+              status: "found",
+              flyerSource: sr.outcome,
+              flyerUrl: sr.flyerUrl ?? null,
+              missCount: 0,
+              lastCheckedAt: now,
+              updatedAt: now,
+            },
+          }),
+      );
+      continue;
+    }
+    const misses = (prev?.missCount ?? 0) + 1;
+    const alreadyFlyerless =
+      prev?.status === "provisional_flyerless" ||
+      prev?.status === "confirmed_flyerless";
+    const status =
+      prev?.status === "confirmed_flyerless" || misses >= 8
+        ? "confirmed_flyerless"
+        : "provisional_flyerless";
+    statements.push(
+      db
+        .insert(schema.storeFlyerStatus)
+        .values({
+          store: displayStore,
+          status,
+          flyerSource: null,
+          flyerUrl: null,
+          missCount: misses,
+          lastCheckedAt: now,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: schema.storeFlyerStatus.store,
+          set: {
+            status,
+            flyerSource: null,
+            flyerUrl: null,
+            missCount: misses,
+            lastCheckedAt: now,
+            updatedAt: now,
+          },
+        }),
+    );
+    if (!alreadyFlyerless) {
+      flyerlessNotified.push(displayStore);
+      statements.push(
+        db.insert(schema.alerts).values({
+          kind: "info",
+          title: `No flyer found for ${displayStore}`,
+          body: `The latest sale search checked Flipp and ${displayStore}'s own website and found no flyer for ${displayStore}, so it's marked provisionally flyerless. The next 7 searches keep checking — it will only be confirmed flyerless if none of them finds a flyer either, and a flyer turning up at any point clears this.`,
+          item: null,
+        }),
+      );
+    }
+  }
+  return { statements, flyerlessNotified };
+}
+
+/** Prompt for the quick flyer scan spawned when one item goes
+ * onto the Shopping List out of stock (Derek, 2026-11-28):
+ * the full sale search's procedure narrowed to a single item
+ * — check just this item against the current flyer update —
+ * plus, for a membership-store item, the hunt for a
+ * non-membership alternative to file under Membership
+ * Alternatives. */
+function outOfStockScanPrompt(args: {
+  item: string;
+  store: string;
+  membershipStore: string | null;
+  areaLine: string;
+  trackedLine: string;
+}): string {
+  const lines = [
+    `Run a quick flyer scan for ONE Shopping List item that just ran out of stock: "${args.item}" (usual store ${args.store || "not recorded"}). This is the single-item version of the Shopping List sale search: check just this item against the current flyer update — this week's flyers — and report back through saveOutOfStockScan. Do NOT read any Google Sheet in this task.`,
+    "",
+    `THE SEARCH AREA: ${args.areaLine}`,
+    `FLYER TRACKING: ${args.trackedLine}`,
+    "",
+    "1. Look for the current flyers of the stores near the household that could carry this item: search Flipp first for each store's flyers near the household's address, and if Flipp does not have a store, search the internet for the store's own website and look for a flyer there. The stores: the item's usual store first, then the other stores the household shops at (Walmart (walmart.ca), Real Canadian Superstore, Metro, No Frills, Food Basics, Costco (costco.ca), Canadian Tire, Giant Tiger, FreshCo, and Shoppers Drug Mart).",
+    "2. Cross-reference every flyer you found against THIS item only, and search the wider internet (the stores' own websites and other retailer pages) for its current price and sale status. Use the exact product — same brand and size, never a substitute." +
+      (args.membershipStore
+        ? ` The item's usual store is ${args.membershipStore}, so for the item itself only a ${args.membershipStore} price counts — never price it at another store in the item's own result (the alternative in step 3 is where another store's price belongs).`
+        : " If the item's usual store is Costco, only a Costco price counts — never price a Costco item at another store."),
+    "3. Base every price on a page you actually opened and verified — never a search snippet alone, and never guess a price, a sale end, a flyer, or a URL. For the item, report:",
+    "   - bestPrice: the verified current price, written like \"$3.97\" — when the page states a savings amount for a sale price, include it in the app's format: \"$3.97 (Save $1.00)\". If the item is on sale, report the sale price; if it is not on sale but you verified its current regular price, report that instead (endOfSale null). If you could not verify any current price, report bestPrice null and null source fields: the app clears any stale price rather than keep it.",
+    "   - buyAt: the store selling at that price. endOfSale: the sale end exactly as the flyer or page states it (null for a regular price or when none is stated). exactProduct: the exact product name / size the price is for.",
+    "   - sourceUrl / sourceType / sourceStore: the exact page you verified the price on — the Flipp flyer/item URL (sourceType \"flipp\") or the store product-page URL (sourceType \"website\") — and that store's name as sourceStore. A price reported WITHOUT a verified source page is rejected by the app (no source, no sale), so if you cannot open and verify the page, do not report the price.",
+  ];
+  if (args.membershipStore) {
+    lines.push(
+      `4. This item's usual store, ${args.membershipStore}, is a MEMBERSHIP store, so also look for an alternative: the same product at a store near the household that needs no membership — or, if the exact product is not sold outside ${args.membershipStore}, a comparable alternative product there. Check the non-membership stores' current flyers and websites (Walmart, Real Canadian Superstore, Metro, No Frills, Food Basics, Canadian Tire, Giant Tiger, FreshCo, Shoppers Drug Mart). Report the best verified alternative as the "alternative" object with the same fields (bestPrice, buyAt, endOfSale, exactProduct, sourceUrl, sourceType, sourceStore): its price in the same format, and when you verified ${args.membershipStore}'s own current price for the item, end the bracket with it for comparison — e.g. "$15.99 (Save $3.00, ${args.membershipStore} $18.99)". The alternative needs its own verified source page under the same rule; if you cannot verify any alternative, report alternative as null — never invent one.`,
+      `5. Call the saveOutOfStockScan action exactly once with { item: "${args.item}", bestPrice, buyAt, endOfSale, exactProduct, sourceUrl, sourceType, sourceStore, alternative, storeFlyerResults: [ one entry per store you checked: { store: <the store's name>, outcome: "flipp" if you found its flyer on Flipp, "website" if you found its flyer on the store's own website, "none" if a full Flipp + website check found no flyer, flyerUrl: <the flyer page URL when found, otherwise null> } ] }.`,
+      "6. If the scan cannot be carried out at all (for example Flipp and the store sites are unreachable), still call saveOutOfStockScan exactly once, with { item: \"" +
+        args.item +
+        '", error: "<the real reason, in plain words>" }, so the app shows the user what went wrong instead of a silent timeout.',
+    );
+  } else {
+    lines.push(
+      `4. Call the saveOutOfStockScan action exactly once with { item: "${args.item}", bestPrice, buyAt, endOfSale, exactProduct, sourceUrl, sourceType, sourceStore, alternative: null, storeFlyerResults: [ one entry per store you checked: { store: <the store's name>, outcome: "flipp" if you found its flyer on Flipp, "website" if you found its flyer on the store's own website, "none" if a full Flipp + website check found no flyer, flyerUrl: <the flyer page URL when found, otherwise null> } ] }.`,
+      "5. If the scan cannot be carried out at all (for example Flipp and the store sites are unreachable), still call saveOutOfStockScan exactly once, with { item: \"" +
+        args.item +
+        '", error: "<the real reason, in plain words>" }, so the app shows the user what went wrong instead of a silent timeout.',
+    );
+  }
+  lines.push("Do not edit any spreadsheet. Do not invent prices, sale dates, flyers, or URLs.");
+  return lines.join("\n");
+}
+
+/** Starts (or declines to restart) one item's quick flyer
+ * scan. The scan record is the dedupe: a scan already running
+ * (and not stalled) is left alone, and — unless `force` marks
+ * a brand-new out-of-stock episode (the recordStockChange
+ * transition, where the item demonstrably just ran out) — a
+ * scan already done for this episode is not repeated. A
+ * failed scan may be retried by a later call. When the task
+ * cannot be started, the record is marked failed with the
+ * reason, so the item's row shows it instead of spinning. */
+async function startOutOfStockScan(
+  ctx: Ctx,
+  item: string,
+  store: string,
+  force: boolean,
+): Promise<{ started: boolean; already: boolean; error: string | null }> {
+  const db = ctx.db<typeof schema>();
+  const nameKey = item.trim().toLowerCase();
+  const scanRows = await db.select().from(schema.outOfStockScans);
+  const existing = scanRows.find(
+    (r) => r.item.trim().toLowerCase() === nameKey,
+  );
+  if (
+    existing &&
+    existing.status === "running" &&
+    existing.startedAt &&
+    !isStuckPending(existing.startedAt)
+  ) {
+    return { started: false, already: true, error: null };
+  }
+  if (existing && existing.status === "done" && !force) {
+    return { started: false, already: true, error: null };
+  }
+  const membershipStore = membershipStoreOf(store);
+  const startedAt = new Date();
+  await db
+    .insert(schema.outOfStockScans)
+    .values({
+      item,
+      status: "running",
+      membershipStore,
+      startedAt,
+      finishedAt: null,
+      error: null,
+    })
+    .onConflictDoUpdate({
+      target: schema.outOfStockScans.item,
+      set: {
+        status: "running",
+        membershipStore,
+        startedAt,
+        finishedAt: null,
+        error: null,
+      },
+    });
+  const { areaLine, trackedLine } = await saleSearchContextLines(ctx);
+  const slug =
+    item
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 40) || "item";
+  const result = await ctx.agent.spawnTask(
+    outOfStockScanPrompt({ item, store, membershipStore, areaLine, trackedLine }),
+    {
+      expectsAction: "saveOutOfStockScan",
+      dedupeKey: `out-of-stock-scan-${slug}`,
+    },
+  );
+  if (!result.ok) {
+    await db
+      .update(schema.outOfStockScans)
+      .set({
+        status: "failed",
+        finishedAt: new Date(),
+        error: `The quick flyer scan couldn't be started: ${result.error}`,
+      })
+      .where(eq(schema.outOfStockScans.item, item));
+    ctx.invalidateQueries();
+    return { started: false, already: false, error: result.error };
+  }
+  ctx.invalidateQueries();
+  return { started: true, already: false, error: null };
 }
 
 // ---- Meal Planner helpers --------------------------------------------
@@ -1762,6 +3191,34 @@ const ingredientOut = z.object({
 // The four meal types a meal idea or a day's pick can be for.
 const mealTypeEnum = z.enum(["breakfast", "lunch", "dinner", "snack"]);
 
+// Duplicate guard for meal creation (Derek, 2026-11-22): a new meal
+// idea is a DOUBLE when a non-system meal already carries the same
+// name — compared trimmed and case-insensitively — under the SAME
+// meal type. The same recipe under a DIFFERENT meal type is
+// deliberate (French Onion Soup is filed under both lunch and
+// dinner) and stays allowed. Every action that creates a meal idea
+// checks this first and refuses a double instead of saving a second
+// copy (addRecipeToMealTypes skips-and-reports instead, since it
+// files one recipe under several types in a single call).
+function findMealDouble(
+  meals: { name: string; mealType: string; isSystem: number }[],
+  name: string,
+  mealType: string,
+): boolean {
+  const key = name.trim().toLowerCase();
+  return meals.some(
+    (m) =>
+      m.isSystem !== 1 &&
+      m.mealType === mealType &&
+      m.name.trim().toLowerCase() === key,
+  );
+}
+
+function duplicateMealMessage(name: string, mealType: string): string {
+  const slot = mealType === "snack" ? "a snack" : mealType;
+  return `“${name.trim()}” is already on your Meal List for ${slot} — it wasn't added again. Use the one that's already there.`;
+}
+
 // A day can hold at most this many picks, in any mix of meal types.
 const MAX_PICKS_PER_DAY = 5;
 
@@ -1805,6 +3262,10 @@ const plannerResponse = z.object({
       proteinLabel: z.string().nullable(),
       servings: z.number(),
       variant: z.string().nullable(),
+      // True when the pick is the built-in "Leftovers" option
+      // (backed by a system meal row): it displays as "Leftovers"
+      // and never affects inventory counts.
+      leftovers: z.boolean(),
     }),
   ),
   inventory: z.array(
@@ -1906,7 +3367,14 @@ async function loadPlanner(ctx: Ctx): Promise<PlannerResponse> {
     pickCountByMeal.set(pick.mealId, (pickCountByMeal.get(pick.mealId) ?? 0) + 1);
   }
 
-  const meals: PlannerResponse["meals"] = mealRows.map((meal) => {
+  // The built-in "Leftovers" system meals (one per meal type) back
+  // Leftovers picks but are never listed as meal ideas.
+  const systemMealIds = new Set(
+    mealRows.filter((m) => m.isSystem === 1).map((m) => m.id),
+  );
+  const meals: PlannerResponse["meals"] = mealRows
+    .filter((meal) => meal.isSystem !== 1)
+    .map((meal) => {
     const proteins = proteinRows
       .filter((p) => p.mealId === meal.id)
       .map((p) => {
@@ -1960,6 +3428,7 @@ async function loadPlanner(ctx: Ctx): Promise<PlannerResponse> {
           : null,
       servings: pick.servings,
       variant: pick.variant,
+      leftovers: systemMealIds.has(pick.mealId),
     }))
     .sort(
       (a, b) =>
@@ -2056,11 +3525,60 @@ type InventoryEntry = {
   formalName: string | null;
   /** Effective stock (sheet count + unapplied app adjustments). */
   stock: number;
+  /** The item's HIT List category — decides food vs non-food. */
+  category: string;
 };
 
-/** The whole inventory as matching candidates: sheet rows merged
- * with app-added items (which contribute their formal names), with
- * effective stock — the same merge getHitList shows. */
+// ---- Food vs non-food inventory ------------------------------------
+//
+// Recipe features may only treat FOOD as recipe-usable stock — a
+// Swiffer pad is not an ingredient (Derek, 2026-11-25). Whether an
+// item is food is decided from its HIT List category, with the
+// item's own name as the tiebreak, and the benefit of the doubt
+// always goes against food:
+//   - a category that plainly names a non-food area (cleaning,
+//     laundry, pet supplies, bathroom / personal care, outdoors, …)
+//     excludes everything in it;
+//   - a category that plainly names a food area (pantry, freezer,
+//     produce, cooking, …) includes its items, unless the item's
+//     own name plainly names a supply or tool (bags, foil, wrap,
+//     filters, soap, …) — Derek's "Kitchen Cooking" holds both
+//     Olive Oil and Tin Foil, so the name check runs there too;
+//   - a category that says neither (Misc., Other, a bare
+//     "Kitchen") is decided by the item's name alone: a plainly
+//     food name counts, a plainly non-food name doesn't, and
+//     anything genuinely unclear is left out.
+// The client carries the same rule for the Recipe Generator
+// library's quick picks (hitItemIsFood in MealPlannerTab.tsx) —
+// keep the two in step.
+
+const NON_FOOD_CATEGORY_RE =
+  /clean|laundry|detergent|household supplies|\bpets?\b|bath|personal care|hygiene|toiletr|beauty|cosmetic|outdoor|garden|yard|hardware|automotive|office supplies/;
+const FOOD_CATEGORY_RE =
+  /food|grocer|pantry|freezer|frozen|fridge|refrigerat|dairy|produce|fruit|vegetab|\bveg\b|meat|seafood|protein|bakery|baking|bread|cooking|spice|herb|condiment|sauce|snack|beverage|drink|canned|breakfast|cereal|deli/;
+const NON_FOOD_ITEM_RE =
+  /swiffer|cleaner|cleaning|detergent|disinfect|bleach|\bsoap\b|garbage|trash|\bbags?\b|\bfoil\b|saran|cling|parchment|paper towel|toilet paper|napkin|tissue|sponge|scrub|dishwasher|\bfilters?\b|batter(?:y|ies)|\bbulb\b|poop|litter|\bpee pads?\b|deodor|shampoo|toothpaste|toothbrush|mouth ?wash|lotion|sunscreen|air freshener|wallflower/;
+const FOOD_ITEM_RE =
+  /chicken|beef|pork|lamb|turkey|bacon|sausage|\bham\b|fish|salmon|tuna|shrimp|\beggs?\b|milk|cheese|butter|cream|yogurt|rice|pasta|noodle|bread|flour|sugar|\bsalt\b|pepper|\boil\b|sauce|fruit|apple|banana|potato|onion|garlic|tomato|carrot|\bbeans?\b|lentil|oat|cereal|coffee|\btea\b|juice|honey|\bjam\b|peanut|almond|walnut|dumpling|bison|hemp|protein powder/;
+
+/** True when a HIT List item counts as food for recipe purposes. */
+function hitItemIsFood(category: string, item: string): boolean {
+  const cat = category.trim().toLowerCase();
+  const name = item.trim().toLowerCase();
+  if (NON_FOOD_CATEGORY_RE.test(cat)) return false;
+  if (NON_FOOD_ITEM_RE.test(name)) return false;
+  if (FOOD_CATEGORY_RE.test(cat)) return true;
+  return FOOD_ITEM_RE.test(name);
+}
+
+/** The recipe-usable inventory as matching candidates: sheet rows
+ * merged with app-added items (which contribute their formal
+ * names), with effective stock — the same merge getHitList shows —
+ * restricted to FOOD items only (see hitItemIsFood above): every
+ * caller of this loader is recipe machinery (Recipe Needs,
+ * getIngredientCoverage, the need-price checks, and the Recipe
+ * Generator's library search), and none of them may treat a
+ * cleaning or household item as an ingredient in stock. */
 async function loadInventoryEntries(ctx: Ctx): Promise<InventoryEntry[]> {
   const db = ctx.db<typeof schema>();
   const [hitRows, addedRows] = await Promise.all([
@@ -2074,6 +3592,7 @@ async function loadInventoryEntries(ctx: Ctx): Promise<InventoryEntry[]> {
       item: r.item,
       formalName: null,
       stock: effective.get(r.item.trim().toLowerCase()) ?? r.stock,
+      category: r.category,
     });
   }
   for (const r of addedRows) {
@@ -2086,10 +3605,11 @@ async function loadInventoryEntries(ctx: Ctx): Promise<InventoryEntry[]> {
         item: r.item,
         formalName: r.formalName,
         stock: effective.get(key) ?? r.stock,
+        category: r.category,
       });
     }
   }
-  return [...byKey.values()];
+  return [...byKey.values()].filter((e) => hitItemIsFood(e.category, e.item));
 }
 
 /**
@@ -2367,19 +3887,19 @@ function recipeNeedsPricePrompt(
     )
     .join("\n");
   return [
-    `Price-check the still-needed ingredients of the recipe "${mealName}" for a household shopping list.`,
+    `Price-check the still-needed ingredients of the recipe "${mealName}" for a household shopping list in Newmarket, Ontario.`,
     "Ingredients needed:",
     list,
     "",
     "For EACH ingredient:",
-    "1. Search for it in this week's flyers for the household's area, and on the websites of the stores the household shops at. The ingredient is a plain grocery item, not one specific brand: a standard product for that ingredient is the match (for fresh produce / meat / dairy, the store's usual product for it).",
+    "1. Search for it in this week's Flipp flyers for Newmarket, Ontario, and on the websites of the stores the household shops at: Walmart (walmart.ca), Real Canadian Superstore, Metro, No Frills, Food Basics, Costco (costco.ca), Canadian Tire, Giant Tiger, FreshCo, and Shoppers Drug Mart. The ingredient is a plain grocery item, not one specific brand: a standard product for that ingredient is the match (for fresh produce / meat / dairy, the store's usual product for it).",
     "2. Determine, from pages you actually opened (never from a search snippet alone, and never guess a price):",
     "   - salePriceCents / saleStore / saleEnd: if the ingredient is on sale anywhere in scope, the lowest sale price in cents (for the standard pack / per-unit basis the page states), the store, and the sale end exactly as the flyer or page states it — nulls when it is not on sale.",
     "   - regularPriceCents / regularStore: the lowest verified current regular (non-sale) price and where — nulls when no verified price can be found.",
     "   - sourceUrl / sourceType: the exact page the price you report was verified on — the Flipp flyer/item URL (sourceType \"flipp\") or the store product-page URL (sourceType \"website\").",
     "   - note: one short line summarising what you found (e.g. \"On sale at Metro until Wednesday\" or \"No sale; cheapest regular price at No Frills\").",
     `3. Call the saveRecipeNeedPrices action exactly once with { mealId: ${mealId}, results: [ { ingredient, salePriceCents, saleStore, saleEnd, regularPriceCents, regularStore, note, sourceUrl, sourceType }, … ] } — one result per ingredient above, echoing each ingredient's name EXACTLY as written in the list. Prices are integer cents (e.g. $1.49 is 149); use null for anything you could not verify.`,
-    "Do not invent prices, stores, or sale dates.",
+    "Do not edit any spreadsheet. Do not invent prices, stores, or sale dates.",
   ].join("\n");
 }
 
@@ -2791,6 +4311,1697 @@ function parseWebRecipeLoad(row: {
   return { name: row.title, servings: row.servings, ingredients, steps };
 }
 
+// ---- TheMealDB recipe library ---------------------------------------
+// The Recipe Generator's reserve library (ensureRecipeReserves /
+// serveReserveRecipe / pickReserveRecipe) reads TheMealDB's free
+// public API (no key for the basic tier): filter.php?i=<ingredient>
+// lists the meals using one ingredient, filter.php?c=<category>
+// lists a category (the Vegetarian reserve), lookup.php?i=<idMeal>
+// returns one meal in full (ingredients with measures, method,
+// photo). Recipes are NEVER invented here — every name,
+// ingredient, measure, and step comes from the API response, and
+// when the API can't be reached the serve says so plainly.
+// Meal photos are copied into the app's own blob storage on first
+// sight (key mealdb/thumb-<idMeal>.jpg) and served from there, so
+// the client never renders the library's CDN URLs directly.
+
+const MEALDB_API_BASE = "https://www.themealdb.com/api/json/v1/1";
+
+/** One TheMealDB API call; null when the library can't be reached
+ *  or the response isn't the expected JSON object. A reachable
+ *  "no matches" answer is an object with meals: null, NOT null
+ *  here — that's how the caller tells "unreachable" from "empty". */
+async function fetchMealDb(path: string): Promise<Record<string, unknown> | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  try {
+    const res = await fetch(`${MEALDB_API_BASE}/${path}`, {
+      headers: {
+        "User-Agent": "HitBit/0.23 (recipe library search)",
+        Accept: "application/json",
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const body: unknown = await res.json().catch(() => null);
+    if (typeof body !== "object" || body === null) return null;
+    return body as Record<string, unknown>;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const UNICODE_FRACTIONS: Record<string, number> = {
+  "¼": 0.25,
+  "½": 0.5,
+  "¾": 0.75,
+  "⅓": 1 / 3,
+  "⅔": 2 / 3,
+  "⅛": 0.125,
+  "⅜": 0.375,
+  "⅝": 0.625,
+  "⅞": 0.875,
+};
+
+/**
+ * Splits a TheMealDB measure ("1 1/2 cups", "175g", "2 tbs
+ * chopped", "Juice of 1", "to serve") into a numeric quantity and
+ * the remaining unit text, for the coverage machinery and for
+ * saving to the Meal List. The raw measure string is always kept
+ * alongside for display, exactly as the library states it; a
+ * measure with no leading amount ("to serve", "Pinch") parses to
+ * quantity null with the whole text as the unit.
+ */
+function parseMealDbMeasure(measure: string): {
+  quantity: number | null;
+  unit: string | null;
+} {
+  const raw = measure.trim();
+  if (!raw) return { quantity: null, unit: null };
+  const amountMatch = raw.match(
+    /^(\d+\s+\d+\s*\/\s*\d+|\d+\s*\/\s*\d+|\d+(?:\.\d+)?|[¼½¾⅓⅔⅛⅜⅝⅞])([¼½¾⅓⅔⅛⅜⅝⅞])?/,
+  );
+  let quantity: number | null = null;
+  let rest = raw;
+  if (amountMatch) {
+    const head = (amountMatch[1] ?? "").trim();
+    let value: number | null = null;
+    if (/^\d+\s+\d+\s*\/\s*\d+$/.test(head)) {
+      const [whole = "0", frac = "0/1"] = head.split(/\s+/);
+      const [num = "0", den = "1"] = frac.split("/");
+      const d = Number(den);
+      value = d > 0 ? Number(whole) + Number(num) / d : Number(whole);
+    } else if (/^\d+\s*\/\s*\d+$/.test(head)) {
+      const [num = "0", den = "1"] = head.split("/");
+      const d = Number(den);
+      value = d > 0 ? Number(num) / d : null;
+    } else if (/^\d/.test(head)) {
+      value = Number(head);
+    } else {
+      value = UNICODE_FRACTIONS[head] ?? null;
+    }
+    if (value != null && amountMatch[2]) {
+      value += UNICODE_FRACTIONS[amountMatch[2]] ?? 0;
+    }
+    if (value != null && Number.isFinite(value) && value > 0) {
+      quantity = Math.round(value * 1000) / 1000;
+      rest = raw.slice(amountMatch[0].length).trim();
+    }
+  }
+  return { quantity, unit: rest ? rest.slice(0, 40) : null };
+}
+
+/** TheMealDB methods arrive as paragraphs separated by newlines,
+ *  sometimes with "STEP n" markers or bare step numbers on their
+ *  own lines (and occasionally numbered paragraphs) — split into
+ *  ordered steps, dropping the markers since the list itself
+ *  numbers them. */
+function splitMealDbSteps(instructions: string): string[] {
+  return instructions
+    .split(/\r\n|\r|\n/)
+    .map((s) =>
+      s
+        .trim()
+        .replace(/^step\s*\d+\s*[:.]?\s*/i, "")
+        .replace(/^\d{1,2}\s*[.)]\s+/, "")
+        .trim(),
+    )
+    .filter(
+      (s) =>
+        s.length > 0 &&
+        !/^step\s*\d+$/i.test(s) &&
+        !/^\d{1,2}\s*[.)]?$/.test(s),
+    );
+}
+
+/**
+ * The app-owned copy of a meal's photo: fetched once from the
+ * library, stored as a blob, and served from the app's own
+ * storage after that. Null when the photo can't be fetched (the
+ * recipe then renders without one — never a remote URL).
+ */
+async function mealDbImageUrl(
+  ctx: Ctx,
+  idMeal: string,
+  thumbUrl: string,
+): Promise<string | null> {
+  const key = `mealdb/thumb-${idMeal}.jpg`;
+  try {
+    const head = await ctx.blobs.head(key);
+    if (!head) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12000);
+      try {
+        const res = await fetch(thumbUrl, {
+          headers: { "User-Agent": "HitBit/0.23 (recipe library search)" },
+          signal: controller.signal,
+        });
+        if (!res.ok) return null;
+        const contentType = res.headers.get("content-type") ?? "";
+        if (!contentType.startsWith("image/")) return null;
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        if (bytes.length === 0 || bytes.length > 3_000_000) return null;
+        await ctx.blobs.put(key, bytes, { contentType: "image/jpeg" });
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    return await ctx.blobs.getUrl(key);
+  } catch {
+    return null;
+  }
+}
+
+const libraryRecipeOut = z.object({
+  // TheMealDB's own meal id.
+  id: z.string(),
+  name: z.string(),
+  category: z.string().nullable(),
+  area: z.string().nullable(),
+  // App-owned copy of the library photo (blob URL), or null.
+  imageUrl: z.string().nullable(),
+  // The original recipe page the library record points at
+  // (its strSource), when it carries one.
+  sourceUrl: z.string().nullable(),
+  // The site the recipe comes from, named beside its source
+  // link: "TheMealDB" for library recipes, the source site's
+  // own name for web-sourced reserve recipes.
+  sourceSite: z.string().nullable(),
+  ingredients: z.array(
+    z.object({
+      name: z.string(),
+      // The measure exactly as the library states it ("1 1/2 cups").
+      measure: z.string(),
+      quantity: z.number().nullable(),
+      unit: z.string().nullable(),
+    }),
+  ),
+  steps: z.array(z.string()),
+  // Which of the searched items this recipe matched on.
+  matchedItems: z.array(z.string()),
+  // The app's own ingredient coverage for this recipe, computed
+  // with the same machinery getRecipeNeeds / getIngredientCoverage
+  // use: per ingredient covered / short / missing against the
+  // HIT List, plus the covered/total fraction.
+  coverage: z.object({
+    coveredCount: z.number(),
+    totalCount: z.number(),
+    entries: z.array(coverageEntryShape),
+  }),
+});
+
+type LibraryRecipeOut = z.infer<typeof libraryRecipeOut>;
+
+// ---- Saved-recipe exclusion (airtight) ------------------------------
+// A library recipe the user has saved to the Meal List is OUT of
+// the generator completely — never served, never held in a
+// reserve (Derek, 2026-11-25). Two identities guard it:
+//   1. TheMealDB's own id: recorded on the saved meal
+//      (meals.library_recipe_id) by the library save path, and in
+//      library_recipe_exclusions when a pick is resolved — an id
+//      match excludes outright.
+//   2. A normalised name match as the backstop, for copies saved
+//      through other paths that carry no library id (Derek's
+//      "Filipino Chicken Adobo (Flavour Kapow!)" came in through
+//      the curated web-recipe flow): names are lowercased,
+//      punctuation-stripped and word-split, and a library recipe
+//      is excluded when its name EQUALS a saved name or when one
+//      name's words wholly contain the other's (with at least 2
+//      words on the contained side, so a one-word meal like
+//      "Spaghetti" only ever matches exactly). Saved names are
+//      every meal's name plus the source names recorded for
+//      TheMealDB saves in meal_sources.
+// Recipes removed for being denied twice live in
+// library_recipe_exclusions too and are excluded by id forever.
+
+/** Lowercase, punctuation-free, single-spaced recipe name. */
+function normRecipeName(s: string): string {
+  return s
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function recipeNameWords(s: string): Set<string> {
+  const n = normRecipeName(s);
+  return new Set(n ? n.split(" ") : []);
+}
+
+/** True when a library recipe name matches a saved meal name:
+ *  exact normalised equality, or whole-word containment either
+ *  way with ≥2 words on the contained side. */
+function libraryNameIsSaved(
+  libraryName: string,
+  savedNames: readonly string[],
+): boolean {
+  const libNorm = normRecipeName(libraryName);
+  if (!libNorm) return false;
+  const libWords = recipeNameWords(libraryName);
+  for (const saved of savedNames) {
+    if (normRecipeName(saved) === libNorm) return true;
+    const savedWords = recipeNameWords(saved);
+    if (
+      libWords.size >= 2 &&
+      [...libWords].every((w) => savedWords.has(w))
+    )
+      return true;
+    if (
+      savedWords.size >= 2 &&
+      [...savedWords].every((w) => libWords.has(w))
+    )
+      return true;
+  }
+  return false;
+}
+
+type LibraryExclusions = {
+  /** Recipe ids that may never be served or held again. */
+  ids: Set<string>;
+  /** Raw saved names for the name-match backstop. */
+  savedNames: string[];
+  isExcluded: (id: string, name: string) => boolean;
+};
+
+async function loadLibraryExclusions(
+  ctx: Ctx,
+  opts?: { includeSaved?: boolean },
+): Promise<LibraryExclusions> {
+  const db = ctx.db<typeof schema>();
+  const [mealRows, sourceRows, exclusionRows] = await Promise.all([
+    db
+      .select({
+        name: schema.meals.name,
+        libraryRecipeId: schema.meals.libraryRecipeId,
+      })
+      .from(schema.meals),
+    db
+      .select({ sourceName: schema.mealSources.sourceName })
+      .from(schema.mealSources)
+      .where(eq(schema.mealSources.sourceSite, "TheMealDB")),
+    db.select().from(schema.libraryRecipeExclusions),
+  ]);
+  const ids = new Set<string>();
+  const savedNames: string[] = [];
+  // The Recipe Swipe's include-saved setting (Derek, 2026-11-27)
+  // lets recipes already on the Meal List into the swipe deck
+  // for fun: the saved-meal identities (meal library ids, meal
+  // names, TheMealDB source names, and the "saved" exclusion
+  // rows) then don't exclude. Recipes removed for being denied
+  // twice stay out either way — a "denied" row always excludes.
+  const includeSaved = opts?.includeSaved === true;
+  if (!includeSaved) {
+    for (const r of mealRows) {
+      savedNames.push(r.name);
+      if (r.libraryRecipeId) ids.add(r.libraryRecipeId);
+    }
+    for (const r of sourceRows) savedNames.push(r.sourceName);
+  }
+  for (const r of exclusionRows) {
+    if (includeSaved && r.reason !== "denied") continue;
+    ids.add(r.recipeId);
+    savedNames.push(r.recipeName);
+  }
+  return {
+    ids,
+    savedNames,
+    isExcluded: (id, name) =>
+      ids.has(id) || libraryNameIsSaved(name, savedNames),
+  };
+}
+
+// ---- Library stub fetches -------------------------------------------
+
+type MealDbStub = { id: string; name: string; thumb: string | null };
+
+function mealDbStubsFromBody(body: Record<string, unknown> | null): {
+  reachable: boolean;
+  stubs: MealDbStub[];
+} {
+  if (body === null) return { reachable: false, stubs: [] };
+  const meals = body.meals;
+  if (!Array.isArray(meals)) return { reachable: true, stubs: [] };
+  const stubs: MealDbStub[] = [];
+  for (const m of meals) {
+    if (typeof m !== "object" || m === null) continue;
+    const rec = m as Record<string, unknown>;
+    const id = typeof rec.idMeal === "string" ? rec.idMeal : null;
+    const name =
+      typeof rec.strMeal === "string" ? rec.strMeal.trim() : null;
+    if (!id || !name) continue;
+    const thumb =
+      typeof rec.strMealThumb === "string" && rec.strMealThumb
+        ? rec.strMealThumb
+        : null;
+    stubs.push({ id, name, thumb });
+  }
+  return { reachable: true, stubs };
+}
+
+/** The library's by-ingredient index for one term ("Chicken
+ *  Breast" → filter.php?i=chicken_breast). */
+async function fetchMealDbIngredientStubs(
+  term: string,
+): Promise<{ reachable: boolean; stubs: MealDbStub[] }> {
+  const slug = encodeURIComponent(
+    term.trim().toLowerCase().replace(/\s+/g, "_"),
+  );
+  return mealDbStubsFromBody(await fetchMealDb(`filter.php?i=${slug}`));
+}
+
+/** The library's by-category index (the Vegetarian reserve is
+ *  built from filter.php?c=Vegetarian). */
+async function fetchMealDbCategoryStubs(
+  category: string,
+): Promise<{ reachable: boolean; stubs: MealDbStub[] }> {
+  const slug = encodeURIComponent(category);
+  return mealDbStubsFromBody(await fetchMealDb(`filter.php?c=${slug}`));
+}
+
+/** A full library recipe minus the parts computed per serve:
+ *  the matched-items list and the inventory coverage. The rest
+ *  is the library's own record — static reference data — so it
+ *  is cached in-process (below) and only the coverage is worked
+ *  out fresh on each load. */
+type LibraryRecipeCore = Omit<LibraryRecipeOut, "matchedItems" | "coverage">;
+
+/** In-process cache of loaded library recipes, keyed by the
+ *  library's meal id, held for an hour: the swipe deck's scan
+ *  and the generator's serves re-load the same recipes over and
+ *  over (every top-up rescans from the top of its candidate
+ *  list), and each uncached load costs a lookup call plus a
+ *  photo-storage check. Failed loads are never cached, so a
+ *  transient library outage can't poison the cache. */
+const libraryRecipeCoreCache = new Map<
+  string,
+  { at: number; core: LibraryRecipeCore }
+>();
+const LIBRARY_CORE_CACHE_TTL_MS = 60 * 60 * 1000;
+const LIBRARY_CORE_CACHE_MAX = 300;
+
+/**
+ * Loads one library recipe's own record (ingredients with
+ * measures, method, photo copied into the app's own storage)
+ * from the in-process cache when it is still fresh, else from
+ * the library. Null when the library can't produce a usable
+ * record.
+ */
+async function loadLibraryRecipeCore(
+  ctx: Ctx,
+  stub: MealDbStub,
+): Promise<LibraryRecipeCore | null> {
+  const cached = libraryRecipeCoreCache.get(stub.id);
+  if (cached && Date.now() - cached.at < LIBRARY_CORE_CACHE_TTL_MS) {
+    return cached.core;
+  }
+  const body = await fetchMealDb(
+    `lookup.php?i=${encodeURIComponent(stub.id)}`,
+  );
+  const mealsArr = body?.meals;
+  const meal = Array.isArray(mealsArr) ? mealsArr[0] : null;
+  if (typeof meal !== "object" || meal === null) return null;
+  const rec = meal as Record<string, unknown>;
+  const str = (k: string): string | null => {
+    const v = rec[k];
+    return typeof v === "string" && v.trim() ? v.trim() : null;
+  };
+  const ingredients: LibraryRecipeOut["ingredients"] = [];
+  for (let i = 1; i <= 20; i++) {
+    const name = str(`strIngredient${i}`);
+    if (!name) continue;
+    const measure = str(`strMeasure${i}`) ?? "";
+    const parsed = parseMealDbMeasure(measure);
+    ingredients.push({
+      name,
+      measure,
+      quantity: parsed.quantity,
+      unit: parsed.unit,
+    });
+  }
+  const steps = splitMealDbSteps(str("strInstructions") ?? "");
+  if (ingredients.length === 0 || steps.length === 0) return null;
+  const imageUrl = stub.thumb
+    ? await mealDbImageUrl(ctx, stub.id, stub.thumb)
+    : null;
+  const core: LibraryRecipeCore = {
+    id: stub.id,
+    name: str("strMeal") ?? stub.name,
+    category: str("strCategory"),
+    area: str("strArea"),
+    imageUrl,
+    sourceUrl: str("strSource"),
+    sourceSite: "TheMealDB",
+    ingredients,
+    steps,
+  };
+  if (libraryRecipeCoreCache.size >= LIBRARY_CORE_CACHE_MAX) {
+    const oldest = libraryRecipeCoreCache.keys().next().value;
+    if (oldest !== undefined) libraryRecipeCoreCache.delete(oldest);
+  }
+  libraryRecipeCoreCache.set(stub.id, { at: Date.now(), core });
+  return core;
+}
+
+/**
+ * Loads one library recipe in full (ingredients with measures,
+ * method, photo copied into the app's own storage) with the
+ * app's ingredient coverage against the food-only inventory —
+ * the exact shape the generator renders, shared by every serve
+ * path. Null when the library can't produce a usable record.
+ */
+async function loadLibraryRecipeFull(
+  ctx: Ctx,
+  stub: MealDbStub,
+  inventory: InventoryEntry[],
+  matchedItems: string[],
+): Promise<LibraryRecipeOut | null> {
+  const core = await loadLibraryRecipeCore(ctx, stub);
+  if (!core) return null;
+  const entries = core.ingredients.map((ing) =>
+    coverageForIngredient(
+      { name: ing.name, quantity: ing.quantity, unit: ing.unit },
+      inventory,
+    ),
+  );
+  return {
+    ...core,
+    matchedItems,
+    coverage: {
+      coveredCount: entries.filter((e) => e.status === "covered").length,
+      totalCount: entries.length,
+      entries,
+    },
+  };
+}
+
+// ---- Food restrictions & allergies ----------------------------------
+// The generator honours the household's restriction and
+// allergies against each recipe's INGREDIENT LIST (Derek,
+// 2026-11-25) — the library's own category labels are never
+// trusted for this. Both preferences are optional: restriction
+// "none" and no allergy tokens means every recipe fits.
+
+const DAIRY_INGREDIENT_RE =
+  /\bmilk\b|cheese|butter(?!\s*bean)|cream|yogurt|yoghurt|\bghee\b|parmesan|mozzarella|cheddar|\bfeta\b|halloumi|mascarpone|ricotta|paneer|buttermilk|custard|\bice cream\b|crème|creme fraiche|sour cream|double cream|whipping cream|condensed milk|evaporated milk|\bwhey\b|casein/;
+const MEAT_INGREDIENT_RE =
+  /chicken|beef|pork|lamb|bacon|\bham\b|sausage|turkey|duck|goat|veal|venison|bison|\bfish\b|salmon|tuna|shrimp|prawn|anchov|chorizo|pepperoni|salami|prosciutto|pancetta|gelatin|gelatine|\blard\b|\bmeat\b|steak|seafood|crab|lobster|oyster|mussel|\bclam\b|squid|octopus|herring|mackerel|sardine|\btrout\b|\bcod\b|haddock|tilapia|halibut|meatball|mince/;
+const EGG_HONEY_INGREDIENT_RE = /\begg|eggs\b|egg white|egg yolk|honey|mayonnaise|\bmayo\b/;
+
+/** Allergy tokens from the free-text setting: comma / semicolon
+ *  / newline separated, lowercased, with a singular variant for
+ *  simple plurals ("peanuts" also matches "peanut"). */
+function parseAllergyTokens(text: string): string[] {
+  const tokens: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of text.split(/[,;\n]/)) {
+    const t = raw.trim().toLowerCase().replace(/\s+/g, " ");
+    if (!t) continue;
+    for (const variant of [t, t.replace(/s$/, "")]) {
+      if (variant && !seen.has(variant)) {
+        seen.add(variant);
+        tokens.push(variant);
+      }
+    }
+  }
+  return tokens;
+}
+
+/** Why a recipe doesn't fit the household's preferences, or null
+ *  when it fits. Checked against the ingredient names only. */
+function recipePreferenceViolation(
+  recipe: LibraryRecipeOut,
+  prefs: { foodRestriction: FoodRestriction; allergies: string },
+): string | null {
+  const names = recipe.ingredients.map((i) => i.name.toLowerCase());
+  if (prefs.foodRestriction === "dairy-free") {
+    const hit = names.find((n) => DAIRY_INGREDIENT_RE.test(n));
+    if (hit) return `contains dairy (${hit})`;
+  }
+  if (
+    prefs.foodRestriction === "vegetarian" ||
+    prefs.foodRestriction === "vegan"
+  ) {
+    const hit = names.find((n) => MEAT_INGREDIENT_RE.test(n));
+    if (hit) return `contains meat or fish (${hit})`;
+    if (prefs.foodRestriction === "vegan") {
+      const dairy = names.find((n) => DAIRY_INGREDIENT_RE.test(n));
+      if (dairy) return `contains dairy (${dairy})`;
+      const egg = names.find((n) => EGG_HONEY_INGREDIENT_RE.test(n));
+      if (egg) return `contains egg or honey (${egg})`;
+    }
+  }
+  const tokens = parseAllergyTokens(prefs.allergies);
+  if (tokens.length > 0) {
+    for (const name of names) {
+      const hit = tokens.find((t) => name.includes(t));
+      if (hit) return `contains ${hit} (allergy)`;
+    }
+  }
+  return null;
+}
+
+function preferencesActive(prefs: {
+  foodRestriction: FoodRestriction;
+  allergies: string;
+}): boolean {
+  return (
+    prefs.foodRestriction !== "none" ||
+    parseAllergyTokens(prefs.allergies).length > 0
+  );
+}
+
+// ---- Reserve pools ----------------------------------------------------
+// A pool is one (meal type × protein option) pair, plus the
+// vegetarian pool per meal type. Each pool holds RESERVE_TARGET
+// recipes. Serving is round-robin (never-served first, then
+// longest since served), so a passed recipe goes to the back of
+// the rotation for one more round; a second pass removes it for
+// good (see serveReserveRecipe).
+
+const RESERVE_TARGET = 5;
+const VEGETARIAN_POOL_KEY = "__vegetarian__";
+const VEGETARIAN_POOL_NAME = "Vegetarian";
+const MEAL_TYPE_IDS = ["breakfast", "lunch", "dinner", "snack"] as const;
+
+type ReservePoolRef = {
+  mealType: string;
+  proteinKey: string;
+  proteinName: string;
+  term: string;
+};
+
+// ---- Web-sourced reserve recipes -------------------------------------
+// A fixed, web-sourced reserve for a protein TheMealDB lists
+// nothing for (Derek, 2026-11-26): Ground Bison. Derek searched
+// the web and compiled these 10 recipes; they are held in the
+// Ground Bison pools under exactly the library recipes'
+// rotation rules — picked onto the Meal List → out for good,
+// passed over twice → out for good — but the pools are NEVER
+// refilled from TheMealDB (it has none): this table is the only
+// candidate list, so when the 10 are used up the Ground Bison
+// reserve is honestly empty. No ingredients or method are
+// stored here: when one is served, its source page is read
+// through the app's existing web-recipe read (web_recipe_loads,
+// one load per dish — the source pages are roundups holding
+// several recipes), and the served recipe carries its source
+// link like any other sourced recipe. Meal types: most are
+// dinner dishes; the burgers, tacos, and picadillo also fit
+// lunch, so those three are held in the lunch pool as well.
+type WebReserveEntry = {
+  id: string;
+  name: string;
+  site: string;
+  url: string;
+  mealTypes: string[];
+};
+
+const WEB_RESERVE_RECIPES: Record<string, WebReserveEntry[]> = {
+  "ground bison": [
+    {
+      id: "web-bison-1",
+      name: "Classic Bison Burgers with Caramelized Onions",
+      site: "The Kitchen Community",
+      url: "https://thekitchencommunity.org/our-best-new-ground-bison-recipes/",
+      mealTypes: ["dinner", "lunch"],
+    },
+    {
+      id: "web-bison-2",
+      name: "Spicy Bison Chili with Beans",
+      site: "The Kitchen Community",
+      url: "https://thekitchencommunity.org/our-best-new-ground-bison-recipes/",
+      mealTypes: ["dinner"],
+    },
+    {
+      id: "web-bison-3",
+      name: "Bison Meatballs with Garlic and Herbs",
+      site: "The Kitchen Community",
+      url: "https://thekitchencommunity.org/our-best-new-ground-bison-recipes/",
+      mealTypes: ["dinner"],
+    },
+    {
+      id: "web-bison-4",
+      name: "Bison Meatloaf with Oats and Tomato Glaze",
+      site: "The Kitchen Community",
+      url: "https://thekitchencommunity.org/our-best-new-ground-bison-recipes/",
+      mealTypes: ["dinner"],
+    },
+    {
+      id: "web-bison-5",
+      name: "Bison Tacos with Fresh Salsa",
+      site: "The Kitchen Community",
+      url: "https://thekitchencommunity.org/our-best-new-ground-bison-recipes/",
+      mealTypes: ["dinner", "lunch"],
+    },
+    {
+      id: "web-bison-6",
+      name: "Bison Stuffed Bell Peppers",
+      site: "The Kitchen Community",
+      url: "https://thekitchencommunity.org/our-best-new-ground-bison-recipes/",
+      mealTypes: ["dinner"],
+    },
+    {
+      id: "web-bison-7",
+      name: "Bison Shepherd's Pie with Mashed Cauliflower",
+      site: "The Kitchen Community",
+      url: "https://thekitchencommunity.org/our-best-new-ground-bison-recipes/",
+      mealTypes: ["dinner"],
+    },
+    {
+      id: "web-bison-8",
+      name: "Bison and Mushroom Stroganoff",
+      site: "The Kitchen Community",
+      url: "https://thekitchencommunity.org/our-best-new-ground-bison-recipes/",
+      mealTypes: ["dinner"],
+    },
+    {
+      id: "web-bison-9",
+      name: "Bison Picadillo with Potatoes and Peppers",
+      site: "The Kitchen Community",
+      url: "https://thekitchencommunity.org/our-best-new-ground-bison-recipes/",
+      mealTypes: ["dinner", "lunch"],
+    },
+    {
+      id: "web-bison-10",
+      name: "Bison Bolognese Sauce",
+      site: "The Kitchen Community",
+      url: "https://thekitchencommunity.org/our-best-ground-bison-recipes/",
+      mealTypes: ["dinner"],
+    },
+  ],
+};
+
+function webReserveEntriesFor(proteinKey: string): WebReserveEntry[] {
+  return WEB_RESERVE_RECIPES[proteinKey] ?? [];
+}
+
+/**
+ * Seeds one pool with the web-sourced reserve recipes that fit
+ * its meal type and aren't already held or excluded (saved /
+ * denied for good). Unlike the library top-up there is NO
+ * target count and NO refill source beyond the fixed table:
+ * the dinner pool holds all 10, and a recipe that leaves the
+ * rotation never comes back.
+ */
+async function seedWebReservePool(
+  ctx: Ctx,
+  pool: ReservePoolRef,
+  exclusions: LibraryExclusions,
+): Promise<void> {
+  const entries = webReserveEntriesFor(pool.proteinKey).filter((e) =>
+    e.mealTypes.includes(pool.mealType),
+  );
+  if (entries.length === 0) return;
+  const db = ctx.db<typeof schema>();
+  const rows = await loadReservePool(ctx, pool.mealType, pool.proteinKey);
+  const heldIds = new Set(rows.map((r) => r.recipeId));
+  for (const e of entries) {
+    if (heldIds.has(e.id)) continue;
+    if (exclusions.isExcluded(e.id, e.name)) continue;
+    await db
+      .insert(schema.libraryRecipeReserve)
+      .values({
+        mealType: pool.mealType,
+        proteinKey: pool.proteinKey,
+        proteinName: pool.proteinName,
+        term: "web",
+        recipeId: e.id,
+        recipeName: e.name,
+        thumb: null,
+        sourceUrl: e.url,
+        sourceSite: e.site,
+      })
+      .onConflictDoNothing();
+  }
+}
+
+type DishLoadState =
+  | { state: "done"; parsed: NonNullable<RecipeOut["webRecipe"]> }
+  | { state: "pending"; loadId: number }
+  | { state: "failed" };
+
+/**
+ * How long a failed DISH read (a web-reserve recipe's page
+ * read) waits before the next serve / ensure pass retries it.
+ * Fifteen minutes, NOT the day the whole-page loads use: dish
+ * reads back the fixed web reserve (the Ground Bison recipes),
+ * and when all ten reads failed at seed time the day-long
+ * window left the whole reserve unservable until tomorrow —
+ * every serve skipped every recipe as unreadable (Derek's
+ * report, 2026-11-26; fix 2026-11-27). A transient failure (a
+ * blocked fetch, an interrupted reader task) now costs a
+ * quarter hour, not a day; a page that genuinely can't be read
+ * is retried at most a few times an hour while the panel is in
+ * use, and each retry is a fresh background read, never a
+ * fabricated recipe.
+ */
+const DISH_LOAD_RETRY_MS = 15 * 60 * 1000;
+
+/**
+ * The web-recipe read for ONE dish on a page: finds the dish's
+ * load in web_recipe_loads (keyed by url + dish name), starting
+ * the background read when there isn't a usable one — a failed
+ * read is retried once it is DISH_LOAD_RETRY_MS old (see
+ * above; generateRecipe's whole-page loads keep their own
+ * day-long window), and a read that never reported back is
+ * restarted past the stuck threshold. The reader task is told
+ * the dish's name and extracts only that dish's ingredients
+ * and method from the page.
+ */
+async function getOrStartDishLoad(
+  ctx: Ctx,
+  url: string,
+  dishName: string,
+): Promise<DishLoadState> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.webRecipeLoads)
+    .where(
+      and(
+        eq(schema.webRecipeLoads.url, url),
+        eq(schema.webRecipeLoads.dishName, dishName),
+      ),
+    );
+  let load = rows[0];
+  const staleFailed =
+    load?.status === "failed" &&
+    load.resolvedAt != null &&
+    Date.now() - load.resolvedAt.getTime() > DISH_LOAD_RETRY_MS;
+  const stuckPending =
+    load?.status === "pending" && isStuckPending(load.createdAt);
+  if (load && (staleFailed || stuckPending)) {
+    await db
+      .delete(schema.webRecipeLoads)
+      .where(eq(schema.webRecipeLoads.id, load.id));
+    load = undefined;
+  }
+  if (!load) {
+    const inserted = await db
+      .insert(schema.webRecipeLoads)
+      .values({ url, dishName })
+      .returning({ id: schema.webRecipeLoads.id });
+    const newLoad = inserted[0];
+    if (!newLoad) return { state: "failed" };
+    const task = await ctx.agent.spawnTask(
+      [
+        `Read one specific recipe from a recipe page and extract it for a meal-planning app: ${url}`,
+        `The dish to extract: "${dishName}". The page is a roundup that holds several dishes — find that dish's own section and extract ONLY its recipe.`,
+        "",
+        "1. Open the page and find the named dish's section. If that section itself carries the dish's full ingredient list and method, read them there. If the section only describes the dish and links out to its full recipe (a recipe link / button in that dish's section), follow that one link and read the dish's recipe on the page it leads to. If neither gives the dish's own ingredient list and method — the page can't be read (blocked, paywalled), there is no section for that dish, or its recipe link is dead — say so plainly in the note and return ok: false with empty lists — never invent ingredients or steps the pages don't give, and never substitute another dish's recipe.",
+        "2. Ingredients: every ingredient listed for that dish, each as { name, quantity (number or null when the page gives no amount, e.g. 'to taste'), unit (string or null) }. Keep the quantities EXACTLY as stated, for the number of servings stated — do not scale anything.",
+        "3. Steps: that dish's method as an ordered list of step strings, in the page's own order, complete enough to cook from (combine micro-steps that belong together, but don't drop any cooking action, time, or temperature the page gives).",
+        "4. Servings: the number of people the recipe says the dish serves, as an integer, or null when it doesn't state it.",
+        `5. Call the saveWebRecipeLoad action exactly once with { loadId: ${newLoad.id}, ok: <true when you read the dish's recipe>, title: <the dish title as it appears, or null>, servings: <integer or null>, ingredients: [...], steps: [...], note: <one short line: the dish title / servings basis, or why the dish's recipe couldn't be read> }.`,
+        "Do not edit anything else.",
+      ].join("\n"),
+      {
+        expectsAction: "saveWebRecipeLoad",
+        dedupeKey: `web-recipe-load-${newLoad.id}`,
+      },
+    );
+    if (!task.ok) {
+      await db
+        .update(schema.webRecipeLoads)
+        .set({ status: "failed", note: task.error, resolvedAt: new Date() })
+        .where(eq(schema.webRecipeLoads.id, newLoad.id));
+      return { state: "failed" };
+    }
+    return { state: "pending", loadId: newLoad.id };
+  }
+  if (load.status === "done") {
+    const parsed = parseWebRecipeLoad(load);
+    return parsed ? { state: "done", parsed } : { state: "failed" };
+  }
+  if (load.status === "failed") return { state: "failed" };
+  return { state: "pending", loadId: load.id };
+}
+
+/**
+ * Loads one web-sourced reserve recipe in full — the
+ * libraryRecipeOut shape the generator renders, built from the
+ * recipe read off its source page (ingredients with measures,
+ * method, source link) with the app's ingredient coverage
+ * against the food-only inventory. "pending" while the page
+ * read is still in flight (the caller serves a reading state,
+ * never a placeholder body); "failed" when the page couldn't
+ * be read.
+ */
+async function loadWebReserveRecipeFull(
+  ctx: Ctx,
+  row: typeof schema.libraryRecipeReserve.$inferSelect,
+  inventory: InventoryEntry[],
+  matchedItems: string[],
+): Promise<
+  | { state: "done"; recipe: LibraryRecipeOut }
+  | { state: "pending"; loadId: number }
+  | { state: "failed" }
+> {
+  if (!row.sourceUrl) return { state: "failed" };
+  const load = await getOrStartDishLoad(ctx, row.sourceUrl, row.recipeName);
+  if (load.state !== "done") return load;
+  const ingredients: LibraryRecipeOut["ingredients"] =
+    load.parsed.ingredients.map((i) => ({
+      name: i.name,
+      measure: [
+        i.quantity != null ? String(i.quantity) : null,
+        i.unit,
+      ]
+        .filter((p): p is string => p != null && p !== "")
+        .join(" "),
+      quantity: i.quantity,
+      unit: i.unit,
+    }));
+  if (ingredients.length === 0 || load.parsed.steps.length === 0) {
+    return { state: "failed" };
+  }
+  const entries = ingredients.map((ing) =>
+    coverageForIngredient(
+      { name: ing.name, quantity: ing.quantity, unit: ing.unit },
+      inventory,
+    ),
+  );
+  return {
+    state: "done",
+    recipe: {
+      id: row.recipeId,
+      name: row.recipeName,
+      category: null,
+      area: null,
+      imageUrl: null,
+      sourceUrl: row.sourceUrl,
+      sourceSite: row.sourceSite,
+      ingredients,
+      steps: load.parsed.steps,
+      matchedItems,
+      coverage: {
+        coveredCount: entries.filter((e) => e.status === "covered").length,
+        totalCount: entries.length,
+        entries,
+      },
+    },
+  };
+}
+
+/** Protein keywords: which HIT List food items count as protein
+ *  options for auto-built reserves, and the fallback search
+ *  terms when a protein's own name lists nothing in the library
+ *  ("Ground Bison" → "bison"). */
+const PROTEIN_KEYWORDS = [
+  "chicken",
+  "beef",
+  "pork",
+  "lamb",
+  "turkey",
+  "duck",
+  "goat",
+  "veal",
+  "bison",
+  "salmon",
+  "tuna",
+  "shrimp",
+  "prawn",
+  "fish",
+  "bacon",
+  "sausage",
+  "ham",
+  "egg",
+  "tofu",
+  "steak",
+] as const;
+
+function proteinKeywordIn(name: string): string | null {
+  const lower = name.toLowerCase();
+  for (const kw of PROTEIN_KEYWORDS) {
+    if (new RegExp(`\\b${kw}`).test(lower)) return kw;
+  }
+  return null;
+}
+
+function poolKeyForName(name: string): string {
+  return name.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+/**
+ * Multi-protein combinations (Derek, 2026-11-27): the Recipe
+ * Generator can serve for several proteins picked together
+ * (bacon + chicken breast + eggs). A combination gets its own
+ * reserve pool, keyed "__combo__:" + the proteins' normalised
+ * names sorted and joined — the same set in any pick order is
+ * the one pool — and labelled with the display names in that
+ * same order, joined " + ". A combination pool holds only
+ * recipes that use EVERY picked protein: its candidates are
+ * the intersection of the library's by-ingredient lists for
+ * the picked proteins, and a served recipe's ingredient list
+ * is checked against every pick before it is served
+ * (recipeUsesProtein), so a combination serve is always a
+ * recipe built on the whole combination.
+ */
+function comboPoolFor(names: string[]): {
+  proteinKey: string;
+  proteinName: string;
+} {
+  const byKey = new Map<string, string>();
+  for (const n of names) {
+    const k = poolKeyForName(n);
+    if (k && !byKey.has(k)) byKey.set(k, n.trim());
+  }
+  const keys = [...byKey.keys()].sort();
+  return {
+    proteinKey: `__combo__:${keys.join("+")}`,
+    proteinName: keys.map((k) => byKey.get(k) ?? k).join(" + "),
+  };
+}
+
+/** Whether a full recipe's ingredient list uses the named
+ *  protein: an ingredient matches on its normalised name
+ *  (either way around, so "Egg" matches a picked "Eggs"), or
+ *  on the protein keyword inside the picked name ("Ground
+ *  Bison" matches an ingredient "Bison"). */
+function recipeUsesProtein(
+  recipe: LibraryRecipeOut,
+  name: string,
+): boolean {
+  const key = poolKeyForName(name);
+  const kw = proteinKeywordIn(name);
+  const kwKey = kw ? poolKeyForName(kw) : null;
+  return recipe.ingredients.some((ing) => {
+    const ik = poolKeyForName(ing.name);
+    return (
+      ik === key ||
+      ik.includes(key) ||
+      key.includes(ik) ||
+      (kwKey != null && (ik === kwKey || ik.includes(kwKey)))
+    );
+  });
+}
+
+/**
+ * Candidate stubs for a combination: the recipes the library's
+ * by-ingredient index lists under EVERY picked protein (the
+ * intersection of each protein's own candidate list). Any
+ * protein's fetch failing makes the whole fetch unreachable.
+ */
+async function fetchComboStubs(
+  names: string[],
+): Promise<{ reachable: boolean; stubs: MealDbStub[] }> {
+  let stubs: MealDbStub[] | null = null;
+  for (const name of names) {
+    const fetched = await fetchStubsForProtein(name);
+    if (!fetched.reachable) return { reachable: false, stubs: [] };
+    if (stubs === null) {
+      stubs = fetched.stubs;
+    } else {
+      const ids = new Set(fetched.stubs.map((s) => s.id));
+      stubs = stubs.filter((s) => ids.has(s.id));
+    }
+  }
+  return { reachable: true, stubs: stubs ?? [] };
+}
+
+// ---- Recipe Swipe ---------------------------------------------------
+// The Meal Planner's "Suggest a meal" swipe flow (Derek,
+// 2026-11-27, per the SWIPE FLOW SPEC — FINAL in the to-do
+// list). The questionnaire offers protein choices — the defaults
+// below, plus the inventory's own proteins, plus any the user
+// adds — and the deck is built by a STRICT word-scan: a recipe
+// qualifies only when EVERY picked protein's words appear in
+// its title, ingredients, or description. The search runs in
+// layers: (1) the ready pool — the reserve recipes held for the
+// meal type; (2) the wider recipe database (TheMealDB), always
+// searched until 30 matches are found or the source is
+// exhausted; (3) only when both come up empty, the wider web
+// (the swipe_web_searches machinery at the bottom of this
+// section). The deck is a standing float of 30: the client tops
+// it back up by calling buildSwipeDeck again with everything
+// already shown in excludeIds. Since the separate Recipe
+// Generator panel was retired (Derek, 2026-11-28), the deck
+// itself carries the generator's two strengths: its reserve
+// rotation (buildSwipeDeck tops the deck's pools up, marks
+// dealt reserve recipes served so the round-robin advances,
+// and holds wider-search finds in the deck's pool under the
+// same pick/pass exclusion rules) and its on-hand matching
+// (the deck is ordered by ingredient coverage against the
+// food-only inventory — the shared food classifier — so
+// recipes the household can cook from what's in stock lead).
+
+/** The questionnaire's default protein choices, offered to a
+ *  new user with no inventory filled out yet (Derek, 2026-11-27):
+ *  exactly these, in this order. Salmon is not one of them —
+ *  Seafood covers fish. */
+const SWIPE_DEFAULT_PROTEINS = [
+  "Chicken",
+  "Beef",
+  "Pork",
+  "Eggs",
+  "Seafood",
+  "Vegetarian",
+  "Vegan",
+] as const;
+
+/** How many full library recipes one deck build will load while
+ *  scanning for matches — a bound on the work a single call
+ *  does; the client's top-up calls continue the scan past it. */
+const SWIPE_SCAN_LOAD_CAP = 90;
+
+/** The words a "Seafood" pick scans for: the word itself plus
+ *  the fish and shellfish words a recipe would actually use. */
+const SEAFOOD_SCAN_WORDS = [
+  "seafood",
+  "fish",
+  "salmon",
+  "tuna",
+  "shrimp",
+  "prawn",
+  "prawns",
+  "crab",
+  "lobster",
+  "oyster",
+  "oysters",
+  "mussel",
+  "mussels",
+  "clam",
+  "clams",
+  "squid",
+  "octopus",
+  "herring",
+  "mackerel",
+  "sardine",
+  "sardines",
+  "trout",
+  "cod",
+  "haddock",
+  "tilapia",
+  "halibut",
+  "anchovy",
+  "anchovies",
+  "scallop",
+  "scallops",
+];
+
+/** The inventory protein keywords that make a "Seafood" pick
+ *  count as in the inventory. */
+const SEAFOOD_INVENTORY_KEYWORDS = [
+  "salmon",
+  "tuna",
+  "shrimp",
+  "prawn",
+  "fish",
+];
+
+/**
+ * The scan words for one picked protein: the words that must
+ * appear (any one of them) in a recipe's title, ingredients, or
+ * description for that pick to count as matched. Null for the
+ * Vegetarian / Vegan picks — those aren't word matches at all:
+ * the recipe's ingredient list itself must be vegetarian /
+ * vegan (the same ingredient scan the household restrictions
+ * use), which swipeRecipeMatches checks instead.
+ */
+function swipeScanWords(name: string): string[] | null {
+  const key = poolKeyForName(name);
+  if (key === "vegetarian" || key === "vegan") return null;
+  if (key === "seafood") return [...SEAFOOD_SCAN_WORDS];
+  const kw = proteinKeywordIn(name);
+  if (kw) return [kw === "egg" ? "egg" : kw];
+  // No known protein keyword ("Bison" is one, but e.g. a
+  // user-added "Quorn" isn't): scan for the pick's own words.
+  return key.split(" ").filter((w) => w.length > 2);
+}
+
+/** A text's word set for the strict scan: lowercased words,
+ *  each with a simple singular alongside ("eggs" also yields
+ *  "egg"), so a scan word matches its plural in the text. */
+function swipeTextWords(text: string): Set<string> {
+  const words = new Set<string>();
+  for (const w of text.toLowerCase().split(/[^a-z0-9]+/)) {
+    if (!w) continue;
+    words.add(w);
+    if (w.endsWith("s") && w.length > 3) words.add(w.slice(0, -1));
+  }
+  return words;
+}
+
+function swipeWordHit(words: Set<string>, scanWord: string): boolean {
+  return (
+    words.has(scanWord) ||
+    words.has(`${scanWord}s`) ||
+    words.has(`${scanWord}es`)
+  );
+}
+
+/**
+ * The strict word-scan (Derek, 2026-11-27): a recipe qualifies
+ * only when EVERY picked protein matches — its scan words
+ * appearing in the recipe's title, ingredient names, or
+ * description (the method text stands in for a description —
+ * TheMealDB carries no separate one); a Vegetarian pick
+ * requires a meat-free ingredient list, a Vegan pick a fully
+ * vegan one.
+ */
+function swipeRecipeMatches(
+  recipe: LibraryRecipeOut,
+  proteins: string[],
+): boolean {
+  const text = swipeTextWords(
+    [
+      recipe.name,
+      ...recipe.ingredients.map((i) => i.name),
+      ...recipe.steps,
+    ].join(" "),
+  );
+  const ingredientNames = recipe.ingredients.map((i) =>
+    i.name.toLowerCase(),
+  );
+  for (const pick of proteins) {
+    const key = poolKeyForName(pick);
+    if (key === "vegetarian" || key === "vegan") {
+      if (ingredientNames.some((n) => MEAT_INGREDIENT_RE.test(n))) {
+        return false;
+      }
+      if (
+        key === "vegan" &&
+        ingredientNames.some(
+          (n) =>
+            DAIRY_INGREDIENT_RE.test(n) || EGG_HONEY_INGREDIENT_RE.test(n),
+        )
+      ) {
+        return false;
+      }
+      continue;
+    }
+    const scanWords = swipeScanWords(pick) ?? [];
+    if (!scanWords.some((w) => swipeWordHit(text, w))) return false;
+  }
+  return true;
+}
+
+/** The library's full ingredient list (list.php?i=list),
+ *  cached in-process for an hour: the swipe's wider search
+ *  derives each pick's candidate ingredient terms from it. */
+let mealDbIngredientNamesCache: { at: number; names: string[] } | null =
+  null;
+
+async function fetchMealDbIngredientNames(): Promise<string[] | null> {
+  if (
+    mealDbIngredientNamesCache &&
+    Date.now() - mealDbIngredientNamesCache.at < 60 * 60 * 1000
+  ) {
+    return mealDbIngredientNamesCache.names;
+  }
+  const body = await fetchMealDb("list.php?i=list");
+  if (!body) return null;
+  const meals = body.meals;
+  if (!Array.isArray(meals)) return null;
+  const names: string[] = [];
+  for (const m of meals) {
+    if (typeof m !== "object" || m === null) continue;
+    const v = (m as Record<string, unknown>).strIngredient;
+    if (typeof v === "string" && v.trim()) names.push(v.trim());
+  }
+  if (names.length === 0) return null;
+  mealDbIngredientNamesCache = { at: Date.now(), names };
+  return names;
+}
+
+/**
+ * Candidate stubs for one swipe pick in the wider library. The
+ * library's by-ingredient index is keyed by the EXACT
+ * ingredient name, and most chicken recipes are indexed under
+ * "Chicken Breast" / "Chicken Thighs", not "Chicken" — a
+ * one-term lookup starves the deck (the Chicken + Eggs search
+ * that found a single recipe). So the pick's candidate terms
+ * are every library ingredient whose name carries one of the
+ * pick's scan words (for Seafood, any fish / shellfish word),
+ * and the pick's candidate list is the union of those terms'
+ * indexes. Vegetarian / Vegan picks come from their
+ * categories. When the ingredient list itself can't be read,
+ * the reserves' own one-term lookup is the fallback.
+ */
+async function fetchSwipeStubsForPick(
+  name: string,
+): Promise<{ reachable: boolean; stubs: MealDbStub[] }> {
+  const key = poolKeyForName(name);
+  if (key === "vegetarian") return fetchMealDbCategoryStubs("Vegetarian");
+  if (key === "vegan") return fetchMealDbCategoryStubs("Vegan");
+  const scanWords = swipeScanWords(name) ?? [];
+  const all = await fetchMealDbIngredientNames();
+  if (all && scanWords.length > 0) {
+    const terms = all
+      .filter((ing) => {
+        const words = swipeTextWords(ing);
+        return scanWords.some((w) => swipeWordHit(words, w));
+      })
+      .slice(0, 24);
+    if (terms.length > 0) {
+      const byId = new Map<string, MealDbStub>();
+      let anyReachable = false;
+      for (let i = 0; i < terms.length; i += 6) {
+        const batch = await Promise.all(
+          terms.slice(i, i + 6).map((t) => fetchMealDbIngredientStubs(t)),
+        );
+        for (const res of batch) {
+          if (res.reachable) anyReachable = true;
+          for (const s of res.stubs) byId.set(s.id, s);
+        }
+      }
+      if (anyReachable) {
+        return { reachable: true, stubs: [...byId.values()] };
+      }
+    }
+  }
+  const res = await fetchStubsForProtein(name);
+  return { reachable: res.reachable, stubs: res.stubs };
+}
+
+/** The wider-search candidate list for a set of picks: with
+ *  several picks, the intersection of every pick's own list
+ *  (the library's index already narrows to recipes listing
+ *  each picked ingredient; the strict scan on the full recipe
+ *  has the final say). */
+async function fetchSwipeCandidates(
+  proteins: string[],
+): Promise<{ reachable: boolean; stubs: MealDbStub[] }> {
+  // Each pick's index fetches are independent, so they run in
+  // parallel; the intersection is then applied in pick order,
+  // exactly as the one-at-a-time version did.
+  const fetched = await Promise.all(
+    proteins.map((name) => fetchSwipeStubsForPick(name)),
+  );
+  if (fetched.some((f) => !f.reachable)) {
+    return { reachable: false, stubs: [] };
+  }
+  let stubs: MealDbStub[] | null = null;
+  for (const f of fetched) {
+    if (stubs === null) {
+      stubs = f.stubs;
+    } else {
+      const ids = new Set(f.stubs.map((s) => s.id));
+      stubs = stubs.filter((s) => ids.has(s.id));
+    }
+  }
+  return { reachable: true, stubs: stubs ?? [] };
+}
+
+type SwipeSettings = { includeSaved: boolean; customProteins: string[] };
+
+function parseSwipeCustomProteins(json: string | null | undefined): string[] {
+  if (!json) return [];
+  try {
+    const parsed: unknown = JSON.parse(json);
+    if (!Array.isArray(parsed)) return [];
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const v of parsed) {
+      if (typeof v !== "string") continue;
+      const name = v.trim();
+      const key = poolKeyForName(name);
+      if (!name || !key || seen.has(key)) continue;
+      seen.add(key);
+      out.push(name);
+      if (out.length >= 24) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/** The Recipe Swipe settings from the one account-settings row
+ *  (the HIT Settings "Recipe Swipe" page's adjustments). */
+async function loadSwipeSettings(ctx: Ctx): Promise<SwipeSettings> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.accountSettings);
+  const row = rows[0];
+  if (!row) return { includeSaved: false, customProteins: [] };
+  return {
+    includeSaved: row.swipeIncludeSaved === 1,
+    customProteins: parseSwipeCustomProteins(row.swipeCustomProteins),
+  };
+}
+
+/** Whether a questionnaire protein choice is in the household's
+ *  food inventory — the choices that aren't get the "you still
+ *  need to buy this item" pop-up when picked (the pick still
+ *  counts). Vegetarian / Vegan aren't buyable items and always
+ *  count as covered. A choice is covered when an inventory item
+ *  IS it (same normalised name), names the same protein keyword
+ *  ("Chicken" vs the list's "Chicken Breasts"), or — for
+ *  Seafood — names any fish or shellfish keyword. */
+function swipeProteinInInventory(
+  choice: string,
+  inventory: InventoryEntry[],
+): boolean {
+  const key = poolKeyForName(choice);
+  if (key === "vegetarian" || key === "vegan") return true;
+  const kw = proteinKeywordIn(choice);
+  for (const e of inventory) {
+    if (poolKeyForName(e.item) === key) return true;
+    const entryKw = proteinKeywordIn(e.item);
+    if (kw && entryKw === kw) return true;
+    if (key === "seafood" && entryKw && SEAFOOD_INVENTORY_KEYWORDS.includes(entryKw)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const swipeRecipeOut = libraryRecipeOut.extend({
+  // True when the recipe came out of the held reserve (the
+  // ready pool built from the household inventory); false when
+  // it came from the wider library search or the web tier.
+  fromReserve: z.boolean(),
+});
+
+type SwipeRecipeOut = z.infer<typeof swipeRecipeOut>;
+
+const swipeDeckResponse = z.object({
+  recipes: z.array(swipeRecipeOut),
+  // True when every source the build can reach has been
+  // scanned for this pick set and no more matches are coming —
+  // the float can't be topped back up. Counts are never part
+  // of the response: how many were found stays behind the
+  // scenes (Derek, 2026-11-27).
+  exhausted: z.boolean(),
+});
+
+type SwipeDeckResponse = z.infer<typeof swipeDeckResponse>;
+
+/**
+ * The app-owned copy of a web-tier recipe's photo: fetched once
+ * from the page the reader task read, stored as a blob under
+ * the given key. Null when the photo can't be fetched (the card
+ * then renders without one — never a remote URL).
+ */
+async function swipeWebImageKey(
+  ctx: Ctx,
+  key: string,
+  imageUrl: string,
+): Promise<string | null> {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try {
+      const res = await fetch(imageUrl, {
+        headers: { "User-Agent": "HitBit/0.23 (recipe swipe search)" },
+        signal: controller.signal,
+      });
+      if (!res.ok) return null;
+      const contentType = res.headers.get("content-type") ?? "";
+      if (!contentType.startsWith("image/")) return null;
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      if (bytes.length === 0 || bytes.length > 3_000_000) return null;
+      await ctx.blobs.put(key, bytes, { contentType: "image/jpeg" });
+      return key;
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The protein options reserves are auto-built for: every meal
+ * protein option (meal_proteins sheet names) that is a FOOD item
+ * on the HIT List, union every HIT List food item whose name
+ * names a protein — "the food proteins on the HIT List /
+ * protein options" (Derek, 2026-11-25). Deduped by normalised
+ * name, sorted for stable processing.
+ */
+async function proteinReserveTargets(
+  ctx: Ctx,
+): Promise<{ proteinKey: string; proteinName: string }[]> {
+  const db = ctx.db<typeof schema>();
+  const inventory = await loadInventoryEntries(ctx);
+  const byKey = new Map<string, string>();
+  for (const e of inventory) byKey.set(poolKeyForName(e.item), e.item);
+  const targets = new Map<string, string>();
+  const proteinRows = await db
+    .select({ sheetName: schema.mealProteins.sheetName })
+    .from(schema.mealProteins);
+  const optionNames = new Set<string>();
+  for (const r of proteinRows) {
+    const key = poolKeyForName(r.sheetName);
+    const display = byKey.get(key);
+    if (display) {
+      targets.set(key, display);
+      optionNames.add(key);
+    }
+  }
+  for (const e of inventory) {
+    const key = poolKeyForName(e.item);
+    if (!optionNames.has(key) && proteinKeywordIn(e.item)) {
+      targets.set(key, e.item);
+    }
+  }
+  return [...targets.entries()]
+    .map(([proteinKey, proteinName]) => ({ proteinKey, proteinName }))
+    .sort((a, b) => a.proteinName.localeCompare(b.proteinName));
+}
+
+async function loadReservePool(
+  ctx: Ctx,
+  mealType: string,
+  proteinKey: string,
+): Promise<(typeof schema.libraryRecipeReserve.$inferSelect)[]> {
+  const db = ctx.db<typeof schema>();
+  return await db
+    .select()
+    .from(schema.libraryRecipeReserve)
+    .where(
+      and(
+        eq(schema.libraryRecipeReserve.mealType, mealType),
+        eq(schema.libraryRecipeReserve.proteinKey, proteinKey),
+      ),
+    );
+}
+
+/**
+ * Tops one pool back up to RESERVE_TARGET from the given
+ * candidate stubs: skips excluded recipes (saved / denied for
+ * good), recipes already in THIS pool, and — while `takenIds`
+ * is shared across a protein's meal-type pools — recipes
+ * already held for another meal type, so each meal type's 5
+ * are its own wherever the library lists enough. Returns the
+ * pool's rows after topping up.
+ */
+async function topUpReservePool(
+  ctx: Ctx,
+  pool: ReservePoolRef,
+  candidates: MealDbStub[],
+  exclusions: LibraryExclusions,
+  takenIds: Set<string>,
+): Promise<(typeof schema.libraryRecipeReserve.$inferSelect)[]> {
+  const db = ctx.db<typeof schema>();
+  let rows = await loadReservePool(ctx, pool.mealType, pool.proteinKey);
+  // A held recipe that has since been saved through another
+  // path leaves the pool the moment the exclusion is seen.
+  const stale = rows.filter((r) =>
+    exclusions.isExcluded(r.recipeId, r.recipeName),
+  );
+  if (stale.length > 0) {
+    await db.delete(schema.libraryRecipeReserve).where(
+      inArray(
+        schema.libraryRecipeReserve.id,
+        stale.map((r) => r.id),
+      ),
+    );
+    rows = rows.filter((r) => !stale.some((s) => s.id === r.id));
+  }
+  const inPool = new Set(rows.map((r) => r.recipeId));
+  const fresh = candidates.filter(
+    (c) =>
+      !inPool.has(c.id) &&
+      !takenIds.has(c.id) &&
+      !exclusions.isExcluded(c.id, c.name),
+  );
+  const spill = candidates.filter(
+    (c) =>
+      !inPool.has(c.id) &&
+      takenIds.has(c.id) &&
+      !exclusions.isExcluded(c.id, c.name),
+  );
+  for (const stub of [...fresh, ...spill]) {
+    if (rows.length >= RESERVE_TARGET) break;
+    const inserted = await db
+      .insert(schema.libraryRecipeReserve)
+      .values({
+        mealType: pool.mealType,
+        proteinKey: pool.proteinKey,
+        proteinName: pool.proteinName,
+        term: pool.term,
+        recipeId: stub.id,
+        recipeName: stub.name,
+        thumb: stub.thumb,
+      })
+      .returning();
+    const row = inserted[0];
+    if (row) {
+      rows.push(row);
+      inPool.add(stub.id);
+      takenIds.add(stub.id);
+    }
+  }
+  return rows;
+}
+
+/**
+ * Candidate stubs for one protein: its own name in the
+ * library's by-ingredient index first; when that lists nothing,
+ * the protein keyword inside the name ("Ground Bison" →
+ * "bison"). Returns the term that produced the list (the
+ * protein's name when nothing did) alongside.
+ */
+async function fetchStubsForProtein(
+  proteinName: string,
+): Promise<{ reachable: boolean; term: string; stubs: MealDbStub[] }> {
+  const own = await fetchMealDbIngredientStubs(proteinName);
+  if (!own.reachable) return { reachable: false, term: proteinName, stubs: [] };
+  if (own.stubs.length > 0) {
+    return { reachable: true, term: proteinName, stubs: own.stubs };
+  }
+  const kw = proteinKeywordIn(proteinName);
+  if (kw && poolKeyForName(kw) !== poolKeyForName(proteinName)) {
+    const viaKeyword = await fetchMealDbIngredientStubs(kw);
+    if (viaKeyword.reachable && viaKeyword.stubs.length > 0) {
+      return { reachable: true, term: kw, stubs: viaKeyword.stubs };
+    }
+  }
+  return { reachable: true, term: proteinName, stubs: [] };
+}
+
+/** Round-robin serve order: never-served first, then longest
+ *  since last served, then oldest held. */
+function reserveServeOrder(
+  rows: (typeof schema.libraryRecipeReserve.$inferSelect)[],
+): (typeof schema.libraryRecipeReserve.$inferSelect)[] {
+  return [...rows].sort((a, b) => {
+    const at = a.lastServedAt?.getTime() ?? 0;
+    const bt = b.lastServedAt?.getTime() ?? 0;
+    if (at !== bt) return at - bt;
+    return a.id - b.id;
+  });
+}
+
+const reservePoolOut = z.object({
+  mealType: z.string(),
+  proteinKey: z.string(),
+  protein: z.string(),
+  recipes: z.array(
+    z.object({
+      id: z.string(),
+      name: z.string(),
+      denies: z.number(),
+    }),
+  ),
+});
+
+type ReservePoolOut = z.infer<typeof reservePoolOut>;
+
+const reservesResponse = z.object({
+  pools: z.array(reservePoolOut),
+  // Null when every pool is at its target; otherwise a plain
+  // note (library unreachable, or a protein it lists too few
+  // recipes for).
+  note: z.string().nullable(),
+});
+
+type ReservesResponse = z.infer<typeof reservesResponse>;
+
+/** The full reserve snapshot: every pool that holds anything,
+ *  plus empty pools for every current protein option and the
+ *  vegetarian pools, so the panel can show each pool's count. */
+async function loadReservesSnapshot(
+  ctx: Ctx,
+): Promise<ReservePoolOut[]> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.libraryRecipeReserve);
+  const targets = await proteinReserveTargets(ctx);
+  const pools = new Map<string, ReservePoolOut>();
+  const keyOf = (mealType: string, proteinKey: string) =>
+    `${mealType}${proteinKey}`;
+  for (const t of targets) {
+    for (const mealType of MEAL_TYPE_IDS) {
+      pools.set(keyOf(mealType, t.proteinKey), {
+        mealType,
+        proteinKey: t.proteinKey,
+        protein: t.proteinName,
+        recipes: [],
+      });
+    }
+  }
+  for (const mealType of MEAL_TYPE_IDS) {
+    pools.set(keyOf(mealType, VEGETARIAN_POOL_KEY), {
+      mealType,
+      proteinKey: VEGETARIAN_POOL_KEY,
+      protein: VEGETARIAN_POOL_NAME,
+      recipes: [],
+    });
+  }
+  const byPool = new Map<
+    string,
+    (typeof schema.libraryRecipeReserve.$inferSelect)[]
+  >();
+  for (const r of rows) {
+    const k = keyOf(r.mealType, r.proteinKey);
+    const list = byPool.get(k) ?? [];
+    list.push(r);
+    byPool.set(k, list);
+    if (!pools.has(k)) {
+      pools.set(k, {
+        mealType: r.mealType,
+        proteinKey: r.proteinKey,
+        protein: r.proteinName,
+        recipes: [],
+      });
+    }
+  }
+  for (const [k, pool] of pools) {
+    const list = reserveServeOrder(byPool.get(k) ?? []);
+    pool.recipes = list.map((r) => ({
+      id: r.recipeId,
+      name: r.recipeName,
+      denies: r.denies,
+    }));
+  }
+  return [...pools.values()].sort(
+    (a, b) =>
+      a.protein.localeCompare(b.protein) ||
+      MEAL_TYPE_IDS.indexOf(a.mealType as (typeof MEAL_TYPE_IDS)[number]) -
+        MEAL_TYPE_IDS.indexOf(b.mealType as (typeof MEAL_TYPE_IDS)[number]),
+  );
+}
+
+const libraryServeResponse = z.object({
+  // "ok" — a recipe is served; "empty" — nothing can be served
+  // (the note says why: everything saved / removed, the library
+  // lists too little, or nothing fits the household's food
+  // restrictions & allergies); "unreachable" — the library
+  // couldn't be reached or the recipe details couldn't load;
+  // "reading" — the next recipe in the rotation is a
+  // web-sourced reserve recipe whose source page is still
+  // being read (webLoadId names the load to poll via
+  // getWebRecipeLoad; the client re-serves when it lands).
+  status: z.enum(["ok", "empty", "unreachable", "reading"]),
+  note: z.string().nullable(),
+  mealType: z.string(),
+  protein: z.string(),
+  // Recipes held in the served pool after this serve.
+  reserveCount: z.number(),
+  // True when the served recipe came out of the held reserve;
+  // false when it came from the limited library search the
+  // generator falls back to when no reserve recipe fits the
+  // household's restrictions & allergies.
+  fromReserve: z.boolean(),
+  // The web page load to poll when status is "reading".
+  webLoadId: z.number().nullable(),
+  recipe: libraryRecipeOut.nullable(),
+});
+
+type LibraryServeResponse = z.infer<typeof libraryServeResponse>;
+
 const recipeIngredientOut = z.object({
   name: z.string(),
   quantity: z.number().nullable(),
@@ -3172,7 +6383,7 @@ function isBitFoodAndBeverageType(type: string): boolean {
 // type, so it applies to every business created from a
 // questionnaire type — including ones set up before this build
 // (The Daily Scoop, an Ice Cream Shop, gains expiry tracking) —
-// while a custom business (type "Other")
+// while a custom business (type "Other", e.g. TFS station 226)
 // gets the empty profile and is completely unchanged. Freezer
 // temperature checks predate the profiles and keep their existing
 // food-&-beverage rule above. The client keeps the matching
@@ -3244,6 +6455,10 @@ const bitItemShape = z.object({
   onHand: z.number(),
   unit: z.string(),
   par: z.number(),
+  // Amount needed for the order (Beta 0.24): the standing
+  // order-list amount a requisition business's checks record
+  // per item; 0 for par-based businesses.
+  neededQty: z.number(),
   packSize: z.number(),
   supplier: z.string().nullable(),
   sku: z.string().nullable(),
@@ -3251,11 +6466,43 @@ const bitItemShape = z.object({
   // whose needs profile includes expiry tracking; null otherwise.
   expiryDate: z.string().nullable(),
   tags: z.array(z.string()),
+  // Manifest model (Beta 0.16): onList says the item is on the
+  // business's active list (the category sections and working
+  // lists); false = the item lives in the manifest only, reachable
+  // through search. starred marks an item picked from a search —
+  // starred items sort first in manifest search results.
+  onList: z.boolean(),
+  starred: z.boolean(),
   // This item's own last-counted stamp (Beta 0.06 batch, audit
   // #16): the newest check snapshot's time for this item (ISO),
   // from bit_item_snapshots; null when no finished check has ever
   // counted it. Filled by getBitState; bitRowToItem leaves null.
   lastCountedAt: z.string().nullable(),
+});
+
+// One saved manifest file (Beta 0.16): a manifest kept in the
+// app's own file storage, listed in the Inventory tab's Saved
+// manifests library. The file's contents are never returned by
+// getBitState (text files download through
+// downloadBitManifestFile).
+const bitManifestFileShape = z.object({
+  id: z.number(),
+  name: z.string(),
+  kind: z.enum(["file", "photo", "builtin"]),
+  itemCount: z.number(),
+  // True when the saved file itself can be downloaded again
+  // (text / built-in files keep their content; a photo's bytes
+  // are its scan image).
+  downloadable: z.boolean(),
+  savedAt: z.string(),
+  // Google Drive backup (Beta 0.17): the view link of this
+  // file's backup copy in the business's connected Drive (null
+  // until backed up), when that backup landed, and the last
+  // backup failure for this file (null when the last attempt
+  // succeeded or none was made).
+  driveUrl: z.string().nullable(),
+  driveBackedUpAt: z.string().nullable(),
+  driveError: z.string().nullable(),
 });
 
 const bitWasteLogShape = z.object({
@@ -3279,6 +6526,13 @@ const bitStockEventShape = z.object({
   itemName: z.string(),
   // The signed change the Inventory-tab count edit applied.
   delta: z.number(),
+  // How the count change was entered: "manual_count" (the
+  // steppers / typed count — Recent changes labels it "Manual
+  // entry") or "voice_count" (a voice update the user
+  // confirmed — "Voice entry"). getBitState only returns
+  // those two sources here; requisition receipts never appear
+  // in Recent changes.
+  source: z.enum(["manual_count", "voice_count"]),
   createdAt: z.string(),
   undone: z.boolean(),
   // Attribution + policy (audit #5, Primary vs Connected).
@@ -3328,17 +6582,19 @@ const bitVarianceShape = z.object({
   counted: z.number(),
 });
 
-// ---- Requisitions (Alpha 0.71) -------------------------------------
-// Applied to businesses with uses_requisition set (chosen in the
-// setup wizard). The preparer takes the business's inventory,
-// lists replenishment needs on a requisition in the form's order
+// ---- Quartermaster requisitions (Alpha 0.71) -----------------------
+// TFS SOG F-SUPP "Supplies and Ordering", applied to businesses with
+// uses_requisition set (TFS station 226 only). The Duty Officer
+// takes the Fire Station Supply Inventory, lists replenishment
+// needs on a Quartermaster Section Requisition in the form's order
 // sequence (Medical first, then Stationery — the business's Office
-// Supplies — then General items), signs it, the approver reviews
-// and signs, and it goes to the supplier. The supplier fills as
-// stock allows and returns the supplies with the marked
-// requisition; the preparer checks off each item received and
-// remarks items not received. Items NOT received are never
-// back-ordered — they are resubmitted on a subsequent requisition.
+// Supplies — then General items), signs it, the District Chief
+// reviews and signs, and it goes to the Quartermaster Section
+// (tfsqm@toronto.ca). Quartermaster fills as stock allows and
+// returns the supplies with the marked requisition; the D.O.
+// checks off each item received and remarks items not received.
+// Items NOT received are never back-ordered — they are resubmitted
+// on a subsequent requisition.
 
 const bitRequisitionLineShape = z.object({
   id: z.number(),
@@ -3361,8 +6617,8 @@ const bitRequisitionShape = z.object({
   id: z.number(),
   reqNo: z.string(),
   status: z.enum(["outstanding", "closed"]),
-  // Approver separation (audit #15): who prepared it (the
-  // preparer) and who approved it (the approver), with the
+  // Approver separation (audit #15): who prepared it (the Duty
+  // Officer) and who approved it (the District Chief), with the
   // dates each was recorded — snapshotted at send time. Null on
   // requisitions sent before the approver step existed.
   preparedBy: z.string().nullable(),
@@ -3371,6 +6627,33 @@ const bitRequisitionShape = z.object({
   approvedAt: z.string().nullable(),
   sentAt: z.string(),
   closedAt: z.string().nullable(),
+  // Whether the approved filled form is saved on this
+  // requisition (approveBitRequisitionForm) — the Requisitions
+  // tab offers the form preview / download / email only for
+  // requisitions that carry one.
+  hasSavedForm: z.boolean(),
+  // The review pop-up's fill-out retained when this
+  // requisition's form was approved (Derek, 2026-11-19): the
+  // Division, D.O. name, typed D.O. initials, Notes and
+  // typed Filled by initials, so an edit of this requisition
+  // reopens the review stage auto-populated with them. Null
+  // when no form was saved through the review pop-up (or
+  // before the retention existed, the name alone rides in
+  // preparedBy and still pre-fills).
+  formFillout: z
+    .object({
+      division: z.string().nullable(),
+      doName: z.string().nullable(),
+      doInitials: z.string().nullable(),
+      notes: z.string().nullable(),
+      filledByInitials: z.string().nullable(),
+    })
+    .nullable(),
+  // The shift (platoon) that ran the check this requisition
+  // was finished from — the Requisitions tab files it under
+  // that shift's folder and labels which shift saved it.
+  // Null on requisitions sent before the shift was recorded.
+  shift: z.string().nullable(),
   lines: z.array(bitRequisitionLineShape),
 });
 
@@ -3389,7 +6672,7 @@ const bitDraftExtraShape = z.object({
   unit: z.string(),
 });
 
-/** The requisition order sequence rank for a category: Medical supplies
+/** The SOG order sequence rank for a category: Medical supplies
     first, then Stationery (Office Supplies), then Cleaning
     supplies (general), then everything else. */
 function bitReqCategoryRank(category: string): number {
@@ -3401,16 +6684,15 @@ function bitReqCategoryRank(category: string): number {
   return 3;
 }
 
-/** The short code from the business name (its first 2–4 digit
-    run, or "B" + the business id); the requisition number is built
-    from it. */
-function bitReqCode(biz: BitBusinessRow): string {
+/** The station number from the business name ("TFS station 226
+    Inventory" → "226"); the requisition number is built from it. */
+function bitStationNo(biz: BitBusinessRow): string {
   const m = biz.name.match(/(\d{2,4})/);
-  return m?.[1] ?? `B${biz.id}`;
+  return m?.[1] ?? "226";
 }
 
-/** Requisition number in the form's format: <code>-YY-MM-DD,
-    dated in America/Toronto (the app's default timezone). */
+/** Requisition number in the form's format: Fire Station-YY-MM-DD,
+    dated in America/Toronto (the station's timezone). */
 function bitReqNo(biz: BitBusinessRow, at: Date): string {
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone: "America/Toronto",
@@ -3420,11 +6702,292 @@ function bitReqNo(biz: BitBusinessRow, at: Date): string {
   }).formatToParts(at);
   const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
   const yy = get("year").slice(-2);
-  return `${bitReqCode(biz)}-${yy}-${get("month")}-${get("day")}`;
+  return `${bitStationNo(biz)}-${yy}-${get("month")}-${get("day")}`;
 }
 
-/** Item rows on one page of the requisition form. */
+/** The app's one date setup for the filled requisition form's
+    Date field (Derek, 2026-11-19): day, month, year — day two
+    digits, month two digits, year two digits — the whole
+    date in brackets: "[19/11/26]", dated in America/Toronto.
+    Mirrors the client's fmtDateDMY in client/src/dateFormat.ts. */
+function reqFormDate(at: Date): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Toronto",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(at);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+  const yy = get("year").slice(-2).padStart(2, "0");
+  const mm = get("month").padStart(2, "0");
+  const dd = get("day").padStart(2, "0");
+  return `[${dd}/${mm}/${yy}]`;
+}
+
+/** Item rows on one page of the TFS requisition form (REQ.pdf). */
 const REQ_FORM_LINES_PER_PAGE = 20;
+
+/** pdf-lib draws with the form's built-in Helvetica (WinAnsi), so
+    characters outside that encoding are dropped rather than
+    failing the whole fill. Latin-1 plus the common typographic
+    punctuation WinAnsi also carries are kept. */
+function reqFormSafeText(value: string): string {
+  const extra = new Set([
+    0x2018, 0x2019, 0x201c, 0x201d, 0x2013, 0x2014, 0x2026, 0x2022,
+    0x20ac, 0x2122,
+  ]);
+  let out = "";
+  for (const ch of value) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code <= 0xff || extra.has(code)) out += ch;
+  }
+  return out;
+}
+
+/**
+ * Fill the user's TFS Quartermaster requisition form (REQ.pdf,
+ * embedded in reqFormTemplate.ts) with a requisition's header and
+ * lines. The form holds 20 lines per page: longer requisitions
+ * repeat the page, each copy filled with its own lines, flattened
+ * (so the copies never share field values), and merged — and
+ * every page's PAGE / of fields are set ("2 of 3"), as the user
+ * asked. GL and Comments stay blank: the app holds no GL data,
+ * exactly as in the requisition text. The two signature
+ * boxes are "signed" with the initials the user typed in the
+ * Requisition tab: the client renders them in a generic cursive
+ * and sends a transparent PNG of the lettering, which is drawn
+ * into the matching signature box on every page (a box whose
+ * initials were left blank stays blank).
+ * The form's bottom section (Derek, 2026-11-19): the date goes
+ * in BOTH date spots — the header "Date" and the bottom
+ * "Date_2" — in the same bracketed setup; the optional Notes
+ * the user typed go in the "Notes" field; and the "Filled by"
+ * box is signed the same way as the signature boxes, with the
+ * typed initials of whoever filled out the requisition (blank
+ * when none were typed).
+ */
+async function buildReqFormPdf(args: {
+  division: string;
+  station: string;
+  date: string;
+  doName: string;
+  approverName: string;
+  /** Transparent PNG (base64) of the D.O.'s typed initials in
+      cursive, for the form's "Signature" box; null = unsigned. */
+  doSignaturePng: string | null;
+  /** Same, for the approver's "Signature_2" box. */
+  approverSignaturePng: string | null;
+  /** Optional notes for the form's bottom "Notes" field;
+      empty = the field stays blank. */
+  notes: string;
+  /** Transparent PNG (base64) of the typed initials of the
+      person who filled out the requisition, drawn into the
+      form's bottom "Filled by" box; null = unsigned. */
+  filledBySignaturePng: string | null;
+  lines: {
+    name: string;
+    materialNo: string | null;
+    qty: number;
+    unit: string;
+  }[];
+}): Promise<{ base64: string; pageCount: number }> {
+  const templateBytes = Buffer.from(REQ_FORM_TEMPLATE_BASE64, "base64");
+  const pageCount = Math.max(
+    1,
+    Math.ceil(args.lines.length / REQ_FORM_LINES_PER_PAGE),
+  );
+  const out = await PDFDocument.create();
+  for (let p = 0; p < pageCount; p++) {
+    const doc = await PDFDocument.load(templateBytes);
+    const form = doc.getForm();
+    const set = (field: string, value: string) => {
+      try {
+        form.getTextField(field).setText(reqFormSafeText(value));
+      } catch {
+        // A field the template doesn't carry, or text it can't
+        // draw — leave that box blank rather than fail the form.
+      }
+    };
+    set("PAGE", String(p + 1));
+    set("of", String(pageCount));
+    set("Division", args.division);
+    set("Station", args.station);
+    set("Date", args.date);
+    // The bottom date spot carries the same date as the top
+    // one (Derek, 2026-11-19), and the optional notes go in
+    // the form's Notes field.
+    set("Date_2", args.date);
+    if (args.notes.trim()) set("Notes", args.notes.trim());
+    set("DO Name", args.doName);
+    set("DCPCDVC Name", args.approverName);
+    const slice = args.lines.slice(
+      p * REQ_FORM_LINES_PER_PAGE,
+      (p + 1) * REQ_FORM_LINES_PER_PAGE,
+    );
+    slice.forEach((line, i) => {
+      const n = i + 1;
+      set(String(n), line.name);
+      set(`Qty${n}`, String(line.qty));
+      set(`Unit${n}`, line.unit);
+      if (line.materialNo) set(`Material ${n}`, line.materialNo);
+    });
+    form.flatten();
+    // Sign the signature boxes with the typed initials, drawn
+    // over the flattened page inside each box's widget rectangle
+    // on the template (points, origin bottom-left): "Signature"
+    // [344.04, 584.04, 582.72, 612.84] and "Signature_2"
+    // [343.92, 557.04, 582.84, 581.52]. The lettering is fitted
+    // inside the box, left-aligned like a signature, and a bad
+    // image never fails the form — that box just stays blank.
+    const page0 = doc.getPages()[0];
+    const drawSignature = async (
+      pngBase64: string | null,
+      rect: [number, number, number, number],
+    ) => {
+      if (!pngBase64 || !page0) return;
+      try {
+        const img = await doc.embedPng(
+          Buffer.from(pngBase64, "base64"),
+        );
+        const [x1, y1, x2, y2] = rect;
+        const boxW = x2 - x1;
+        const boxH = y2 - y1;
+        // Length (Derek, 2026-11-19, corrected the same day):
+        // the signature keeps the lettering's own proportions
+        // and its length follows the initials themselves — the
+        // length they take in the D.O. initials type box — NOT
+        // the full length of this box. The earlier fit drew
+        // every signature at the box's full inner width
+        // whatever the initials, which stretched short initials
+        // across the box and read as far too long (and flattened
+        // them when the height cap bit). Now the fit is bound
+        // by the box's height (92% of it, so the tall swashes
+        // stay in), the width follows the ink's own aspect, and
+        // the box's inner width only caps a genuinely long
+        // entry so it still fits inside the box. The whole fit
+        // is then drawn 20% smaller (Derek, 2026-11-19): the
+        // SIGNATURE_ON_FORM_SCALE factor shrinks height and
+        // length together, proportions untouched.
+        const SIGNATURE_ON_FORM_SCALE = 0.8;
+        const maxW = boxW - 24;
+        const maxH = boxH * 0.92;
+        if (!(maxW > 0) || !(img.width > 0) || !(img.height > 0))
+          return;
+        const scale =
+          Math.min(maxW / img.width, maxH / img.height) *
+          SIGNATURE_ON_FORM_SCALE;
+        const w = img.width * scale;
+        const h = img.height * scale;
+        page0.drawImage(img, {
+          x: x1 + 12,
+          y: y1 + (boxH - h) / 2,
+          width: w,
+          height: h,
+        });
+      } catch {
+        // Unreadable signature image — leave the box blank.
+      }
+    };
+    await drawSignature(args.doSignaturePng, [344.04, 584.04, 582.72, 612.84]);
+    await drawSignature(args.approverSignaturePng, [
+      343.92, 557.04, 582.84, 581.52,
+    ]);
+    // The bottom "Filled by" box, signed with the filler's
+    // typed initials (its widget rectangle on the template:
+    // [69.96, 31.32, 254.4, 55.68]).
+    await drawSignature(args.filledBySignaturePng, [
+      69.96, 31.32, 254.4, 55.68,
+    ]);
+    const [page] = await out.copyPages(doc, [0]);
+    if (page) out.addPage(page);
+  }
+  const bytes = await out.save();
+  return { base64: Buffer.from(bytes).toString("base64"), pageCount };
+}
+
+/**
+ * Refresh the two date spots on a SAVED requisition form when it
+ * is served (Derek, 2026-11-19): a form saved before the form's
+ * bottom section was finished — the bottom "Date_2" spot filled
+ * and the date in its current bracketed format — still shows the
+ * old state in its preview, because the preview serves the exact
+ * saved copy. The notes and the "Filled by" initials a form
+ * carries live only in that saved copy (they are never stored
+ * apart from it), and so does the D.O.'s signature, so the saved
+ * copy is never rebuilt from scratch. Instead, just the two date
+ * boxes are repainted: each box's interior is whitened and a
+ * one-page overlay — the blank template carrying ONLY the two
+ * date fields, filled with the requisition's sent date in the
+ * current format and flattened — is drawn over the page, so the
+ * dates land in the template's own lettering at the template's
+ * own positions and everything else on the saved form (lines,
+ * signatures, notes) is preserved exactly. Applied on serve
+ * only: the stored approved copy is not modified. Any failure
+ * serves the saved copy untouched.
+ */
+async function refreshSavedReqFormDates(
+  pdfBase64: string,
+  date: string,
+): Promise<string> {
+  try {
+    const doc = await PDFDocument.load(
+      Buffer.from(pdfBase64, "base64"),
+    );
+    // The overlay: the blank template with only the two date
+    // fields filled, flattened — its static content is the same
+    // template the saved form was built from, so drawing it over
+    // a saved page re-draws identical static content and adds
+    // the two dates in the template's own lettering.
+    const overlayDoc = await PDFDocument.load(
+      Buffer.from(REQ_FORM_TEMPLATE_BASE64, "base64"),
+    );
+    const overlayForm = overlayDoc.getForm();
+    const setDate = (field: string) => {
+      try {
+        overlayForm.getTextField(field).setText(reqFormSafeText(date));
+      } catch {
+        // A field the template doesn't carry — leave it blank.
+      }
+    };
+    setDate("Date");
+    setDate("Date_2");
+    overlayForm.flatten();
+    const overlayBytes = await overlayDoc.save();
+    const [overlayPage] = await doc.embedPdf(overlayBytes);
+    if (!overlayPage) return pdfBase64;
+    // The two date boxes' widget rectangles on the template
+    // (points, origin bottom-left): "Date" and "Date_2". Each
+    // box's interior is whitened (inset a point so the box's own
+    // printed edges stay) before the overlay draws the current
+    // date into it, so a date in the older format never shows
+    // through beside the refreshed one.
+    const dateBoxes: [number, number, number, number][] = [
+      [322.56, 615.6, 582.84, 640.92],
+      [281.16, 31.32, 582.84, 55.68],
+    ];
+    for (const page of doc.getPages()) {
+      for (const [x1, y1, x2, y2] of dateBoxes) {
+        page.drawRectangle({
+          x: x1 + 1,
+          y: y1 + 1,
+          width: x2 - x1 - 2,
+          height: y2 - y1 - 2,
+          color: rgb(1, 1, 1),
+        });
+      }
+      page.drawPage(overlayPage, {
+        x: 0,
+        y: 0,
+        width: page.getWidth(),
+        height: page.getHeight(),
+      });
+    }
+    const bytes = await doc.save();
+    return Buffer.from(bytes).toString("base64");
+  } catch {
+    return pdfBase64;
+  }
+}
 
 const bitRequisitionFormPdfResponse = z.object({
   ok: z.boolean(),
@@ -3435,12 +6998,11 @@ const bitRequisitionFormPdfResponse = z.object({
 });
 
 // ---- Pre-filled requisition form scan --------------------------------
-// Some businesses keep a requisition form already filled in: the
-// user uploads that file — a filled-in copy of the requisition
-// form (PDF) — or a photo of the paper form, and
-// scanBitRequisitionForm reads the lines off it and
-// cross-references each one against the business's inventory list
-// (the manifest). Nothing is recorded by
+// Some halls keep a requisition form already filled in (the user's
+// request): the user uploads that file — a filled-in copy of the
+// REQ.pdf — or a photo of the paper form, and scanBitRequisitionForm
+// reads the lines off it and cross-references each one against the
+// station's inventory list (the manifest). Nothing is recorded by
 // the scan: the Requisition tab reviews the matches and the user
 // chooses which ones go onto the requisition being built.
 
@@ -3453,19 +7015,18 @@ interface ScannedReqFormLine {
 
 interface ScannedReqForm {
   division: string | null;
-  preparerName: string | null;
+  dutyOfficerName: string | null;
   approverName: string | null;
   lines: ScannedReqFormLine[];
 }
 
 /**
- * Read the lines off a filled-in copy of the requisition form
- * itself: the form is fillable, so a copy filled in and saved (not
- * printed / flattened) still carries its values in the form
- * fields — the same field names buildReqFormPdf writes. Returns
- * null when the PDF can't be read or carries no filled line rows
- * (e.g. a flattened scan of a paper form — the photo path covers
- * that).
+ * Read the lines off a filled-in copy of the REQ form itself: the
+ * form is fillable, so a copy filled in and saved (not printed /
+ * flattened) still carries its values in the form fields — the
+ * same field names buildReqFormPdf writes. Returns null when the
+ * PDF can't be read or carries no filled line rows (e.g. a
+ * flattened scan of a paper form — the photo path covers that).
  */
 async function extractReqFormPdfLines(
   bytes: Uint8Array,
@@ -3490,29 +7051,23 @@ async function extractReqFormPdfLines(
       return "";
     }
   };
-  // The generic form names its fields per page (page 2+ carry a
-  // "_p2", "_p3", ... suffix, so every page's fields stay unique
-  // in one document); read every page in order.
   const lines: ScannedReqFormLine[] = [];
-  for (let pg = 0; pg < doc.getPageCount(); pg++) {
-    const suffix = pg === 0 ? "" : `_p${pg + 1}`;
-    for (let n = 1; n <= REQ_FORM_LINES_PER_PAGE; n++) {
-      const name = read(`${n}${suffix}`);
-      if (!name) continue;
-      const qtyNum = Number.parseInt(read(`Qty${n}${suffix}`), 10);
-      lines.push({
-        name,
-        qty: Number.isFinite(qtyNum) && qtyNum > 0 ? qtyNum : null,
-        unit: read(`Unit${n}${suffix}`) || null,
-        materialNo: read(`Material ${n}${suffix}`) || null,
-      });
-    }
+  for (let n = 1; n <= REQ_FORM_LINES_PER_PAGE; n++) {
+    const name = read(String(n));
+    if (!name) continue;
+    const qtyNum = Number.parseInt(read(`Qty${n}`), 10);
+    lines.push({
+      name,
+      qty: Number.isFinite(qtyNum) && qtyNum > 0 ? qtyNum : null,
+      unit: read(`Unit${n}`) || null,
+      materialNo: read(`Material ${n}`) || null,
+    });
   }
   if (lines.length === 0) return null;
   return {
     division: read("Division") || null,
-    preparerName: read("Prepared by") || null,
-    approverName: read("Approved by") || null,
+    dutyOfficerName: read("DO Name") || null,
+    approverName: read("DCPCDVC Name") || null,
     lines,
   };
 }
@@ -3520,7 +7075,7 @@ async function extractReqFormPdfLines(
 /** The shape the photo reader returns for one form photo. */
 const reqFormPhotoExtraction = z.object({
   division: z.string().nullable(),
-  preparerName: z.string().nullable(),
+  dutyOfficerName: z.string().nullable(),
   approverName: z.string().nullable(),
   lines: z.array(
     z.object({
@@ -3615,7 +7170,7 @@ const bitRequisitionFormScanResponse = z.object({
   header: z
     .object({
       division: z.string().nullable(),
-      preparerName: z.string().nullable(),
+      dutyOfficerName: z.string().nullable(),
       approverName: z.string().nullable(),
     })
     .nullable(),
@@ -3636,6 +7191,194 @@ const bitRequisitionFormScanResponse = z.object({
   ),
 });
 
+// ---- Barcode scan for Inventory Checks (Beta 0.20) ------------------
+// The user asked for a barcode reader in the BIT Inventory Checks
+// tab, working the same way as the receipt scan: examine an image
+// and cross-reference what it holds against the inventory. A scan
+// arrives one of two ways: a code the app itself decoded (the
+// platform BarcodeDetector on a live camera view or on a photo —
+// sent as `code`), or a photo the app could not decode, which the
+// model reads here exactly like scanBitRequisitionForm's photo
+// path: the digits printed under the barcode, any other printed
+// SKU / Material #, and the product name on the label. The result
+// is cross-referenced against the business's items (active list
+// AND manifest): an exact SKU / Material # match wins, then an
+// exact item-name match, then the word-based name match — and a
+// match is only claimed when it is unambiguous, exactly as the
+// requisition-form scan treats its lines. Ambiguous or partial
+// matches come back as candidates for the user to pick from.
+// Nothing is recorded by a scan: counting still happens in the
+// check itself.
+
+/** The shape the photo reader returns for one barcode photo. */
+const bitBarcodePhotoExtraction = z.object({
+  // The barcode's human-readable digits, exactly as printed under
+  // the bars; null when they aren't legible.
+  code: z.string().nullable(),
+  // Any other SKU / Material # printed on the label, when it
+  // differs from the barcode digits; null otherwise.
+  skuText: z.string().nullable(),
+  // The product name / description printed on the label; null
+  // when no name is legible.
+  productName: z.string().nullable(),
+  note: z.string().nullable(),
+});
+
+const bitBarcodeCandidateShape = z.object({
+  itemId: z.number(),
+  name: z.string(),
+  sku: z.string().nullable(),
+  category: z.string(),
+  unit: z.string(),
+  onList: z.boolean(),
+});
+
+/** The shape the photo reader returns for the HIT List's
+    numbers-focused barcode scan: ONLY the digits printed under
+    the bars (the human-readable strip), never a decode of the
+    bars themselves. */
+const hitBarcodePhotoExtraction = z.object({
+  // The barcode's printed digits exactly as they appear under
+  // the bars, spaces between groups kept or dropped; null when
+  // the digit strip isn't legible.
+  digits: z.string().nullable(),
+  // The product name printed on the label; null when illegible.
+  productName: z.string().nullable(),
+  note: z.string().nullable(),
+});
+
+/** Whether a digit string passes its barcode check digit —
+    EAN-13 (13 digits), UPC-A (12) or EAN-8 (8). A single
+    misread digit fails the check, which is what makes the
+    numbers-focused scan trustworthy: OCR digits are only used
+    as a code when the check digit confirms them. */
+function barcodeDigitsValid(digits: string): boolean {
+  if (!/^\d+$/.test(digits)) return false;
+  const nums = digits.split("").map((c) => Number(c));
+  const passes = (
+    body: number[],
+    check: number,
+    firstWeight: number,
+  ) => {
+    const sum = body.reduce(
+      (acc, d, i) =>
+        acc + d * (i % 2 === 0 ? firstWeight : 4 - firstWeight),
+      0,
+    );
+    return (10 - (sum % 10)) % 10 === check;
+  };
+  const last = nums[nums.length - 1] ?? -1;
+  if (digits.length === 13) return passes(nums.slice(0, 12), last, 1);
+  if (digits.length === 12) return passes(nums.slice(0, 11), last, 3);
+  if (digits.length === 8) return passes(nums.slice(0, 7), last, 3);
+  return false;
+}
+
+/** The validated code for a digit read, or null: the digits
+    as-is when their check digit passes, else their UPC-A form
+    when a 13-digit read is a leading-zero EAN-13 encoding of
+    one and that passes. */
+function validatedBarcodeCode(digits: string): string | null {
+  if (barcodeDigitsValid(digits)) return digits;
+  if (digits.length === 13 && digits.startsWith("0")) {
+    const upc = digits.slice(1);
+    if (barcodeDigitsValid(upc)) return upc;
+  }
+  return null;
+}
+
+const bitBarcodeScanResponse = z.object({
+  ok: z.boolean(),
+  error: z.string().nullable(),
+  // How the scan was read: a code decoded by the app ("code") or
+  // a photo read by the model ("photo"). Null when nothing ran.
+  source: z.enum(["code", "photo"]).nullable(),
+  // The barcode / SKU code the scan resolved to (the app's code,
+  // or the digits / SKU text read off the photo); null when the
+  // photo carried no legible code.
+  code: z.string().nullable(),
+  // The product name read off the photo's label; null for
+  // code-only scans and photos with no legible name.
+  productName: z.string().nullable(),
+  note: z.string().nullable(),
+  matchedItemId: z.number().nullable(),
+  matchedName: z.string().nullable(),
+  matchedSku: z.string().nullable(),
+  matchedCategory: z.string().nullable(),
+  matchedUnit: z.string().nullable(),
+  matchedOnList: z.boolean().nullable(),
+  matchKind: z.enum(["sku", "name", "words"]).nullable(),
+  candidates: z.array(bitBarcodeCandidateShape),
+  // The crowdsourced barcode library's identification of the
+  // scanned code (Canadian products only), when the library
+  // knows the code: the product it names, whether or not the
+  // business's own inventory matched. Null when the library
+  // doesn't know the code (or the code isn't a GTIN).
+  externalName: z.string().nullable(),
+  externalBrand: z.string().nullable(),
+  externalQuantity: z.string().nullable(),
+  externalCategories: z.string().nullable(),
+  externalSource: z.string().nullable(),
+});
+
+/** A code compared the way SKUs are stored: whitespace-free. */
+function normalizeBarcodeCode(s: string | null | undefined): string {
+  return (s ?? "").trim().toLowerCase().replace(/\s+/g, "");
+}
+
+/**
+ * Cross-reference one barcode scan (a code, plus a product name
+ * when a photo supplied one) against a business's items. SKU
+ * first — exact code equality, or digits-only equality when both
+ * sides carry at least four digits (so a Material # read with
+ * stray spacing or punctuation still lands) — then exact name,
+ * then word-based name matching. A level only wins when exactly
+ * one item qualifies there; a level with several qualifiers hands
+ * them back as candidates instead of guessing.
+ */
+function matchBitBarcode(
+  code: string | null,
+  productName: string | null,
+  items: BitItemRowForScan[],
+): {
+  match: { item: BitItemRowForScan; kind: "sku" | "name" | "words" } | null;
+  candidates: BitItemRowForScan[];
+} {
+  const normCode = normalizeBarcodeCode(code);
+  const codeDigits = formMatchDigits(code);
+  if (normCode) {
+    const bySku = items.filter((it) => {
+      if (!it.sku) return false;
+      if (normalizeBarcodeCode(it.sku) === normCode) return true;
+      const skuDigits = formMatchDigits(it.sku);
+      return (
+        codeDigits.length >= 4 &&
+        skuDigits.length >= 4 &&
+        skuDigits === codeDigits
+      );
+    });
+    if (bySku.length === 1 && bySku[0])
+      return { match: { item: bySku[0], kind: "sku" }, candidates: [] };
+    if (bySku.length > 1) return { match: null, candidates: bySku };
+  }
+  const target = normalizeFormMatchText(productName ?? "");
+  if (target) {
+    const byName = items.filter(
+      (it) => normalizeFormMatchText(it.name) === target,
+    );
+    if (byName.length === 1 && byName[0])
+      return { match: { item: byName[0], kind: "name" }, candidates: [] };
+    if (byName.length > 1) return { match: null, candidates: byName };
+    const byWords = items.filter((it) =>
+      scannedWordsMatchItem(productName ?? "", it.name),
+    );
+    if (byWords.length === 1 && byWords[0])
+      return { match: { item: byWords[0], kind: "words" }, candidates: [] };
+    if (byWords.length > 1) return { match: null, candidates: byWords };
+  }
+  return { match: null, candidates: [] };
+}
+
 type BitRequisitionRow = typeof schema.bitRequisitions.$inferSelect;
 type BitRequisitionLineRow =
   typeof schema.bitRequisitionLines.$inferSelect;
@@ -3655,6 +7398,18 @@ function bitRequisitionToShape(
     approvedAt: req.approvedAt?.toISOString() ?? null,
     sentAt: req.sentAt.toISOString(),
     closedAt: req.closedAt?.toISOString() ?? null,
+    hasSavedForm: req.formPdfBase64 != null,
+    formFillout:
+      req.formPdfBase64 != null
+        ? {
+            division: req.formDivision,
+            doName: req.preparedBy,
+            doInitials: req.formDoInitials,
+            notes: req.formNotes,
+            filledByInitials: req.formFilledByInitials,
+          }
+        : null,
+    shift: req.shift,
     lines: lines
       .filter((l) => l.requisitionId === req.id)
       .sort(
@@ -3682,6 +7437,180 @@ function bitRequisitionToShape(
   };
 }
 
+// The TFS Quartermaster catalogue: the OfficiallyDressed
+// "SHORELINE" PPE catalogue items 125–208, supplied by the user
+// (Nov 14, 2026) — [Material #, description]. Since Alpha 0.72
+// these are regular tracked TFS inventory items (converted by
+// convertBitTfsCatalogueToInventory), grouped under their own
+// "Quartermaster catalogue" category; this list is the canonical
+// source the conversion reads.
+const TFS_CATALOGUE: [string, string][] = [
+  ["125", "Parka, Winter Hi-Vis Yellow Green"],
+  ["126", "Liner, Cold Weather Jacket / Pant Liner ONLY (replacement)"],
+  ["127", "Pant, Dress Uniform - Male"],
+  ["128", "Pant, Dress Uniform - Female"],
+  ["129", "Pant, Dress Station Wear Navy / Cargo Pants Navy"],
+  ["130", "Pant, EMS, Navy Cargo"],
+  ["131", "Pant, Summer Station Wear, Navy Shorts"],
+  ["132", "Pant, Dress Uniform, Maternity"],
+  ["133", "Pant, Station Wear, Maternity"],
+  ["134", "Pant, Rain Hi-Vis Yellow Green Pant only"],
+  ["135", "Pant Shell, Nomex Station Wear Turnout"],
+  ["136", "Pant, Bunker (Please order your regular Bunker Pant size)"],
+  ["137", "Pant, Station Wear, Navy Trousers"],
+  ["138", "Pant, Yoga"],
+  ["139", "Pin, Collar Brass (Pair)"],
+  ["140", "Pin, Lapel, 35 Year Long Service (Enamel)"],
+  ["141", "Pin, Lapel, 25 Year Long Service"],
+  ["142", "Pin, Lapel, Canadian Flag"],
+  ["143", "Pin, Lapel, City Of Toronto"],
+  ["144", "Pin, Lapel, TFS Logo"],
+  ["145", "Pin, Years of Service (5,10,15,20 year etc.) Please indicate years:"],
+  ["146", "Pin, Service Cap, TFS (Silver)"],
+  ["147", "Rank Slide-ons TFS Pair"],
+  ["148", "Rank Epaulettes Shoulder Board TFS"],
+  ["149", "Raincoat, Hi-Vis Yellow Green"],
+  ["150", "Rain Wear, Full Set Jacket & Pant - Yellow Green"],
+  ["151", "Scarf, Black Winter"],
+  ["152", "Scarf, Dress, Black w/logo"],
+  ["153", "Shirt, Dress Long Sleeve, White"],
+  ["154", "Shirt, Dress Long Sleeve, Light Blue (Captains & Above)"],
+  ["155", "Shirt, Dress Short Sleeve, White"],
+  ["156", "Shirt, Dress Short Sleeve, Light Blue (Captains & Above)"],
+  ["157", "Shirt, Station Wear, Long Sleeve Dark Blue (with shoulder mic tab)"],
+  ["158", "Shirt, Station Wear, Short Sleeve Dark Blue (with shoulder mic tab)"],
+  ["159", "Shirt, Dress Uniform, Maternity"],
+  ["160", "Shirt, Dress, Mock Turtleneck white"],
+  ["161", "Shirt, Dress, Mock Turtleneck Black"],
+  ["162", "Shirt, Station Wear, Dress Golf (Polo) Long Sleeve navy with TFS Logo's"],
+  ["163", "Shirt, Station Wear, Dress Golf (Polo) Short Sleeve navy with TFS Logo's"],
+  ["164", "Shirt, Station Wear, Golf (Polo) Navy"],
+  ["165", "Shirt, Station Wear, T-Shirt Short Sleeve Navy"],
+  ["166", "Shirt, Station Wear, T-Shirt Long Sleeve Navy"],
+  ["167", "Shirt, Station Wear, T-Shirt Mock Long Sleeve Navy"],
+  ["168", "Skirt, Dress Uniform, Female"],
+  ["169", "Slide-Ons, Dress Silver"],
+  ["170", "Slide-Ons, Dress Gold (Senior Officers)"],
+  ["171", "Socks, Dress Black (6 pair)"],
+  ["172", "Socks, Station Black (6 pair)"],
+  ["173", "Socks, EMS Wicking Black (6 pair)"],
+  ["174", "Suspenders"],
+  ["175", "Sweater, Navy Wool"],
+  ["176", "Sweatshirt Crew Neck Navy (TFS, Fire etc on front)"],
+  ["177", "Sweatpants, Navy"],
+  ["178", "Tie, Clip-on, Navy"],
+  ["179", "Tie Bar, Long (2 1/4\")"],
+  ["180", "Tie Bar, Short (1 3/4\")"],
+  ["181", "Tie Tack"],
+  ["182", "Toe Cap, Safety - Black"],
+  ["183", "Tunic, Dress Uniform - Male"],
+  ["184", "Tunic, Dress Uniform - Female"],
+  ["185", "Tunic, Dress Uniform - Maternity"],
+  ["186", "Undershirt, White V-Neck (2 per package)"],
+  ["187", "Underwear, Black Briefs (6 per package)"],
+  ["188", "Underwear, Black Boxers (2 per package)"],
+  ["189", "Underwear, Women's Black full coverage, mid waist (3 per package)"],
+  ["190", "Vest (complete with accessories), Traffic Safety - Hi-Vis Green/Yellow * MTO Book 7 Compliant"],
+  ["191", "Watch Cap and/or Beanie"],
+  ["192", "Winter Coat System, Parka Shell, Arcteryx LEAF"],
+  ["193", "Winter Coat System, Soft Shell Jacket, Arcteryx LEAF"],
+  ["194", "Winter Coat System, Pant Shell, Arcteryx LEAF"],
+  ["195", "Winter Coat System, Insulated Jacket, Arcteryx LEAF"],
+  ["196", "Winter Coat System, Insulated Pant, Arcteryx LEAF"],
+  ["197", "Winter Coat System, Insulated Bib Pant, Arcteryx LEAF"],
+  ["198", "Winter Coat System, Baselayer, Top, Arcteryx LEAF"],
+  ["199", "Winter Coat System, Baselayer, Pant, Arcteryx LEAF"],
+  ["200", "Work Gloves, Leather Tan/Beige (for use at the supply truck only)"],
+  ["201", "Work Gloves, Black"],
+  ["202", "Work Gloves, Pig Skin"],
+  ["203", "Bag, Garment"],
+  ["204", "Bag, Kit, Small Black"],
+  ["205", "Bag, Kit, Large Black"],
+  ["206", "Bag, Duffel, Large Black"],
+  ["207", "Bag, Backpack Black"],
+  ["208", "Bag, PPE, Mesh Laundry, Blue"],
+];
+
+// The filled TFS requisition the user supplied as the third file
+// (Nov 14, 2026) — a completed Quartermaster Section requisition,
+// Station 232, dated 09/20/2026, three pages, 56 Item / Description
+// lines — transcribed verbatim from the form (its own spellings
+// kept, e.g. "Pecept wipes", "Mop bucket with stainer",
+// "Printer cartridge LazerJet CF289YC"): [name, category, unit].
+// The categories are TFS station 226's existing four, assigned in
+// the form's order sequence (Medical, then stationery / Office
+// Supplies, then Cleaning supplies, then Other); the unit is the
+// unit word in the form's Qty column (box → boxes, pc/Pc/Pcs →
+// pcs). The form's quantities were that station's order amounts,
+// NOT station 226 stock, so imported items open at count 0 with
+// no par. Items imported (or matched) by
+// importBitTfsFilledRequisitionItems carry TFS_FILLED_REQ_TAG in
+// their tags, which is how the app shows exactly which inventory
+// items came from this file.
+const TFS_FILLED_REQ_TAG = "Filled requisition form";
+const TFS_FILLED_REQUISITION: [string, string, string][] = [
+  // Page 1 — Medical
+  ["XL Medical gloves", "Medical", "boxes"],
+  ["L Gloves", "Medical", "boxes"],
+  ["M Gloves", "Medical", "boxes"],
+  ["Ice packs", "Medical", "pcs"],
+  ["Burn Kit", "Medical", "boxes"],
+  ["6\" roller gauze", "Medical", "pcs"],
+  ["Pecept wipes", "Medical", "jugs"],
+  ["Tourniquet", "Medical", "pcs"],
+  // Page 1 — Office Supplies (stationery)
+  ["Black pens", "Office Supplies", "boxes"],
+  ["Blue pens", "Office Supplies", "boxes"],
+  ["Sticky notes", "Office Supplies", "packs"],
+  ["Printer paper", "Office Supplies", "boxes"],
+  ["Printer cartridge LazerJet CF289YC", "Office Supplies", "units"],
+  ["Printer cartridge CF258XC", "Office Supplies", "units"],
+  ["Line paper pad", "Office Supplies", "pcs"],
+  ["Yellow Tags", "Office Supplies", "packs"],
+  ["Red tags", "Office Supplies", "packs"],
+  ["Silver paint marker", "Office Supplies", "packs"],
+  ["Clipboards", "Office Supplies", "pcs"],
+  ["Sharpie", "Office Supplies", "pcs"],
+  // Page 2 — Cleaning supplies
+  ["26 x 36 black garbage bags", "Cleaning supplies", "boxes"],
+  ["35 x 50 black garbage bags", "Cleaning supplies", "boxes"],
+  ["Clear gear decon bags", "Cleaning supplies", "boxes"],
+  ["Degreaser", "Cleaning supplies", "jugs"],
+  ["Hand wash", "Cleaning supplies", "jugs"],
+  ["Dishwasher pods", "Cleaning supplies", "bags"],
+  ["Paper towel rolls", "Cleaning supplies", "boxes"],
+  ["Fire wipes", "Cleaning supplies", "boxes"],
+  ["single fold paper towel", "Cleaning supplies", "boxes"],
+  ["double paper towel", "Cleaning supplies", "boxes"],
+  ["Toilet paper", "Cleaning supplies", "boxes"],
+  ["Sponges", "Cleaning supplies", "pcs"],
+  ["J cloth", "Cleaning supplies", "boxes"],
+  ["Laundry detergent", "Cleaning supplies", "jugs"],
+  ["Dish soap", "Cleaning supplies", "jugs"],
+  // Page 3 — Cleaning supplies
+  ["Dry mop head", "Cleaning supplies", "pcs"],
+  ["Wet mop head", "Cleaning supplies", "pcs"],
+  ["Mop bucket with stainer", "Cleaning supplies", "pcs"],
+  ["Truck wash brushes", "Cleaning supplies", "pcs"],
+  ["Broom handles", "Cleaning supplies", "pcs"],
+  ["Push Broom", "Cleaning supplies", "pcs"],
+  ["Corn Broom", "Cleaning supplies", "pcs"],
+  ["Squeegee", "Cleaning supplies", "pcs"],
+  ["Bathroom cleaner", "Cleaning supplies", "bottles"],
+  ["Truck wash", "Cleaning supplies", "jugs"],
+  // Pages 2–3 — Other (vehicle, equipment, kitchen)
+  ["Chainsaw bar oil", "Other", "jugs"],
+  ["50:1 fuel", "Other", "cans"],
+  ["Antifreeze", "Other", "jugs"],
+  ["Large wooden wedges", "Other", "bags"],
+  ["Small wooden wedges", "Other", "bags"],
+  ["Power steering fluid", "Other", "jugs"],
+  ["Bowls", "Other", "pcs"],
+  ["Glass Bowls", "Other", "pcs"],
+  ["Frying pan", "Other", "pcs"],
+  ["Transmission fluid", "Other", "jugs"],
+  ["G10", "Other", "jugs"],
+];
 
 function bitParseStringArray(json: string | null | undefined): string[] {
   if (!json) return [];
@@ -3692,6 +7621,85 @@ function bitParseStringArray(json: string | null | undefined): string[] {
   } catch {
     return [];
   }
+}
+
+/** A business's shift rotation (Derek, 2026-11-19): which shift
+    is on duty on a known anchor date, and the pattern of shifts
+    that repeats from that date. One shape for the wire: the
+    setup questionnaire sends it to completeBitSetup, Settings
+    sends it to updateBitBusinessSpecifics, and getBitState
+    returns it parsed from the stored JSON. */
+const bitShiftRotationShape = z.object({
+  anchorDate: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, "Use a YYYY-MM-DD date"),
+  // One entry per day. A 24-hour rotation's entry is the single
+  // shift on duty ("A"–"D"); a 12-hour rotation's entry names
+  // both crews as "day/night" ("A/C"), and an 8-hour rotation's
+  // all three as "morning/afternoon/night" ("A/B/C") — the
+  // preset rotations (Pitman, DuPont, Continental…) store
+  // theirs in this form, and the Checks calendar reads the
+  // first crew for the day's colour and spells the rest out.
+  pattern: z
+    .array(z.string().regex(/^[A-D](\/[A-D]){0,2}$/))
+    .min(1)
+    .max(28),
+});
+type BitShiftRotation = z.infer<typeof bitShiftRotationShape>;
+
+/** Parses a business's stored shift-rotation JSON; null when
+    nothing valid is stored (no rotation entered, or a stored
+    value that no longer matches the shape). */
+function bitParseShiftRotation(
+  json: string | null | undefined,
+): BitShiftRotation | null {
+  if (!json) return null;
+  try {
+    const parsed = bitShiftRotationShape.safeParse(JSON.parse(json));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The Duty Officer names remembered for a business (Derek's
+    request): the business's current D.O. name first, then the
+    stored JSON list, de-duplicated case-insensitively — so a
+    name recorded before the list existed still shows in the
+    D.O. name fields' dropdown. Capped at 24 names. */
+function bitDutyOfficerNames(biz: {
+  dutyOfficerName: string | null;
+  dutyOfficerNamesJson: string | null;
+}): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (n: string | null | undefined) => {
+    const t = n?.trim();
+    if (!t || seen.has(t.toLowerCase())) return;
+    seen.add(t.toLowerCase());
+    out.push(t);
+  };
+  push(biz.dutyOfficerName);
+  for (const n of bitParseStringArray(biz.dutyOfficerNamesJson)) push(n);
+  return out.slice(0, 24);
+}
+
+/** The stored JSON for a business's remembered D.O. names after
+    recording `name`: every name the business has used stays on
+    the list, so a name replaced as the current D.O. is not lost. */
+function bitDutyOfficerNamesJson(
+  biz: {
+    dutyOfficerName: string | null;
+    dutyOfficerNamesJson: string | null;
+  },
+  name: string | null,
+): string {
+  const list = bitDutyOfficerNames(biz);
+  const t = name?.trim();
+  if (t && !list.some((n) => n.toLowerCase() === t.toLowerCase())) {
+    list.push(t);
+  }
+  return JSON.stringify(list.slice(0, 24));
 }
 
 function bitParseColors(
@@ -3783,6 +7791,1273 @@ function bitParseManifestImportChanges(
   } catch {
     return [];
   }
+}
+
+// ---- Google Drive manifest backup (Beta 0.17) -------------------
+//
+// Bring-your-own OAuth: each business connects its OWN Google
+// Drive with its OWN Google Cloud OAuth client. The owner creates
+// the client in their own Google Cloud project, authorizes it
+// once (the Drive backup panel walks them through Google's OAuth
+// 2.0 Playground with their own credentials) and pastes the
+// client id, client secret and refresh token into the app; the
+// server exchanges the refresh token for short-lived access
+// tokens and uploads each saved manifest to Drive as a NEW file
+// (Drive API v3, scope drive.file) in one app-owned backup
+// folder. The app's own storage stays the copy searches and
+// downloads read — Drive is a backup copy only, and a Drive
+// failure never fails the local save.
+
+type BitDriveConnectionRow =
+  typeof schema.bitDriveConnections.$inferSelect;
+type BitManifestFileRow = typeof schema.bitManifestFiles.$inferSelect;
+
+function bitDriveJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+/** fetch with a hard timeout: a Drive call must never hang a
+    manifest save — on timeout it throws, and the caller records
+    "couldn't be reached" as the backup outcome instead. */
+async function bitDriveFetch(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<Response> {
+  return await fetch(url, {
+    ...init,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+}
+
+async function bitDriveLoadConnection(
+  ctx: Ctx,
+  businessId: number,
+): Promise<BitDriveConnectionRow | null> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.bitDriveConnections)
+    .where(eq(schema.bitDriveConnections.businessId, businessId));
+  return rows[0] ?? null;
+}
+
+/** Exchanges the connection's refresh token for an access token. */
+async function bitDriveAccessToken(
+  conn: BitDriveConnectionRow,
+): Promise<{ token: string } | { error: string }> {
+  let res: Response;
+  try {
+    res = await bitDriveFetch(
+      "https://oauth2.googleapis.com/token",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          client_id: conn.clientId,
+          client_secret: conn.clientSecret,
+          refresh_token: conn.refreshToken,
+          grant_type: "refresh_token",
+        }).toString(),
+      },
+      15000,
+    );
+  } catch {
+    return { error: "Google couldn't be reached. Try again." };
+  }
+  const obj = bitPosObj(bitDriveJson(await res.text()));
+  const token = bitPosStr(obj.access_token);
+  if (res.ok && token) return { token };
+  const desc = bitPosStr(obj.error_description) ?? bitPosStr(obj.error);
+  return {
+    error: `Google refused the sign-in token (HTTP ${res.status})${desc ? `: ${desc}` : ""}. The client secret or refresh token may be wrong or revoked — reconnect the Drive.`,
+  };
+}
+
+/**
+ * The backup folder's Drive id: the stored one while it still
+ * exists, else the app-owned folder with the connection's folder
+ * name (found, or created). drive.file scope means the search
+ * only ever sees folders this app created.
+ */
+async function bitDriveEnsureFolder(
+  ctx: Ctx,
+  conn: BitDriveConnectionRow,
+  token: string,
+): Promise<{ folderId: string } | { error: string }> {
+  const db = ctx.db<typeof schema>();
+  const auth = { Authorization: `Bearer ${token}` };
+  const remember = async (folderId: string) => {
+    if (conn.folderId !== folderId) {
+      await db
+        .update(schema.bitDriveConnections)
+        .set({ folderId, updatedAt: new Date() })
+        .where(eq(schema.bitDriveConnections.id, conn.id));
+    }
+    return { folderId };
+  };
+  if (conn.folderId) {
+    try {
+      const res = await bitDriveFetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(conn.folderId)}?fields=id,trashed`,
+        { headers: auth },
+        15000,
+      );
+      if (res.ok) {
+        const obj = bitPosObj(bitDriveJson(await res.text()));
+        if (obj.trashed !== true) return { folderId: conn.folderId };
+      }
+    } catch {
+      // Fall through: find or create the folder again.
+    }
+  }
+  const escaped = conn.folderName
+    .replace(/\\/g, "\\\\")
+    .replace(/'/g, "\\'");
+  const q = `name = '${escaped}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`;
+  try {
+    const res = await bitDriveFetch(
+      `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=1`,
+      { headers: auth },
+      15000,
+    );
+    if (res.ok) {
+      const obj = bitPosObj(bitDriveJson(await res.text()));
+      const first = bitPosArr(obj.files)[0];
+      const foundId = first ? bitPosStr(bitPosObj(first).id) : null;
+      if (foundId) return await remember(foundId);
+    }
+  } catch {
+    // Fall through: create the folder.
+  }
+  try {
+    const res = await bitDriveFetch(
+      "https://www.googleapis.com/drive/v3/files",
+      {
+        method: "POST",
+        headers: { ...auth, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: conn.folderName,
+          mimeType: "application/vnd.google-apps.folder",
+        }),
+      },
+      15000,
+    );
+    const text = await res.text();
+    if (!res.ok) {
+      return {
+        error: `Google couldn't create the backup folder (HTTP ${res.status})${text ? `: ${text.slice(0, 200)}` : ""}`,
+      };
+    }
+    const id = bitPosStr(bitPosObj(bitDriveJson(text)).id);
+    if (!id) {
+      return {
+        error: "Google created the backup folder but didn't return its id.",
+      };
+    }
+    return await remember(id);
+  } catch {
+    return {
+      error: "Google couldn't be reached to create the backup folder. Try again.",
+    };
+  }
+}
+
+/** Uploads bytes to Drive as a NEW file in the backup folder. */
+async function bitDriveUploadNewFile(
+  token: string,
+  folderId: string,
+  name: string,
+  mimeType: string,
+  bytes: Uint8Array,
+): Promise<{ id: string; url: string | null } | { error: string }> {
+  const boundary = "hitbit-manifest-backup-boundary";
+  const metadata = JSON.stringify({ name, parents: [folderId], mimeType });
+  const enc = new TextEncoder();
+  const head = enc.encode(
+    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n--${boundary}\r\nContent-Type: ${mimeType}\r\n\r\n`,
+  );
+  const tail = enc.encode(`\r\n--${boundary}--`);
+  const body = new Uint8Array(head.length + bytes.length + tail.length);
+  body.set(head, 0);
+  body.set(bytes, head.length);
+  body.set(tail, head.length + bytes.length);
+  let res: Response;
+  try {
+    res = await bitDriveFetch(
+      "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,webViewLink",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": `multipart/related; boundary=${boundary}`,
+        },
+        body,
+      },
+      60000,
+    );
+  } catch {
+    return {
+      error: "Google couldn't be reached for the backup upload. Try again.",
+    };
+  }
+  const text = await res.text();
+  if (!res.ok) {
+    return {
+      error: `Google refused the backup upload (HTTP ${res.status})${text ? `: ${text.slice(0, 200)}` : ""}`,
+    };
+  }
+  const obj = bitPosObj(bitDriveJson(text));
+  const id = bitPosStr(obj.id);
+  if (!id) {
+    return {
+      error: "Google accepted the upload but didn't return a file id.",
+    };
+  }
+  return { id, url: bitPosStr(obj.webViewLink) };
+}
+
+type BitDriveBackupOutcome =
+  | { status: "backed-up"; url: string | null }
+  | { status: "failed"; error: string }
+  | { status: "not-connected" }
+  | { status: "no-bytes" };
+
+// ---- Multi-provider cloud backup (Beta 0.18) ------------------
+// The Beta 0.17 connection was Google Drive only. The user asked
+// for a Cloud step in the business setup questionnaire with a
+// searchable provider list, connecting as many of the clouds the
+// server might use as possible, plus a "Connect Cloud" button in
+// the Inventory tab for anyone who skipped it at setup. The
+// providers below are the ones this server can genuinely reach
+// with the owner's OWN credentials and a plain HTTPS call — no
+// shared app account anywhere:
+//  - google / dropbox / onedrive / box: the owner's own OAuth
+//    client + a refresh token minted for it (the Google flow from
+//    Beta 0.17, generalized). Box and OneDrive rotate refresh
+//    tokens, so a rotated token in a token response is saved
+//    back onto the connection.
+//  - webdav: any WebDAV server (Nextcloud, ownCloud, a NAS) —
+//    address + username + password/app password, HTTP Basic.
+//  - s3: Amazon S3, or any S3-compatible store via a custom
+//    endpoint (Backblaze B2, Wasabi, MinIO, Cloudflare R2…) —
+//    access key + secret, requests signed with AWS SigV4.
+// iCloud Drive and MEGA expose no such third-party API, so the
+// client lists them as not connectable in-app rather than
+// pretending. A session proves the credentials; a folder step
+// finds or creates the backup folder where the provider needs
+// one; an upload step writes each manifest as a NEW file. The
+// app's own storage stays the copy searches read — the cloud is
+// a backup copy only, and a cloud failure never fails a save.
+
+type BitCloudProviderId =
+  | "google"
+  | "dropbox"
+  | "onedrive"
+  | "box"
+  | "webdav"
+  | "s3";
+
+const BIT_CLOUD_PROVIDER_NAMES: Record<BitCloudProviderId, string> = {
+  google: "Google Drive",
+  dropbox: "Dropbox",
+  onedrive: "Microsoft OneDrive",
+  box: "Box",
+  webdav: "WebDAV",
+  s3: "Amazon S3",
+};
+
+const BIT_OAUTH_TOKEN_URLS: Partial<Record<BitCloudProviderId, string>> =
+  {
+    google: "https://oauth2.googleapis.com/token",
+    dropbox: "https://api.dropboxapi.com/oauth2/token",
+    onedrive:
+      "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+    box: "https://api.box.com/oauth2/token",
+  };
+
+interface BitWebdavConfig {
+  url: string;
+}
+interface BitS3Config {
+  bucket: string;
+  region: string;
+  endpoint: string | null;
+}
+
+function bitCloudWebdavConfig(
+  conn: BitDriveConnectionRow,
+): BitWebdavConfig | null {
+  const cfg = bitPosObj(bitDriveJson(conn.configJson ?? ""));
+  const url = bitPosStr(cfg.url);
+  return url ? { url } : null;
+}
+
+function bitCloudS3Config(
+  conn: BitDriveConnectionRow,
+): BitS3Config | null {
+  const cfg = bitPosObj(bitDriveJson(conn.configJson ?? ""));
+  const bucket = bitPosStr(cfg.bucket);
+  const region = bitPosStr(cfg.region);
+  if (!bucket || !region) return null;
+  return { bucket, region, endpoint: bitPosStr(cfg.endpoint) };
+}
+
+function bitBase64(bytes: Uint8Array): string {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+/** An authenticated session against the connection's provider:
+    a bearer token for the OAuth providers, a Basic header for
+    WebDAV, or a marker for S3 (whose requests are signed one by
+    one). */
+type BitCloudSession =
+  | { kind: "bearer"; token: string }
+  | { kind: "basic"; header: string }
+  | { kind: "s3" };
+
+async function bitCloudOAuthToken(
+  ctx: Ctx,
+  conn: BitDriveConnectionRow,
+): Promise<{ token: string } | { error: string }> {
+  if (conn.provider === "google") return await bitDriveAccessToken(conn);
+  const url = BIT_OAUTH_TOKEN_URLS[conn.provider as BitCloudProviderId];
+  const name =
+    BIT_CLOUD_PROVIDER_NAMES[conn.provider as BitCloudProviderId] ??
+    "The cloud provider";
+  if (!url) return { error: `${name} doesn't use OAuth sign-in.` };
+  let res: Response;
+  try {
+    res = await bitDriveFetch(
+      url,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({
+          client_id: conn.clientId,
+          client_secret: conn.clientSecret,
+          refresh_token: conn.refreshToken,
+          grant_type: "refresh_token",
+        }).toString(),
+      },
+      15000,
+    );
+  } catch {
+    return { error: `${name} couldn't be reached. Try again.` };
+  }
+  const obj = bitPosObj(bitDriveJson(await res.text()));
+  const token = bitPosStr(obj.access_token);
+  if (res.ok && token) {
+    // Box rotates its refresh token on every exchange and
+    // OneDrive returns a fresh one too: an old one stops
+    // working, so the rotated token replaces the stored one.
+    const rotated = bitPosStr(obj.refresh_token);
+    if (rotated && rotated !== conn.refreshToken && conn.id > 0) {
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.bitDriveConnections)
+        .set({ refreshToken: rotated, updatedAt: new Date() })
+        .where(eq(schema.bitDriveConnections.id, conn.id));
+      conn.refreshToken = rotated;
+    }
+    return { token };
+  }
+  const desc = bitPosStr(obj.error_description) ?? bitPosStr(obj.error);
+  return {
+    error: `${name} refused the sign-in token (HTTP ${res.status})${desc ? `: ${desc}` : ""}. The client secret or refresh token may be wrong or revoked — reconnect the cloud.`,
+  };
+}
+
+async function bitCloudSession(
+  ctx: Ctx,
+  conn: BitDriveConnectionRow,
+): Promise<BitCloudSession | { error: string }> {
+  switch (conn.provider) {
+    case "google":
+    case "dropbox":
+    case "onedrive":
+    case "box": {
+      const tok = await bitCloudOAuthToken(ctx, conn);
+      if ("error" in tok) return tok;
+      return { kind: "bearer", token: tok.token };
+    }
+    case "webdav": {
+      const header = `Basic ${bitBase64(new TextEncoder().encode(`${conn.clientId}:${conn.clientSecret}`))}`;
+      return { kind: "basic", header };
+    }
+    case "s3":
+      return { kind: "s3" };
+    default:
+      return { error: "That cloud provider isn't supported." };
+  }
+}
+
+function bitCloudBearer(
+  session: BitCloudSession,
+): { token: string } | { error: string } {
+  return session.kind === "bearer"
+    ? { token: session.token }
+    : { error: "That cloud session has no sign-in token." };
+}
+
+/** The backup folder inside the provider, as the reference the
+    upload step needs: a folder id (Google, Box), a path
+    (Dropbox, OneDrive, WebDAV) or a key prefix (S3). Found or
+    created where the provider requires it to exist first. */
+async function bitCloudEnsureFolder(
+  ctx: Ctx,
+  conn: BitDriveConnectionRow,
+  session: BitCloudSession,
+): Promise<{ folderRef: string } | { error: string }> {
+  const name =
+    BIT_CLOUD_PROVIDER_NAMES[conn.provider as BitCloudProviderId] ??
+    "The cloud provider";
+  switch (conn.provider) {
+    case "google": {
+      const b = bitCloudBearer(session);
+      if ("error" in b) return b;
+      const folder = await bitDriveEnsureFolder(ctx, conn, b.token);
+      if ("error" in folder) return folder;
+      return { folderRef: folder.folderId };
+    }
+    case "dropbox": {
+      const b = bitCloudBearer(session);
+      if ("error" in b) return b;
+      const path = `/${conn.folderName.replace(/^\/+|\/+$/g, "")}`;
+      try {
+        const res = await bitDriveFetch(
+          "https://api.dropboxapi.com/2/files/create_folder_v2",
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${b.token}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ path, autorename: false }),
+          },
+          15000,
+        );
+        // 409 = the folder is already there, which is all this
+        // step needs.
+        if (res.ok || res.status === 409) return { folderRef: path };
+        const text = await res.text();
+        return {
+          error: `Dropbox couldn't create the backup folder (HTTP ${res.status})${text ? `: ${text.slice(0, 200)}` : ""}`,
+        };
+      } catch {
+        return {
+          error: "Dropbox couldn't be reached to create the backup folder. Try again.",
+        };
+      }
+    }
+    case "onedrive":
+      // Addressing an upload by path creates the folder on the
+      // way; nothing to prepare.
+      return { folderRef: conn.folderName.replace(/^\/+|\/+$/g, "") };
+    case "box": {
+      const b = bitCloudBearer(session);
+      if ("error" in b) return b;
+      const auth = { Authorization: `Bearer ${b.token}` };
+      const remember = async (folderId: string) => {
+        if (conn.folderId !== folderId) {
+          const db = ctx.db<typeof schema>();
+          await db
+            .update(schema.bitDriveConnections)
+            .set({ folderId, updatedAt: new Date() })
+            .where(eq(schema.bitDriveConnections.id, conn.id));
+        }
+        return { folderRef: folderId };
+      };
+      if (conn.folderId) return { folderRef: conn.folderId };
+      try {
+        const res = await bitDriveFetch(
+          "https://api.box.com/2.0/folders/0/items?fields=id,name,type&limit=1000",
+          { headers: auth },
+          15000,
+        );
+        if (res.ok) {
+          const entries = bitPosArr(
+            bitPosObj(bitDriveJson(await res.text())).entries,
+          );
+          for (const e of entries) {
+            const entry = bitPosObj(e);
+            if (
+              bitPosStr(entry.type) === "folder" &&
+              bitPosStr(entry.name) === conn.folderName
+            ) {
+              const id = bitPosStr(entry.id);
+              if (id) return await remember(id);
+            }
+          }
+        }
+      } catch {
+        // Fall through: create the folder.
+      }
+      try {
+        const res = await bitDriveFetch(
+          "https://api.box.com/2.0/folders",
+          {
+            method: "POST",
+            headers: { ...auth, "Content-Type": "application/json" },
+            body: JSON.stringify({
+              name: conn.folderName,
+              parent: { id: "0" },
+            }),
+          },
+          15000,
+        );
+        const text = await res.text();
+        if (!res.ok) {
+          return {
+            error: `Box couldn't create the backup folder (HTTP ${res.status})${text ? `: ${text.slice(0, 200)}` : ""}`,
+          };
+        }
+        const id = bitPosStr(bitPosObj(bitDriveJson(text)).id);
+        if (!id) {
+          return {
+            error: "Box created the backup folder but didn't return its id.",
+          };
+        }
+        return await remember(id);
+      } catch {
+        return {
+          error: "Box couldn't be reached to create the backup folder. Try again.",
+        };
+      }
+    }
+    case "webdav": {
+      if (session.kind !== "basic") {
+        return { error: "That cloud session can't open a folder." };
+      }
+      const cfg = bitCloudWebdavConfig(conn);
+      if (!cfg) {
+        return { error: "The WebDAV server address is missing." };
+      }
+      const segments = conn.folderName
+        .split("/")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      let base = cfg.url.replace(/\/+$/g, "");
+      for (const seg of segments) {
+        base = `${base}/${encodeURIComponent(seg)}`;
+        try {
+          const res = await bitDriveFetch(
+            base,
+            {
+              method: "MKCOL",
+              headers: { Authorization: session.header },
+            },
+            15000,
+          );
+          // 405 = the collection already exists; both are fine.
+          if (![200, 201, 405].includes(res.status)) {
+            return {
+              error: `The WebDAV server couldn't create the backup folder (HTTP ${res.status}). Check the address and the account's permissions.`,
+            };
+          }
+        } catch {
+          return {
+            error: "The WebDAV server couldn't be reached. Try again.",
+          };
+        }
+      }
+      return { folderRef: segments.join("/") };
+    }
+    case "s3":
+      // A key prefix needs no preparation.
+      return { folderRef: conn.folderName.replace(/^\/+|\/+$/g, "") };
+    default:
+      return { error: `${name} isn't supported.` };
+  }
+}
+
+async function bitSha256Hex(data: Uint8Array | string): Promise<string> {
+  const bytes =
+    typeof data === "string" ? new TextEncoder().encode(data) : data;
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(digest)]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function bitHmacSha256(
+  key: Uint8Array,
+  msg: string,
+): Promise<Uint8Array> {
+  const k = await crypto.subtle.importKey(
+    "raw",
+    key,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  return new Uint8Array(
+    await crypto.subtle.sign("HMAC", k, new TextEncoder().encode(msg)),
+  );
+}
+
+/** One AWS SigV4-signed S3 request: Amazon's virtual-host style,
+    or path style against a custom endpoint (S3-compatible
+    stores). `key` is the object key ("" for a bucket-level
+    call); the query parameters are signed too. */
+async function bitS3Fetch(
+  conn: BitDriveConnectionRow,
+  cfg: BitS3Config,
+  method: string,
+  key: string,
+  query: Record<string, string>,
+  body: Uint8Array | undefined,
+  contentType: string | undefined,
+  timeoutMs: number,
+): Promise<Response> {
+  const now = new Date();
+  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
+  const dateStamp = amzDate.slice(0, 8);
+  const payloadHash = await bitSha256Hex(body ?? new Uint8Array());
+  let host: string;
+  let rawPath: string;
+  if (cfg.endpoint) {
+    const u = new URL(cfg.endpoint);
+    host = u.host;
+    rawPath = key ? `/${cfg.bucket}/${key}` : `/${cfg.bucket}`;
+  } else {
+    host = `${cfg.bucket}.s3.${cfg.region}.amazonaws.com`;
+    rawPath = key ? `/${key}` : "/";
+  }
+  const canonicalUri = rawPath
+    .split("/")
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+  const canonicalQuery = Object.keys(query)
+    .sort()
+    .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(query[k] ?? "")}`)
+    .join("&");
+  const headerValues: Record<string, string> = {
+    host,
+    "x-amz-content-sha256": payloadHash,
+    "x-amz-date": amzDate,
+  };
+  if (contentType) headerValues["content-type"] = contentType;
+  const headerNames = Object.keys(headerValues).sort();
+  const canonicalHeaders =
+    headerNames.map((n) => `${n}:${headerValues[n] ?? ""}`).join("\n") +
+    "\n";
+  const signedHeaders = headerNames.join(";");
+  const canonicalRequest = [
+    method,
+    canonicalUri,
+    canonicalQuery,
+    canonicalHeaders,
+    signedHeaders,
+    payloadHash,
+  ].join("\n");
+  const scope = `${dateStamp}/${cfg.region}/s3/aws4_request`;
+  const stringToSign = [
+    "AWS4-HMAC-SHA256",
+    amzDate,
+    scope,
+    await bitSha256Hex(canonicalRequest),
+  ].join("\n");
+  const kDate = await bitHmacSha256(
+    new TextEncoder().encode(`AWS4${conn.clientSecret}`),
+    dateStamp,
+  );
+  const kRegion = await bitHmacSha256(kDate, cfg.region);
+  const kService = await bitHmacSha256(kRegion, "s3");
+  const kSigning = await bitHmacSha256(kService, "aws4_request");
+  const signatureBytes = await bitHmacSha256(kSigning, stringToSign);
+  const signature = [...signatureBytes]
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  const headers: Record<string, string> = {
+    ...headerValues,
+    Authorization: `AWS4-HMAC-SHA256 Credential=${conn.clientId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
+  };
+  const url = `https://${host}${canonicalUri}${canonicalQuery ? `?${canonicalQuery}` : ""}`;
+  return await bitDriveFetch(
+    url,
+    { method, headers, body },
+    timeoutMs,
+  );
+}
+
+/** Dropbox's Dropbox-API-Arg header must be ASCII: non-ASCII
+    characters in a file name go in as \uXXXX escapes. */
+function bitDropboxArgHeader(value: unknown): string {
+  return JSON.stringify(value).replace(
+    /[\u007f-\uffff]/g,
+    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+}
+
+/** Uploads bytes to the connected cloud as a NEW file in the
+    backup folder. */
+async function bitCloudUploadFile(
+  conn: BitDriveConnectionRow,
+  session: BitCloudSession,
+  folderRef: string,
+  name: string,
+  mimeType: string,
+  bytes: Uint8Array,
+): Promise<{ id: string; url: string | null } | { error: string }> {
+  const providerName =
+    BIT_CLOUD_PROVIDER_NAMES[conn.provider as BitCloudProviderId] ??
+    "The cloud provider";
+  switch (conn.provider) {
+    case "google": {
+      const b = bitCloudBearer(session);
+      if ("error" in b) return b;
+      return await bitDriveUploadNewFile(
+        b.token,
+        folderRef,
+        name,
+        mimeType,
+        bytes,
+      );
+    }
+    case "dropbox": {
+      const b = bitCloudBearer(session);
+      if ("error" in b) return b;
+      let res: Response;
+      try {
+        res = await bitDriveFetch(
+          "https://content.dropboxapi.com/2/files/upload",
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${b.token}`,
+              "Dropbox-API-Arg": bitDropboxArgHeader({
+                path: `${folderRef}/${name}`,
+                mode: "add",
+                autorename: true,
+                mute: false,
+              }),
+              "Content-Type": "application/octet-stream",
+            },
+            body: bytes,
+          },
+          60000,
+        );
+      } catch {
+        return {
+          error: "Dropbox couldn't be reached for the backup upload. Try again.",
+        };
+      }
+      const text = await res.text();
+      if (!res.ok) {
+        return {
+          error: `Dropbox refused the backup upload (HTTP ${res.status})${text ? `: ${text.slice(0, 200)}` : ""}`,
+        };
+      }
+      const id = bitPosStr(bitPosObj(bitDriveJson(text)).id);
+      if (!id) {
+        return {
+          error: "Dropbox accepted the upload but didn't return a file id.",
+        };
+      }
+      // Dropbox's upload response carries no web link; the file
+      // sits in the account's backup folder.
+      return { id, url: null };
+    }
+    case "onedrive": {
+      const b = bitCloudBearer(session);
+      if ("error" in b) return b;
+      const segments = folderRef
+        ? folderRef.split("/").map((s) => encodeURIComponent(s))
+        : [];
+      const path = [...segments, encodeURIComponent(name)].join("/");
+      let res: Response;
+      try {
+        res = await bitDriveFetch(
+          `https://graph.microsoft.com/v1.0/me/drive/root:/${path}:/content`,
+          {
+            method: "PUT",
+            headers: {
+              Authorization: `Bearer ${b.token}`,
+              "Content-Type": mimeType,
+            },
+            body: bytes,
+          },
+          60000,
+        );
+      } catch {
+        return {
+          error: "OneDrive couldn't be reached for the backup upload. Try again.",
+        };
+      }
+      const text = await res.text();
+      if (!res.ok) {
+        return {
+          error: `OneDrive refused the backup upload (HTTP ${res.status})${text ? `: ${text.slice(0, 200)}` : ""}`,
+        };
+      }
+      const obj = bitPosObj(bitDriveJson(text));
+      const id = bitPosStr(obj.id);
+      if (!id) {
+        return {
+          error: "OneDrive accepted the upload but didn't return a file id.",
+        };
+      }
+      return { id, url: bitPosStr(obj.webUrl) };
+    }
+    case "box": {
+      const b = bitCloudBearer(session);
+      if ("error" in b) return b;
+      const form = new FormData();
+      form.append(
+        "attributes",
+        JSON.stringify({ name, parent: { id: folderRef } }),
+      );
+      form.append(
+        "file",
+        new Blob([bytes], { type: mimeType }),
+        name,
+      );
+      let res: Response;
+      try {
+        res = await bitDriveFetch(
+          "https://upload.box.com/api/2.0/files/content",
+          {
+            method: "POST",
+            headers: { Authorization: `Bearer ${b.token}` },
+            body: form,
+          },
+          60000,
+        );
+      } catch {
+        return {
+          error: "Box couldn't be reached for the backup upload. Try again.",
+        };
+      }
+      const text = await res.text();
+      if (!res.ok) {
+        return {
+          error: `Box refused the backup upload (HTTP ${res.status})${text ? `: ${text.slice(0, 200)}` : ""}`,
+        };
+      }
+      const first = bitPosArr(
+        bitPosObj(bitDriveJson(text)).entries,
+      )[0];
+      const id = first ? bitPosStr(bitPosObj(first).id) : null;
+      if (!id) {
+        return {
+          error: "Box accepted the upload but didn't return a file id.",
+        };
+      }
+      return { id, url: `https://app.box.com/file/${id}` };
+    }
+    case "webdav": {
+      if (session.kind !== "basic") {
+        return { error: "That cloud session can't upload." };
+      }
+      const cfg = bitCloudWebdavConfig(conn);
+      if (!cfg) {
+        return { error: "The WebDAV server address is missing." };
+      }
+      const segments = [
+        ...(folderRef ? folderRef.split("/") : []),
+        name,
+      ].map((s) => encodeURIComponent(s));
+      const url = `${cfg.url.replace(/\/+$/g, "")}/${segments.join("/")}`;
+      let res: Response;
+      try {
+        res = await bitDriveFetch(
+          url,
+          {
+            method: "PUT",
+            headers: {
+              Authorization: session.header,
+              "Content-Type": mimeType,
+            },
+            body: bytes,
+          },
+          60000,
+        );
+      } catch {
+        return {
+          error: "The WebDAV server couldn't be reached for the backup upload. Try again.",
+        };
+      }
+      if (![200, 201, 204].includes(res.status)) {
+        const text = await res.text();
+        return {
+          error: `The WebDAV server refused the backup upload (HTTP ${res.status})${text ? `: ${text.slice(0, 200)}` : ""}`,
+        };
+      }
+      return { id: url, url };
+    }
+    case "s3": {
+      const cfg = bitCloudS3Config(conn);
+      if (!cfg) {
+        return { error: "The S3 bucket settings are missing." };
+      }
+      const key = folderRef ? `${folderRef}/${name}` : name;
+      let res: Response;
+      try {
+        res = await bitS3Fetch(
+          conn,
+          cfg,
+          "PUT",
+          key,
+          {},
+          bytes,
+          mimeType,
+          60000,
+        );
+      } catch {
+        return {
+          error: "The S3 store couldn't be reached for the backup upload. Try again.",
+        };
+      }
+      if (!res.ok) {
+        const text = await res.text();
+        return {
+          error: `The S3 store refused the backup upload (HTTP ${res.status})${text ? `: ${text.slice(0, 200)}` : ""}`,
+        };
+      }
+      // A private bucket's objects have no public link; the key
+      // is the record of where the backup sits.
+      return { id: key, url: null };
+    }
+    default:
+      return { error: `${providerName} isn't supported.` };
+  }
+}
+
+/** Downloads a file back from the connected cloud as text —
+    the read half of the cloud save path (2026-11-28), used to
+    restore a whole-app backup FROM its cloud copy. `fileId` is
+    the id the upload returned (a provider file id for Google /
+    Dropbox / OneDrive / Box, the object key for S3); WebDAV
+    addresses by path, so it rebuilds the URL from the folder
+    reference and file name, exactly as the upload did. */
+async function bitCloudDownloadFile(
+  conn: BitDriveConnectionRow,
+  session: BitCloudSession,
+  folderRef: string,
+  name: string,
+  fileId: string,
+): Promise<{ text: string } | { error: string }> {
+  const providerName =
+    BIT_CLOUD_PROVIDER_NAMES[conn.provider as BitCloudProviderId] ??
+    "The cloud provider";
+  const read = async (
+    res: Response,
+    label: string,
+  ): Promise<{ text: string } | { error: string }> => {
+    const text = await res.text();
+    if (!res.ok) {
+      return {
+        error: `${label} refused the download (HTTP ${res.status})${text ? `: ${text.slice(0, 200)}` : ""}`,
+      };
+    }
+    return { text };
+  };
+  switch (conn.provider) {
+    case "google": {
+      const b = bitCloudBearer(session);
+      if ("error" in b) return b;
+      try {
+        const res = await bitDriveFetch(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
+          { headers: { Authorization: `Bearer ${b.token}` } },
+          60000,
+        );
+        return await read(res, "Google Drive");
+      } catch {
+        return {
+          error: "Google Drive couldn't be reached for the download. Try again.",
+        };
+      }
+    }
+    case "dropbox": {
+      const b = bitCloudBearer(session);
+      if ("error" in b) return b;
+      try {
+        const res = await bitDriveFetch(
+          "https://content.dropboxapi.com/2/files/download",
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${b.token}`,
+              "Dropbox-API-Arg": bitDropboxArgHeader({ path: fileId }),
+            },
+          },
+          60000,
+        );
+        return await read(res, "Dropbox");
+      } catch {
+        return {
+          error: "Dropbox couldn't be reached for the download. Try again.",
+        };
+      }
+    }
+    case "onedrive": {
+      const b = bitCloudBearer(session);
+      if ("error" in b) return b;
+      try {
+        const res = await bitDriveFetch(
+          `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(fileId)}/content`,
+          { headers: { Authorization: `Bearer ${b.token}` } },
+          60000,
+        );
+        return await read(res, "OneDrive");
+      } catch {
+        return {
+          error: "OneDrive couldn't be reached for the download. Try again.",
+        };
+      }
+    }
+    case "box": {
+      const b = bitCloudBearer(session);
+      if ("error" in b) return b;
+      try {
+        const res = await bitDriveFetch(
+          `https://api.box.com/2.0/files/${encodeURIComponent(fileId)}/content`,
+          { headers: { Authorization: `Bearer ${b.token}` } },
+          60000,
+        );
+        return await read(res, "Box");
+      } catch {
+        return {
+          error: "Box couldn't be reached for the download. Try again.",
+        };
+      }
+    }
+    case "webdav": {
+      if (session.kind !== "basic") {
+        return { error: "That cloud session can't download." };
+      }
+      const cfg = bitCloudWebdavConfig(conn);
+      if (!cfg) {
+        return { error: "The WebDAV server address is missing." };
+      }
+      const segments = [
+        ...(folderRef ? folderRef.split("/") : []),
+        name,
+      ].map((s) => encodeURIComponent(s));
+      const url = `${cfg.url.replace(/\/+$/g, "")}/${segments.join("/")}`;
+      try {
+        const res = await bitDriveFetch(
+          url,
+          { headers: { Authorization: session.header } },
+          60000,
+        );
+        return await read(res, "The WebDAV server");
+      } catch {
+        return {
+          error: "The WebDAV server couldn't be reached for the download. Try again.",
+        };
+      }
+    }
+    case "s3": {
+      const cfg = bitCloudS3Config(conn);
+      if (!cfg) {
+        return { error: "The S3 bucket settings are missing." };
+      }
+      try {
+        const res = await bitS3Fetch(
+          conn,
+          cfg,
+          "GET",
+          fileId,
+          {},
+          undefined,
+          undefined,
+          60000,
+        );
+        return await read(res, "The S3 store");
+      } catch {
+        return {
+          error: "The S3 store couldn't be reached for the download. Try again.",
+        };
+      }
+    }
+    default:
+      return { error: `${providerName} isn't supported.` };
+  }
+}
+
+/** The connected account's label for the panel: an email where
+    the provider reports one. Best effort — the backup works
+    without it, so any failure returns null. WebDAV and S3 don't
+    come here: their labels are the server host and the bucket,
+    set at connect time. */
+async function bitCloudAccountLabel(
+  conn: BitDriveConnectionRow,
+  session: BitCloudSession,
+): Promise<string | null> {
+  const b = bitCloudBearer(session);
+  if ("error" in b) return null;
+  const auth = { Authorization: `Bearer ${b.token}` };
+  try {
+    switch (conn.provider) {
+      case "google": {
+        const res = await bitDriveFetch(
+          "https://www.googleapis.com/drive/v3/about?fields=user",
+          { headers: auth },
+          10000,
+        );
+        if (!res.ok) return null;
+        const user = bitPosObj(
+          bitPosObj(bitDriveJson(await res.text())).user,
+        );
+        return bitPosStr(user.emailAddress);
+      }
+      case "dropbox": {
+        const res = await bitDriveFetch(
+          "https://api.dropboxapi.com/2/users/get_current_account",
+          { method: "POST", headers: auth },
+          10000,
+        );
+        if (!res.ok) return null;
+        return bitPosStr(
+          bitPosObj(bitDriveJson(await res.text())).email,
+        );
+      }
+      case "onedrive": {
+        const res = await bitDriveFetch(
+          "https://graph.microsoft.com/v1.0/me",
+          { headers: auth },
+          10000,
+        );
+        if (!res.ok) return null;
+        const obj = bitPosObj(bitDriveJson(await res.text()));
+        return bitPosStr(obj.mail) ?? bitPosStr(obj.userPrincipalName);
+      }
+      case "box": {
+        const res = await bitDriveFetch(
+          "https://api.box.com/2.0/users/me",
+          { headers: auth },
+          10000,
+        );
+        if (!res.ok) return null;
+        return bitPosStr(
+          bitPosObj(bitDriveJson(await res.text())).login,
+        );
+      }
+      default:
+        return null;
+    }
+  } catch {
+    return null;
+  }
+}
+
+/** Disconnects a business's cloud backup (any provider): for
+    Google, asks Google to revoke the stored refresh token (best
+    effort — the disconnect stands either way), then deletes the
+    connection so no further manifest backups are sent. Files
+    already backed up stay in the cloud; the app's own saved
+    manifests are untouched. */
+async function performBitCloudDisconnect(
+  ctx: Ctx,
+  businessId: number | null | undefined,
+): Promise<{ ok: boolean; error: string | null }> {
+  const db = ctx.db<typeof schema>();
+  const biz = await resolveBitBusiness(ctx, businessId);
+  if (!biz) {
+    return { ok: false, error: "That business no longer exists." };
+  }
+  const conn = await bitDriveLoadConnection(ctx, biz.id);
+  if (!conn) return { ok: true, error: null };
+  if (conn.provider === "google") {
+    try {
+      await bitDriveFetch(
+        "https://oauth2.googleapis.com/revoke",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+          body: new URLSearchParams({
+            token: conn.refreshToken,
+          }).toString(),
+        },
+        10000,
+      );
+    } catch {
+      // Best effort only; the local disconnect stands.
+    }
+  }
+  await db
+    .delete(schema.bitDriveConnections)
+    .where(eq(schema.bitDriveConnections.id, conn.id));
+  ctx.invalidateQueries();
+  return { ok: true, error: null };
+}
+
+/**
+ * Backs one saved manifest file up to its business's connected
+ * cloud (Beta 0.17: Google Drive; Beta 0.18: any connected
+ * provider), recording the outcome on the file row either way.
+ * Bytes come from the row's stored text; a photo's bytes exist
+ * only at upload time (ctx.blobs has no byte-read), so the scan
+ * upload passes them in, and a later retry sends them from the
+ * client. Never throws: a backup problem is data, not a failed
+ * save.
+ */
+async function bitDriveBackupManifestFile(
+  ctx: Ctx,
+  file: BitManifestFileRow,
+  photoBytes?: Uint8Array,
+): Promise<BitDriveBackupOutcome> {
+  const db = ctx.db<typeof schema>();
+  const conn = await bitDriveLoadConnection(ctx, file.businessId);
+  if (!conn) return { status: "not-connected" };
+  let bytes: Uint8Array | null = null;
+  if (file.contentText != null) {
+    bytes = new TextEncoder().encode(file.contentText);
+  } else if (photoBytes) {
+    bytes = photoBytes;
+  }
+  if (!bytes) return { status: "no-bytes" };
+  const fail = async (error: string): Promise<BitDriveBackupOutcome> => {
+    await db
+      .update(schema.bitManifestFiles)
+      .set({ driveError: error })
+      .where(eq(schema.bitManifestFiles.id, file.id));
+    await db
+      .update(schema.bitDriveConnections)
+      .set({ lastError: error, updatedAt: new Date() })
+      .where(eq(schema.bitDriveConnections.id, conn.id));
+    return { status: "failed", error };
+  };
+  const session = await bitCloudSession(ctx, conn);
+  if ("error" in session) return await fail(session.error);
+  const folder = await bitCloudEnsureFolder(ctx, conn, session);
+  if ("error" in folder) return await fail(folder.error);
+  const up = await bitCloudUploadFile(
+    conn,
+    session,
+    folder.folderRef,
+    file.name,
+    file.mimeType ?? "text/plain",
+    bytes,
+  );
+  if ("error" in up) return await fail(up.error);
+  await db
+    .update(schema.bitManifestFiles)
+    .set({
+      driveFileId: up.id,
+      driveUrl: up.url,
+      driveBackedUpAt: new Date(),
+      driveError: null,
+    })
+    .where(eq(schema.bitManifestFiles.id, file.id));
+  await db
+    .update(schema.bitDriveConnections)
+    .set({ lastError: null, updatedAt: new Date() })
+    .where(eq(schema.bitDriveConnections.id, conn.id));
+  return { status: "backed-up", url: up.url };
 }
 
 function bitParseVariances(
@@ -4418,13 +9693,14 @@ async function applyBitPosSaleInternal(
 // the pull runs in-app; a daily refresh trigger runs
 // pullBitPosDaily. Per-provider endpoints and quirks follow the
 // Nov 14 2026 research report (see DATA-PLAN.md). "Yesterday" is
-// the previous day in America/Toronto (no per-business timezone is
-// stored); for Toast it is the previous businessDate. Quantities
+// the previous day in the app's configured time zone (the one
+// app-wide clock from Settings, default America/Toronto — no
+// per-business timezone is stored); for Toast it is the previous
+// businessDate. Quantities
 // are whole units in BIT's inventory, so fractional POS quantities
 // (weighed items) are rounded to the nearest unit.
 
 const BIT_POS_READY_STATUS = "Credentials saved — daily sync ready";
-const BIT_POS_TIMEZONE = "America/Toronto";
 
 const bitPosSyncRunShape = z.object({
   id: z.number(),
@@ -4616,6 +9892,7 @@ async function bitPosPullSquare(
   details: BitPosDetails,
   cache: Record<string, string>,
   now: Date,
+  tz: string,
 ): Promise<BitPosPullResult> {
   const token = details.accessToken?.trim();
   if (!token) return bitPosPullError("Square access token is missing.");
@@ -4623,7 +9900,7 @@ async function bitPosPullSquare(
     details.environment === "Sandbox"
       ? "https://connect.squareupsandbox.com"
       : "https://connect.squareup.com";
-  const { startUtc, endUtc, dayKey } = bitPosYesterday(now, BIT_POS_TIMEZONE);
+  const { startUtc, endUtc, dayKey } = bitPosYesterday(now, tz);
   const result: BitPosPullResult = {
     status: "ok",
     dayKey,
@@ -4753,6 +10030,7 @@ async function bitPosPullSquare(
 async function bitPosPullShopify(
   details: BitPosDetails,
   now: Date,
+  tz: string,
 ): Promise<BitPosPullResult> {
   const domain = (details.shopDomain?.trim().toLowerCase() ?? "")
     .replace(/^https?:\/\//, "")
@@ -4764,7 +10042,7 @@ async function bitPosPullShopify(
       "Shopify needs the shop domain, Client ID and Client secret.",
     );
   }
-  const { startUtc, endUtc, dayKey } = bitPosYesterday(now, BIT_POS_TIMEZONE);
+  const { startUtc, endUtc, dayKey } = bitPosYesterday(now, tz);
   const result: BitPosPullResult = {
     status: "ok",
     dayKey,
@@ -4862,6 +10140,7 @@ async function bitPosPullLightspeedX(
   details: BitPosDetails,
   cache: Record<string, string>,
   now: Date,
+  tz: string,
 ): Promise<BitPosPullResult> {
   const prefix = (details.domainPrefix?.trim().toLowerCase() ?? "")
     .replace(/^https?:\/\//, "")
@@ -4873,7 +10152,7 @@ async function bitPosPullLightspeedX(
       "Lightspeed X-Series needs the domain prefix and personal token.",
     );
   }
-  const { startUtc, endUtc, dayKey } = bitPosYesterday(now, BIT_POS_TIMEZONE);
+  const { startUtc, endUtc, dayKey } = bitPosYesterday(now, tz);
   const result: BitPosPullResult = {
     status: "ok",
     dayKey,
@@ -4963,13 +10242,14 @@ async function bitPosPullClover(
   details: BitPosDetails,
   cache: Record<string, string>,
   now: Date,
+  tz: string,
 ): Promise<BitPosPullResult> {
   const merchantId = details.merchantId?.trim();
   const token = details.apiToken?.trim();
   if (!merchantId || !token) {
     return bitPosPullError("Clover needs the Merchant ID and API token.");
   }
-  const { startUtc, endUtc, dayKey } = bitPosYesterday(now, BIT_POS_TIMEZONE);
+  const { startUtc, endUtc, dayKey } = bitPosYesterday(now, tz);
   const result: BitPosPullResult = {
     status: "ok",
     dayKey,
@@ -5074,6 +10354,7 @@ async function bitPosPullToast(
   details: BitPosDetails,
   cache: Record<string, string>,
   now: Date,
+  tz: string,
 ): Promise<BitPosPullResult> {
   const clientId = details.clientId?.trim();
   const clientSecret = details.clientSecret?.trim();
@@ -5083,7 +10364,7 @@ async function bitPosPullToast(
       "Toast needs the Client ID, client secret and restaurant GUID.",
     );
   }
-  const { dayKey } = bitPosYesterday(now, BIT_POS_TIMEZONE);
+  const { dayKey } = bitPosYesterday(now, tz);
   const businessDate = (dayKey ?? "").replace(/-/g, "");
   const result: BitPosPullResult = {
     status: "ok",
@@ -5212,17 +10493,18 @@ async function runBitPosPullForBusiness(
   biz: BitBusinessRow,
 ): Promise<z.infer<typeof bitPosSyncRunShape>> {
   const db = ctx.db<typeof schema>();
+  const { timeZone } = await loadAccountSettings(ctx);
   const provider = biz.posProvider ?? "POS";
   const details = bitPosParseDetails(biz.posDetailsJson);
   const cache = bitPosParseSkuCache(biz.posSkuCacheJson);
   const now = new Date();
   let result: BitPosPullResult;
   if (provider === "Square") {
-    result = await bitPosPullSquare(details, cache, now);
+    result = await bitPosPullSquare(details, cache, now, timeZone);
   } else if (provider === "Shopify POS") {
-    result = await bitPosPullShopify(details, now);
+    result = await bitPosPullShopify(details, now, timeZone);
   } else if (provider === "Lightspeed Retail (X-Series)") {
-    result = await bitPosPullLightspeedX(details, cache, now);
+    result = await bitPosPullLightspeedX(details, cache, now, timeZone);
   } else if (provider === "Lightspeed Retail (R-Series)") {
     result = {
       status: "skipped",
@@ -5233,9 +10515,9 @@ async function runBitPosPullForBusiness(
         "Lightspeed Retail (R-Series) connects by sign-in approval only, and this app is not registered with Lightspeed yet — there is no credential to pull with, so this pull was skipped. The connection stays “Awaiting app registration”.",
     };
   } else if (provider === "Clover") {
-    result = await bitPosPullClover(details, cache, now);
+    result = await bitPosPullClover(details, cache, now, timeZone);
   } else if (provider === "Toast") {
-    result = await bitPosPullToast(details, cache, now);
+    result = await bitPosPullToast(details, cache, now, timeZone);
   } else {
     result = bitPosPullError(
       `No daily pull is built for “${provider}” yet.`,
@@ -5309,25 +10591,77 @@ function bitRowToItem(r: BitItemRow): z.infer<typeof bitItemShape> {
     onHand: r.onHand,
     unit: r.unit,
     par: r.par,
+    neededQty: r.neededQty,
     packSize: r.packSize,
     supplier: r.supplier,
     sku: r.sku,
     expiryDate: r.expiryDate,
     tags: bitParseStringArray(r.tagsJson),
+    onList: r.onList === 1,
+    starred: r.starred === 1,
     lastCountedAt: null,
   };
 }
 
-// ---- Bundled sample data (one-time sample import) -----------------
-// The generic sample dataset bundled as JSON: The Daily Scoop (a
-// sample ice-cream-shop business with its inventory), the Sim 01
-// analytics dataset for it, and the default account settings.
-// importSampleData loads them into an empty app exactly once, so a
-// new user can explore with sample data before setting up their own
-// businesses; the setup questionnaire is the clean-start path.
-// The shapes below are the exporting actions' response shapes
-// (getBitState / getBitAnalytics / getAccountSettings).
+// ---- Beta 0.01 migration pack (handover import) -------------------
+// The live data exports taken from Derek's personal Muse copy on
+// Nov 16, 2026 (the migration pack's data/ folder), bundled as JSON.
+// importMigrationPack loads them into an empty app exactly once;
+// getMigrationVerification reports the brief §3 counts from the
+// stored rows. The shapes below are the exporting actions' response
+// shapes (getHitList / getList / getPlanner / getBitState /
+// getBitAnalytics / getAccountSettings).
 
+interface MigrationHitListExport {
+  items: { category: string; item: string; stock: number; store: string }[];
+  refreshedAt: string | null;
+  lastCountedDate: string | null;
+}
+interface MigrationShoppingExport {
+  updatedStamp: string | null;
+  refreshedAt: string | null;
+  items: {
+    section: string;
+    item: string;
+    stock: number;
+    usualStore: string;
+    bestPriceRaw: string | null;
+    buyAt: string | null;
+    endOfSale: string | null;
+    exactProduct: string | null;
+    checked: boolean;
+    restocked: boolean;
+  }[];
+}
+interface MigrationPlannerExport {
+  meals: {
+    id: number;
+    name: string;
+    note: string | null;
+    mealType: string;
+    proteins: {
+      id: number;
+      label: string;
+      sheetName: string;
+      groupIndex: number;
+    }[];
+    ingredients: {
+      id: number;
+      name: string;
+      quantity: number | null;
+      unit: string | null;
+    }[];
+  }[];
+  picks: {
+    id: number;
+    date: string;
+    mealId: number;
+    mealType: string;
+    proteinId: number | null;
+    servings: number;
+    variant: string | null;
+  }[];
+}
 interface MigrationBitExport {
   business: {
     id: number;
@@ -5339,7 +10673,7 @@ interface MigrationBitExport {
     freezers: string[];
     usesRequisition: boolean;
     division: string | null;
-    preparerName: string | null;
+    dutyOfficerName: string | null;
     approverName: string | null;
     teamSize: string | null;
   };
@@ -5388,30 +10722,65 @@ interface MigrationAccountExport {
   policy: Record<string, string>;
 }
 
+const hitListExport = hitListExportJson as unknown as MigrationHitListExport;
+const shoppingListExport =
+  shoppingListExportJson as unknown as MigrationShoppingExport;
+const mealPlannerExport =
+  mealPlannerExportJson as unknown as MigrationPlannerExport;
+const bitTfsExport = bitTfsExportJson as unknown as MigrationBitExport;
 const bitScoopExport = bitScoopExportJson as unknown as MigrationBitExport;
 const bitAnalyticsExport =
   bitAnalyticsExportJson as unknown as MigrationAnalyticsExport;
 const accountSettingsExport =
   accountSettingsExportJson as unknown as MigrationAccountExport;
+// The combined TFS Req1–4 manifest (Beta 0.23): the file the user
+// approved as Station 226's new working manifest — TFS Req1, Req2
+// and Req3 from the station's Google Drive plus the TFS Req4 PDF
+// the user attached, combined into one CSV (463 lines: MEDICAL 97,
+// STATIONARY 119, GENERAL SUPPLIES 247). csvText is the combined
+// file byte-for-byte; swapBitTfsManifest parses it and also saves
+// it, verbatim, as the manifest's file of record.
+const tfsCombinedManifest = tfsCombinedManifestJson as unknown as {
+  fileName: string;
+  csvText: string;
+};
 
-const sampleCountsShape = z.object({
+const migrationCountsShape = z.object({
+  hitItems: z.number(),
+  hitInStock: z.number(),
+  hitOutOfStock: z.array(z.string()),
+  shoppingItems: z.number(),
+  meals: z.number(),
+  picks: z.number(),
+  tfsItems: z.number(),
+  tfsCategories: z.number(),
   scoopItems: z.number(),
-  scoopCategories: z.number(),
   analyticsMonths: z.number(),
 });
 
-/** The bundled sample data's counts, read from stored rows. */
-async function sampleDataCounts(
+/** The handover brief §3 verification counts, read from stored rows. */
+async function migrationCounts(
   ctx: Ctx,
-): Promise<z.infer<typeof sampleCountsShape>> {
+): Promise<z.infer<typeof migrationCountsShape>> {
   const db = ctx.db<typeof schema>();
-  const [bizRows, bitItemRows] = await Promise.all([
-    db.select().from(schema.bitBusiness),
-    db.select().from(schema.bitItems),
-  ]);
+  const [hitRows, shopRows, mealRows, pickRows, bizRows, bitItemRows] =
+    await Promise.all([
+      db.select().from(schema.hitItems),
+      db.select({ id: schema.listItems.id }).from(schema.listItems),
+      db.select({ id: schema.meals.id }).from(schema.meals),
+      db.select({ id: schema.picks.id }).from(schema.picks),
+      db.select().from(schema.bitBusiness),
+      db.select().from(schema.bitItems),
+    ]);
+  const tfs = bizRows.find((b) =>
+    b.name.trim().toLowerCase().startsWith("tfs station 226"),
+  );
   const scoop = bizRows.find(
     (b) => b.name.trim().toLowerCase() === "the daily scoop",
   );
+  const tfsItems = tfs
+    ? bitItemRows.filter((r) => r.businessId === tfs.id)
+    : [];
   const scoopItems = scoop
     ? bitItemRows.filter((r) => r.businessId === scoop.id)
     : [];
@@ -5422,8 +10791,18 @@ async function sampleDataCounts(
         .where(eq(schema.bitAnalyticsMonths.businessId, scoop.id))
     : [];
   return {
+    hitItems: hitRows.length,
+    hitInStock: hitRows.filter((r) => r.stock > 0).length,
+    hitOutOfStock: hitRows
+      .filter((r) => r.stock === 0)
+      .map((r) => r.item)
+      .sort((a, b) => a.localeCompare(b)),
+    shoppingItems: shopRows.length,
+    meals: mealRows.length,
+    picks: pickRows.length,
+    tfsItems: tfsItems.length,
+    tfsCategories: new Set(tfsItems.map((r) => r.category)).size,
     scoopItems: scoopItems.length,
-    scoopCategories: new Set(scoopItems.map((r) => r.category)).size,
     analyticsMonths: monthRows.length,
   };
 }
@@ -5444,6 +10823,12 @@ const receiptPhotoExtraction = z.object({
   // The receipt's grand total (the TOTAL amount) in dollars as
   // printed; null when it isn't legible in the photo.
   total: z.number().nullable(),
+  // The store the receipt is from, as printed (Beta 0.27);
+  // null when it isn't legible in the photo.
+  store: z.string().nullable(),
+  // The receipt's own date as printed, yyyy-mm-dd (Beta 0.27);
+  // null when it isn't legible in the photo.
+  receiptDate: z.string().nullable(),
   note: z.string().nullable(),
 });
 
@@ -5452,6 +10837,211 @@ function receiptMoney(value: number | null | undefined): number | null {
   if (value == null || !Number.isFinite(value)) return null;
   if (value < 0 || value > 1_000_000) return null;
   return Math.round(value * 100) / 100;
+}
+
+/** A store name read off a receipt, kept only when sane. */
+function receiptStoreName(value: string | null | undefined): string | null {
+  if (value == null) return null;
+  const trimmed = value.trim().slice(0, 120);
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * A receipt date kept only when it is a real calendar date in
+ * yyyy-mm-dd form (the shape the reader is asked for, and the
+ * shape the Receipt log files by); anything else reads as null.
+ */
+function receiptDateOrNull(value: string | null | undefined): string | null {
+  if (value == null) return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const d = new Date(Date.UTC(year, month - 1, day));
+  if (
+    d.getUTCFullYear() !== year ||
+    d.getUTCMonth() !== month - 1 ||
+    d.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return `${m[1]}-${m[2]}-${m[3]}`;
+}
+
+const RECEIPT_NOTE_MONTHS: Record<string, number> = {
+  jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
+  jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12,
+};
+
+/**
+ * The store and receipt date a scan's reader note carries, for
+ * scans read before store / date were captured as their own
+ * fields (Beta 0.27): the note is one short line naming the
+ * store and the receipt date when legible ("Food Basics —
+ * 11/18/2026", "Metro Store #100771"). A date written as
+ * M/D/YYYY, yyyy-mm-dd, or "Nov 18, 2026" is lifted out; the
+ * store is the text before it, trimmed of the separators the
+ * note puts between them. No date in the note → the whole note
+ * is the store text when it is short enough to be one, and the
+ * date stays null (the caller falls back to the send date).
+ */
+function parseReceiptNote(note: string | null): {
+  store: string | null;
+  receiptDate: string | null;
+} {
+  if (!note) return { store: null, receiptDate: null };
+  const text = note.trim();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  let receiptDate: string | null = null;
+  let dateStart = -1;
+  const iso = /(\d{4})-(\d{2})-(\d{2})/.exec(text);
+  const slash = /(\d{1,2})\/(\d{1,2})\/(\d{4})/.exec(text);
+  const named =
+    /\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+(\d{1,2}),?\s+(\d{4})\b/i.exec(
+      text,
+    );
+  if (iso) {
+    receiptDate = receiptDateOrNull(iso[0]);
+    if (receiptDate) dateStart = iso.index;
+  } else if (slash) {
+    receiptDate = receiptDateOrNull(
+      `${slash[3]}-${pad(Number(slash[1]))}-${pad(Number(slash[2]))}`,
+    );
+    if (receiptDate) dateStart = slash.index;
+  } else if (named) {
+    const month = RECEIPT_NOTE_MONTHS[(named[1] ?? "").slice(0, 3).toLowerCase()];
+    if (month) {
+      receiptDate = receiptDateOrNull(
+        `${named[3]}-${pad(month)}-${pad(Number(named[2]))}`,
+      );
+      if (receiptDate) dateStart = named.index;
+    }
+  }
+  // The store is the text before the date when one was found;
+  // without a date, the note's first clause is the store and
+  // anything after a ";" is the reader's remark about the
+  // receipt (e.g. "Metro Store #100771; receipt date not
+  // legible in photo.").
+  let storeText =
+    dateStart >= 0 ? text.slice(0, dateStart) : (text.split(";")[0] ?? text);
+  storeText = storeText.replace(/[\s—–\-,;:]+$/, "").trim();
+  // A note saying why a read failed ("…couldn't be started",
+  // "could not be read", "store not legible") names no store —
+  // it reads as no store rather than as a store name.
+  const store =
+    storeText.length > 0 &&
+    storeText.length <= 120 &&
+    !/couldn|could not|can not|can'?t|unable|fail|error|not legible/i.test(
+      storeText,
+    )
+      ? storeText
+      : null;
+  return { store, receiptDate };
+}
+
+/** A scan's send date (yyyy-mm-dd) in the app's configured
+    time zone (default America/Toronto). */
+function receiptTorontoDate(d: Date, tz?: string): string {
+  return dayKeyInZone(d, tz);
+}
+
+/**
+ * Writes (or refreshes) the Receipt log record for one
+ * CONFIRMED receipt scan (Beta 0.27): the automatic record the
+ * user asked for — when a receipt scan is confirmed, its date,
+ * store, items, quantities, prices and total are saved here,
+ * filed by the receipt's month, with no manual step. The record
+ * snapshots the scan as it stands: the receipt date is the
+ * scan's structured date when the read captured one, else the
+ * date in its note, else its send date; the store likewise.
+ * Lines are the scan's stored lines — matched lines under their
+ * HIT List name, unmatched lines under their printed text —
+ * each with its quantity and price. Idempotent per scan (the
+ * row is keyed by scan id), so a totals re-read can refresh a
+ * record through this same helper. Records nothing for a scan
+ * that isn't confirmed.
+ */
+async function recordReceiptLog(
+  ctx: Ctx,
+  scanId: number,
+): Promise<boolean> {
+  const db = ctx.db<typeof schema>();
+  const { timeZone } = await loadAccountSettings(ctx);
+  const rows = await db
+    .select()
+    .from(schema.receiptScans)
+    .where(eq(schema.receiptScans.id, scanId));
+  const row = rows[0];
+  if (!row || row.status !== "confirmed") return false;
+  const fromNote = parseReceiptNote(row.note);
+  const receiptDate =
+    receiptDateOrNull(row.receiptDate) ??
+    fromNote.receiptDate ??
+    receiptTorontoDate(row.createdAt, timeZone);
+  const store = receiptStoreName(row.store) ?? fromNote.store;
+  type StoredLine = {
+    receiptText: string;
+    item: string | null;
+    quantity: number;
+    price?: number | null;
+    alreadyCounted?: boolean;
+    addedAsCount?: boolean;
+  };
+  let stored: StoredLine[] = [];
+  if (row.linesJson) {
+    try {
+      const parsed: unknown = JSON.parse(row.linesJson);
+      if (Array.isArray(parsed)) stored = parsed as StoredLine[];
+    } catch {
+      stored = [];
+    }
+  }
+  const lines = stored.map((l) => ({
+    name: l.item ?? l.receiptText,
+    receiptText: l.receiptText,
+    // The matched HIT List item rides along (null for a line
+    // that matched nothing) so the Receipt log can keep each
+    // receipt's leftover lines inside that receipt's own detail
+    // (Beta 0.28).
+    item: l.item ?? null,
+    quantity: l.quantity,
+    price: receiptMoney(l.price),
+    // A line added to the inventory as a count straight from
+    // its New items row (addReceiptItemAsCount) keeps its flag
+    // in the record, so the log entry keeps showing it as
+    // already in the inventory instead of offering it again.
+    addedAsCount: l.addedAsCount === true,
+    // A line the confirmation stored as already counted (its
+    // purchase was recorded by the Shopping List's own
+    // Purchased confirmation) keeps that flag too, so the log
+    // entry shows it as already counted instead of offering
+    // its quantity for a second add.
+    alreadyCounted: l.alreadyCounted === true,
+  }));
+  const values = {
+    receiptDate,
+    store,
+    total: row.total ?? null,
+    linesJson: JSON.stringify(lines),
+    imageBlobKey: row.imageBlobKey,
+  };
+  const existing = await db
+    .select({ id: schema.receiptRecords.id })
+    .from(schema.receiptRecords)
+    .where(eq(schema.receiptRecords.receiptScanId, scanId));
+  if (existing.length > 0) {
+    await db
+      .update(schema.receiptRecords)
+      .set(values)
+      .where(eq(schema.receiptRecords.receiptScanId, scanId));
+  } else {
+    await db
+      .insert(schema.receiptRecords)
+      .values({ receiptScanId: scanId, ...values });
+  }
+  return true;
 }
 
 type ReceiptPhotoLine = {
@@ -5477,10 +11067,12 @@ async function extractReceiptPhoto(
 ): Promise<{
   lines: ReceiptPhotoLine[];
   total: number | null;
+  store: string | null;
+  receiptDate: string | null;
   note: string | null;
 }> {
   const db = ctx.db<typeof schema>();
-  // Canonical HIT List names (sheet rows + app-added items) — a
+  // Canonical HIT List names (inventory rows + app-added items) — a
   // proposed match is only kept when it names a real item.
   const [hitRows, addedRows] = await Promise.all([
     db.select().from(schema.hitItems),
@@ -5505,6 +11097,7 @@ async function extractReceiptPhoto(
       scan.qrValue
         ? `A QR code was decoded from this photo; its value is: ${scan.qrValue}. Read the printed receipt in the photo itself.`
         : "Read the printed receipt in the photo.",
+      "Also return store: the store the receipt is from, as printed (its name, including a store number when one is printed with it), or null when it isn't legible; and receiptDate: the receipt's own date as printed, in yyyy-mm-dd form, or null when it isn't legible. Do not invent a store or a date that isn't on the receipt.",
       "note: one short line naming the store and the receipt date when legible; when nothing could be read, say why in the note and return no lines.",
       "",
       "HIT List items:",
@@ -5539,6 +11132,8 @@ async function extractReceiptPhoto(
   return {
     lines,
     total: receiptMoney(read.total),
+    store: receiptStoreName(read.store),
+    receiptDate: receiptDateOrNull(read.receiptDate),
     note: read.note?.trim() ? read.note.trim().slice(0, 300) : null,
   };
 }
@@ -5576,10 +11171,11 @@ async function readReceiptScanInline(
     return { done: false };
   }
   const db = ctx.db<typeof schema>();
-  const { lines, total, note } = await extractReceiptPhoto(ctx, scan, {
-    dataBase64: image.dataBase64,
-    mimeType: mime,
-  });
+  const { lines, total, store, receiptDate, note } =
+    await extractReceiptPhoto(ctx, scan, {
+      dataBase64: image.dataBase64,
+      mimeType: mime,
+    });
   const qrIsLink =
     scan.qrValue != null && /^https?:\/\//i.test(scan.qrValue.trim());
   if (lines.length === 0 && qrIsLink) {
@@ -5594,6 +11190,8 @@ async function readReceiptScanInline(
       status: "proposed",
       linesJson: JSON.stringify(lines),
       total,
+      store,
+      receiptDate,
       note,
       updatedAt: new Date(),
     })
@@ -5636,7 +11234,7 @@ async function spawnReceiptScanRead(
       }`,
       "2. Extract every PURCHASED line item on the receipt: the line's text as printed on the receipt, the quantity purchased — when a line shows a quantity multiplier (e.g. \"2 @ 3.99\") the quantity is that multiplier, otherwise 1 — and the price charged for the line in dollars as printed (null when no price is printed beside the item or it can't be read). Also read the receipt's grand total (the TOTAL amount) in dollars, or null when it isn't legible. Skip subtotals, taxes, change, payment and loyalty lines, and per-item discount/savings lines AS ITEMS — only the items bought become lines; the total is reported separately, never as a line. Do not invent items, quantities, prices or a total that aren't on the receipt.",
       "3. Call the getHitList action and match each purchased line to a HIT List item by its exact item name. Receipts abbreviate, so match the line to the HIT List item it plainly refers to (the same product); when no HIT List item plainly matches, leave that line unmatched (item: null). Never force a match.",
-      `4. Call the setReceiptScanResult action exactly once with { id: ${scan.id}, lines: [{ receiptText, item, quantity, price }], total: <the receipt's grand total in dollars, or null>, note: <one short line: the store name and receipt date when legible, or why nothing could be read> }. If the photo can't be read, or it shows no purchased items, still call it exactly once with an empty lines list, a null total, and a note saying why.`,
+      `4. Call the setReceiptScanResult action exactly once with { id: ${scan.id}, lines: [{ receiptText, item, quantity, price }], total: <the receipt's grand total in dollars, or null>, store: <the store the receipt is from, as printed, or null>, receiptDate: <the receipt's own date as printed, in yyyy-mm-dd form, or null>, note: <one short line: the store name and receipt date when legible, or why nothing could be read> }. If the photo can't be read, or it shows no purchased items, still call it exactly once with an empty lines list, a null total, and a note saying why.`,
       "Do not confirm anything and do not record any stock — the user reviews the proposal in the app and confirms it themselves.",
     ].join("\n"),
     {
@@ -5705,44 +11303,44 @@ async function performReceiptScanRestore(
   if (row.status !== "confirmed" || row.undoneAt == null) {
     return "That scan isn't removed — there's nothing to restore.";
   }
-  const statements: BatchItem<"sqlite">[] = [];
   const linked = await db
     .select()
     .from(schema.stockAdjustments)
     .where(eq(schema.stockAdjustments.receiptScanId, id));
   const undoneLinked = linked.filter((a) => a.undone === 1);
+  // Every stock addition this restore puts back, with the id of
+  // the stock change that carries it — the Shopping List settle
+  // below links its purchase entries to exactly these rows. The
+  // undo took each quantity out of the item's count, so the
+  // restore puts it back as a fresh change linked to this scan
+  // (the undone original stays undone — its reversal stands in
+  // the audit trail, and a later undo reverses the fresh rows).
+  const restored: { item: string; quantity: number; adjustmentId: number | null }[] = [];
   if (undoneLinked.length > 0) {
     for (const adj of undoneLinked) {
-      if (adj.appliedAt == null) {
-        // Retired before it ever counted — let it count again.
-        statements.push(
-          db
-            .update(schema.stockAdjustments)
-            .set({ undone: 0, undoneAt: null })
-            .where(eq(schema.stockAdjustments.id, adj.id)),
-        );
-      } else {
-        // Already applied when the undo recorded its compensating
-        // 'receipt-undo' adjustment — re-add the quantity with a
-        // fresh linked adjustment, which nets against the
-        // compensation whether or not that has been applied yet.
-        statements.push(
-          db.insert(schema.stockAdjustments).values({
-            item: adj.item,
-            delta: adj.delta,
-            source: "receipt",
-            receiptScanId: id,
-            actor: row.actor,
-          }),
-        );
-      }
+      const fresh = await recordStockChange(ctx, {
+        item: adj.item,
+        delta: adj.delta,
+        source: "receipt",
+        receiptScanId: id,
+        actor: row.actor,
+      });
+      restored.push({
+        item: adj.item,
+        quantity: adj.delta,
+        adjustmentId: fresh.id,
+      });
     }
   } else if (linked.length === 0) {
-    // Legacy scan (confirmed before adjustments carried the scan
-    // link): re-record from the confirmed lines stored on the
-    // scan, linked this time so a later undo reverses exactly
-    // these rows.
-    let lines: { item: string | null; quantity: number }[] = [];
+    // Legacy scan (confirmed before stock changes carried the
+    // scan link): re-record from the confirmed lines stored on
+    // the scan, linked this time so a later undo reverses
+    // exactly these rows.
+    let lines: {
+      item: string | null;
+      quantity: number;
+      alreadyCounted?: boolean;
+    }[] = [];
     if (row.linesJson) {
       try {
         const parsed: unknown = JSON.parse(row.linesJson);
@@ -5754,26 +11352,49 @@ async function performReceiptScanRestore(
       }
     }
     for (const line of lines) {
-      if (line.item == null || line.quantity <= 0) continue;
-      statements.push(
-        db.insert(schema.stockAdjustments).values({
-          item: line.item,
-          delta: line.quantity,
-          source: "receipt",
-          receiptScanId: id,
-          actor: row.actor,
-        }),
+      // Already-counted lines (Beta 0.25) recorded nothing at
+      // Confirm — restoring must not record them now either.
+      if (
+        line.item == null ||
+        line.quantity <= 0 ||
+        line.alreadyCounted
+      ) {
+        continue;
+      }
+      const fresh = await recordStockChange(ctx, {
+        item: line.item,
+        delta: line.quantity,
+        source: "receipt",
+        receiptScanId: id,
+        actor: row.actor,
+      });
+      restored.push({
+        item: line.item,
+        quantity: line.quantity,
+        adjustmentId: fresh.id,
+      });
+    }
+  }
+  await db
+    .update(schema.receiptScans)
+    .set({ undoneAt: null, updatedAt: new Date() })
+    .where(eq(schema.receiptScans.id, id));
+  // The restore re-logs the receipt, so its inventory increases
+  // settle the Shopping List again through the same
+  // inventory→list propagation the confirmation used (Beta
+  // 0.25) — the exact inverse of the undo's settle reversal.
+  // An item settled some other way in the meantime is left
+  // exactly as it is by the settle itself.
+  for (const r of restored) {
+    if (r.quantity > 0) {
+      await settleShoppingPurchaseFromRestock(
+        ctx,
+        r.item,
+        r.quantity,
+        r.adjustmentId,
       );
     }
   }
-  statements.push(
-    db
-      .update(schema.receiptScans)
-      .set({ undoneAt: null, updatedAt: new Date() })
-      .where(eq(schema.receiptScans.id, id)),
-  );
-  const [first, ...rest] = statements;
-  if (first) await db.batch([first, ...rest]);
   ctx.invalidateQueries();
   return null;
 }
@@ -5790,9 +11411,16 @@ async function performReceiptScanRestore(
  */
 async function mergeReceiptReread(
   ctx: Ctx,
-  row: { id: number; linesJson: string | null; total: number | null },
+  row: {
+    id: number;
+    linesJson: string | null;
+    total: number | null;
+    store?: string | null;
+    receiptDate?: string | null;
+  },
   freshLines: { receiptText: string; price: number | null }[],
   freshTotal: number | null,
+  freshMeta?: { store: string | null; receiptDate: string | null },
 ): Promise<number | null> {
   const db = ctx.db<typeof schema>();
   const norm = (s: string) => s.trim().toLowerCase().replace(/\s+/g, " ");
@@ -5824,15 +11452,34 @@ async function mergeReceiptReread(
     return { ...l, price };
   });
   const total = row.total ?? receiptMoney(freshTotal);
-  if (mergedAny || total !== (row.total ?? null)) {
+  // The fresh read's store / receipt date fill the scan's in
+  // only where the original read left them blank (Beta 0.27) —
+  // a value already on the scan is kept, exactly like the total.
+  const store = row.store ?? freshMeta?.store ?? null;
+  const receiptDate = row.receiptDate ?? freshMeta?.receiptDate ?? null;
+  const metaChanged =
+    store !== (row.store ?? null) ||
+    receiptDate !== (row.receiptDate ?? null);
+  if (mergedAny || total !== (row.total ?? null) || metaChanged) {
     await db
       .update(schema.receiptScans)
       .set({
         linesJson: JSON.stringify(nextLines),
         total,
+        store,
+        receiptDate,
         updatedAt: new Date(),
       })
       .where(eq(schema.receiptScans.id, row.id));
+    // A scan that already has a Receipt log record gets the
+    // record refreshed from the scan as it now stands, so a
+    // total / price / store / date the re-read just filled in
+    // lands in the log too (Beta 0.27).
+    const records = await db
+      .select({ id: schema.receiptRecords.id })
+      .from(schema.receiptRecords)
+      .where(eq(schema.receiptRecords.receiptScanId, row.id));
+    if (records.length > 0) await recordReceiptLog(ctx, row.id);
   }
   ctx.invalidateQueries();
   return total;
@@ -5880,29 +11527,1685 @@ async function spawnReceiptTotalRead(
   return { ok: true, error: null };
 }
 
+// ---- Whole-app backups & safeguards (Beta 0.29) ----------------
+//
+// HIT To Do item 15, slice 1 of the ranked list: the safety net
+// every later change stands on. A backup is the ENTIRE app
+// database — both sides, every table except app_backups itself —
+// serialized as one JSON document: { format, version, createdAt,
+// tables: { <table name>: [ { column: value, … }, … ] } } with
+// values in raw stored form (numbers, text, null — the schema has
+// no blob columns), so a restore round-trips byte-for-byte at the
+// value level. Backups are stored in app_backups AND downloadable
+// as a .json file the user can keep outside the app; a backup file
+// can be restored either from the stored list or by uploading the
+// file back.
+//
+// Safeguards, in order:
+//  1. A restore validates the whole payload BEFORE touching any
+//     data (format, version, every table an array of row objects,
+//     every value a plain string / number / null, every column
+//     name a plain identifier, every named table one the app
+//     actually has). A bad file changes nothing.
+//  2. Immediately before replacing anything, the restore takes a
+//     SAFETY backup of the current data (kind "safety") through
+//     the same store path, so a restore can always be undone by
+//     restoring that snapshot.
+//  3. The replacement itself (one DELETE + chunked INSERTs per
+//     table) runs with foreign-key checks paused — the tables
+//     are emptied and refilled as one set, so row-by-row FK
+//     order doesn't apply — and any failure mid-way is caught
+//     and reported, naming the safety backup from step 2 as the
+//     way back.
+//  4. After the restore, every restored table's live row count is
+//     compared against the backup's counts; a mismatch is
+//     reported as a failure, naming the safety backup to go back
+//     to. The page only calls a restore "verified" when the
+//     counts match.
+//  5. Stored backups are capped at APP_BACKUP_KEEP newest; older
+//     ones are pruned when a new one is stored (the backup just
+//     taken is never the one pruned).
+//
+// Photos (receipt scans, manifest scans, saved requisition form
+// PDFs are in-row base64 and ARE included) live in blob storage:
+// their database rows and blob keys are backed up, the photo
+// bytes themselves stay in the app's own file storage, which a
+// restore never touches — so restored rows still find their
+// photos.
+
+const APP_BACKUP_FORMAT = "hitbit-backup";
+const APP_BACKUP_VERSION = 1;
+const APP_BACKUP_KEEP = 12;
+
+type AppBackupCell = string | number | null;
+type AppBackupTables = Record<string, Record<string, AppBackupCell>[]>;
+interface AppBackupPayload {
+  format: string;
+  version: number;
+  createdAt: string;
+  tables: AppBackupTables;
+}
+interface AppBackupSummary {
+  tableCount: number;
+  totalRows: number;
+  hitItems: number;
+  shoppingItems: number;
+  meals: number;
+  bitBusinesses: number;
+  bitItems: number;
+  receiptScans: number;
+}
+
+/** Every live data table a backup covers: all app tables except
+    app_backups itself and SQLite / Drizzle internals. */
+async function listAppBackupTables(ctx: Ctx): Promise<string[]> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.all<{ name: string }>(
+    sql`SELECT name FROM sqlite_master WHERE type = 'table'
+      AND name NOT LIKE 'sqlite_%' AND substr(name, 1, 2) != '__' ORDER BY name`,
+  );
+  return rows.map((r) => r.name).filter((n) => n !== "app_backups");
+}
+
+/** Reads the whole database into a backup payload. Throws (with a
+    plain message) if any cell holds a value a backup file cannot
+    carry, so a backup never silently loses data. */
+async function collectAppBackupPayload(
+  ctx: Ctx,
+): Promise<AppBackupPayload> {
+  const db = ctx.db<typeof schema>();
+  const tables: AppBackupTables = {};
+  for (const name of await listAppBackupTables(ctx)) {
+    const rows = await db.all<Record<string, unknown>>(
+      sql`SELECT * FROM ${sql.identifier(name)}`,
+    );
+    const clean: Record<string, AppBackupCell>[] = [];
+    for (const row of rows) {
+      const out: Record<string, AppBackupCell> = {};
+      for (const [col, value] of Object.entries(row)) {
+        if (
+          value === null ||
+          typeof value === "string" ||
+          typeof value === "number"
+        ) {
+          out[col] = value;
+        } else if (typeof value === "boolean") {
+          out[col] = value ? 1 : 0;
+        } else {
+          throw new Error(
+            `A backup couldn't be taken: the ${name} table holds a value a backup file can't carry. Nothing was saved.`,
+          );
+        }
+      }
+      clean.push(out);
+    }
+    tables[name] = clean;
+  }
+  return {
+    format: APP_BACKUP_FORMAT,
+    version: APP_BACKUP_VERSION,
+    createdAt: new Date().toISOString(),
+    tables,
+  };
+}
+
+function summarizeAppBackup(tables: AppBackupTables): AppBackupSummary {
+  const count = (name: string) => tables[name]?.length ?? 0;
+  let totalRows = 0;
+  for (const rows of Object.values(tables)) totalRows += rows.length;
+  return {
+    tableCount: Object.keys(tables).length,
+    totalRows,
+    hitItems: count("hit_items"),
+    shoppingItems: count("list_items"),
+    meals: count("meals"),
+    bitBusinesses: count("bit_business"),
+    bitItems: count("bit_items"),
+    receiptScans: count("receipt_scans"),
+  };
+}
+
+/** Collects, serializes and stores one backup row, then prunes
+    stored backups to the newest APP_BACKUP_KEEP. Returns the new
+    row's id. */
+async function storeAppBackup(
+  ctx: Ctx,
+  kind: "manual" | "safety",
+  label: string,
+): Promise<number> {
+  const db = ctx.db<typeof schema>();
+  const payload = await collectAppBackupPayload(ctx);
+  const json = JSON.stringify(payload);
+  const [row] = await db
+    .insert(schema.appBackups)
+    .values({
+      label,
+      kind,
+      payload: json,
+      summary: JSON.stringify(summarizeAppBackup(payload.tables)),
+      byteSize: new TextEncoder().encode(json).length,
+    })
+    .returning({ id: schema.appBackups.id });
+  const id = row?.id;
+  if (id == null) throw new Error("The backup couldn't be saved.");
+  const all = await db
+    .select({ id: schema.appBackups.id })
+    .from(schema.appBackups)
+    .orderBy(desc(schema.appBackups.id));
+  const stale = all.slice(APP_BACKUP_KEEP).map((r) => r.id);
+  for (const staleId of stale) {
+    if (staleId === id) continue;
+    await db
+      .delete(schema.appBackups)
+      .where(eq(schema.appBackups.id, staleId));
+  }
+  // Cloud save path (2026-11-28): when a cloud is connected,
+  // the backup is ALSO written to it — manual and safety
+  // backups alike. The outcome lands on the row; a cloud
+  // failure never fails the backup itself.
+  await pushAppBackupToCloud(ctx, id);
+  return id;
+}
+
+/** The cloud connection the whole-app backups use (2026-11-28):
+    cloud connections live per BIT business (Settings → Connect
+    → Cloud), and the whole-app backup belongs to the app, so
+    the save path is the FIRST business (in business order) that
+    has a cloud connected. Returns the connection plus the
+    business's name so the Backups page can say exactly whose
+    cloud a backup went to. Null when no business has a cloud
+    connected — backups then stay in the app and Download /
+    Share is the outside-copy route. */
+async function loadAppBackupCloud(
+  ctx: Ctx,
+): Promise<{ conn: BitDriveConnectionRow; businessName: string } | null> {
+  const db = ctx.db<typeof schema>();
+  const conns = await db
+    .select()
+    .from(schema.bitDriveConnections)
+    .orderBy(asc(schema.bitDriveConnections.businessId));
+  const conn = conns[0];
+  if (!conn) return null;
+  const [biz] = await db
+    .select({ name: schema.bitBusiness.name })
+    .from(schema.bitBusiness)
+    .where(eq(schema.bitBusiness.id, conn.businessId));
+  return { conn, businessName: biz?.name ?? "A business" };
+}
+
+type AppBackupCloudOutcome =
+  | { status: "backed-up"; url: string | null }
+  | { status: "not-connected" }
+  | { status: "failed"; error: string };
+
+/** Writes one stored whole-app backup to the connected cloud
+    as a NEW file in the connection's backup folder (2026-11-28)
+    — the save half of the cloud save path. The outcome is
+    recorded on the backup row either way (cloud_* columns),
+    mirroring the manifest cloud backup. Never throws: a cloud
+    problem is data on the row, never a failed backup — the
+    app's own copy is already stored before this runs. */
+async function pushAppBackupToCloud(
+  ctx: Ctx,
+  backupId: number,
+): Promise<AppBackupCloudOutcome> {
+  const db = ctx.db<typeof schema>();
+  try {
+    const found = await loadAppBackupCloud(ctx);
+    if (!found) return { status: "not-connected" };
+    const { conn } = found;
+    const [row] = await db
+      .select()
+      .from(schema.appBackups)
+      .where(eq(schema.appBackups.id, backupId));
+    if (!row) return { status: "failed", error: "That backup isn't in the list anymore." };
+    const fail = async (
+      error: string,
+    ): Promise<AppBackupCloudOutcome> => {
+      await db
+        .update(schema.appBackups)
+        .set({ cloudError: error })
+        .where(eq(schema.appBackups.id, backupId));
+      await db
+        .update(schema.bitDriveConnections)
+        .set({ lastError: error, updatedAt: new Date() })
+        .where(eq(schema.bitDriveConnections.id, conn.id));
+      return { status: "failed", error };
+    };
+    const { timeZone } = await loadAccountSettings(ctx);
+    const fileName = `hitbit-backup-${dayKeyInZone(row.createdAt, timeZone)}-${row.id}.json`;
+    const session = await bitCloudSession(ctx, conn);
+    if ("error" in session) return await fail(session.error);
+    const folder = await bitCloudEnsureFolder(ctx, conn, session);
+    if ("error" in folder) return await fail(folder.error);
+    const up = await bitCloudUploadFile(
+      conn,
+      session,
+      folder.folderRef,
+      fileName,
+      "application/json",
+      new TextEncoder().encode(row.payload),
+    );
+    if ("error" in up) return await fail(up.error);
+    await db
+      .update(schema.appBackups)
+      .set({
+        cloudProvider: conn.provider,
+        cloudAccount: conn.accountEmail,
+        cloudFileId: up.id,
+        cloudFileName: fileName,
+        cloudUrl: up.url,
+        cloudBackedUpAt: new Date(),
+        cloudError: null,
+      })
+      .where(eq(schema.appBackups.id, backupId));
+    await db
+      .update(schema.bitDriveConnections)
+      .set({ lastError: null, updatedAt: new Date() })
+      .where(eq(schema.bitDriveConnections.id, conn.id));
+    return { status: "backed-up", url: up.url };
+  } catch (e) {
+    return {
+      status: "failed",
+      error:
+        e instanceof Error
+          ? e.message
+          : "The backup couldn't be saved to the connected cloud.",
+    };
+  }
+}
+
+function parseAppBackupSummary(raw: string): AppBackupSummary {
+  const empty: AppBackupSummary = {
+    tableCount: 0,
+    totalRows: 0,
+    hitItems: 0,
+    shoppingItems: 0,
+    meals: 0,
+    bitBusinesses: 0,
+    bitItems: 0,
+    receiptScans: 0,
+  };
+  try {
+    const parsed = JSON.parse(raw) as Partial<AppBackupSummary>;
+    const num = (v: unknown) =>
+      typeof v === "number" && Number.isFinite(v) ? v : 0;
+    return {
+      tableCount: num(parsed.tableCount),
+      totalRows: num(parsed.totalRows),
+      hitItems: num(parsed.hitItems),
+      shoppingItems: num(parsed.shoppingItems),
+      meals: num(parsed.meals),
+      bitBusinesses: num(parsed.bitBusinesses),
+      bitItems: num(parsed.bitItems),
+      receiptScans: num(parsed.receiptScans),
+    };
+  } catch {
+    return empty;
+  }
+}
+
+/** Full validation of a backup payload BEFORE any data changes:
+    shape, per-table row objects, scalar cells only, plain column
+    identifiers, and every table one the app actually has. Throws
+    a plain-language Error on the first problem. */
+async function validateAppBackupPayload(
+  ctx: Ctx,
+  raw: unknown,
+): Promise<AppBackupPayload> {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error("That file isn't a HitBit backup — it has no backup data in it.");
+  }
+  const p = raw as Record<string, unknown>;
+  if (p.format !== APP_BACKUP_FORMAT) {
+    throw new Error(
+      "That file isn't a HitBit backup — its format marker doesn't match. Nothing was changed.",
+    );
+  }
+  if (p.version !== APP_BACKUP_VERSION) {
+    throw new Error(
+      `That backup was made by a different backup version (version ${String(p.version)}), so this copy of the app can't restore it safely. Nothing was changed.`,
+    );
+  }
+  if (
+    typeof p.tables !== "object" ||
+    p.tables === null ||
+    Array.isArray(p.tables)
+  ) {
+    throw new Error("That backup is missing its table data. Nothing was changed.");
+  }
+  const live = new Set(await listAppBackupTables(ctx));
+  const tables: AppBackupTables = {};
+  for (const [name, rows] of Object.entries(
+    p.tables as Record<string, unknown>,
+  )) {
+    if (!live.has(name)) {
+      throw new Error(
+        `That backup names a table this app doesn't have ("${name}"), so it can't be restored safely. Nothing was changed.`,
+      );
+    }
+    if (!Array.isArray(rows)) {
+      throw new Error(`That backup's ${name} table isn't a list of rows. Nothing was changed.`);
+    }
+    const clean: Record<string, AppBackupCell>[] = [];
+    for (const row of rows) {
+      if (typeof row !== "object" || row === null || Array.isArray(row)) {
+        throw new Error(`That backup has a damaged row in its ${name} table. Nothing was changed.`);
+      }
+      const out: Record<string, AppBackupCell> = {};
+      for (const [col, value] of Object.entries(
+        row as Record<string, unknown>,
+      )) {
+        if (!/^[A-Za-z0-9_]+$/.test(col)) {
+          throw new Error(`That backup has a damaged column name in its ${name} table. Nothing was changed.`);
+        }
+        if (
+          value === null ||
+          typeof value === "string" ||
+          typeof value === "number"
+        ) {
+          out[col] = value;
+        } else if (typeof value === "boolean") {
+          out[col] = value ? 1 : 0;
+        } else {
+          throw new Error(`That backup has a value in its ${name} table that can't be restored. Nothing was changed.`);
+        }
+      }
+      clean.push(out);
+    }
+    tables[name] = clean;
+  }
+  return {
+    format: APP_BACKUP_FORMAT,
+    version: APP_BACKUP_VERSION,
+    createdAt: typeof p.createdAt === "string" ? p.createdAt : "",
+    tables,
+  };
+}
+
+/** The restore itself, with every safeguard: validate first
+    (done by the caller via validateAppBackupPayload), take a
+    safety backup of the current data, replace every backed-up
+    table's rows in one batch, then verify live counts against
+    the backup's counts. */
+async function performAppBackupRestore(
+  ctx: Ctx,
+  payload: AppBackupPayload,
+): Promise<{
+  ok: boolean;
+  error: string | null;
+  safetyBackupId: number | null;
+  tablesRestored: number;
+  rowsRestored: number;
+}> {
+  const db = ctx.db<typeof schema>();
+  const safetyBackupId = await storeAppBackup(
+    ctx,
+    "safety",
+    "Safety backup — taken automatically before a restore",
+  );
+  let rowsRestored = 0;
+  try {
+    // The tables are emptied and refilled as one set, so
+    // foreign-key checks are paused for the swap itself; the
+    // count check below (and the data's own consistency, since
+    // the backup was collected from a consistent database) is
+    // what verifies the result.
+    await db.run(sql`PRAGMA foreign_keys = OFF`);
+    for (const [name, rows] of Object.entries(payload.tables)) {
+      await db.run(sql`DELETE FROM ${sql.identifier(name)}`);
+      if (rows.length === 0) continue;
+      const cols = Object.keys(rows[0] ?? {});
+      if (cols.length === 0) continue;
+      const colList = sql.join(
+        cols.map((c) => sql.identifier(c)),
+        sql`, `,
+      );
+      const CHUNK = 100;
+      for (let i = 0; i < rows.length; i += CHUNK) {
+        const chunk = rows.slice(i, i + CHUNK);
+        const tuples = chunk.map(
+          (row) =>
+            sql`(${sql.join(
+              cols.map((c) => sql`${row[c] ?? null}`),
+              sql`, `,
+            )})`,
+        );
+        await db.run(
+          sql`INSERT INTO ${sql.identifier(name)} (${colList}) VALUES ${sql.join(tuples, sql`, `)}`,
+        );
+        rowsRestored += chunk.length;
+      }
+    }
+  } catch (e) {
+    return {
+      ok: false,
+      error: `The restore stopped partway (${e instanceof Error ? e.message : "unknown error"}). Your data from before the restore is saved as backup #${safetyBackupId} — restore that one to go back.`,
+      safetyBackupId,
+      tablesRestored: 0,
+      rowsRestored,
+    };
+  } finally {
+    await db.run(sql`PRAGMA foreign_keys = ON`);
+  }
+  // Verify: every restored table's live count must equal the
+  // backup's count for that table.
+  for (const [name, rows] of Object.entries(payload.tables)) {
+    const counted = await db.get<{ c: number }>(
+      sql`SELECT COUNT(*) AS c FROM ${sql.identifier(name)}`,
+    );
+    if ((counted?.c ?? -1) !== rows.length) {
+      return {
+        ok: false,
+        error: `The restore finished but its check failed: the ${name} table now holds ${counted?.c ?? "?"} rows and the backup holds ${rows.length}. Your data from before the restore is saved as backup #${safetyBackupId} — restore that one to go back.`,
+        safetyBackupId,
+        tablesRestored: Object.keys(payload.tables).length,
+        rowsRestored,
+      };
+    }
+  }
+  return {
+    ok: true,
+    error: null,
+    safetyBackupId,
+    tablesRestored: Object.keys(payload.tables).length,
+    rowsRestored,
+  };
+}
+
+const appBackupMetaShape = z.object({
+  id: z.number(),
+  label: z.string(),
+  kind: z.enum(["manual", "safety"]),
+  createdAt: z.string(),
+  byteSize: z.number(),
+  tableCount: z.number(),
+  totalRows: z.number(),
+  hitItems: z.number(),
+  shoppingItems: z.number(),
+  meals: z.number(),
+  bitBusinesses: z.number(),
+  bitItems: z.number(),
+  receiptScans: z.number(),
+  // Cloud copy (2026-11-28): where this backup's cloud copy
+  // sits, when it landed, or why it didn't.
+  cloudProvider: z.string().nullable(),
+  cloudProviderName: z.string().nullable(),
+  cloudAccount: z.string().nullable(),
+  cloudUrl: z.string().nullable(),
+  cloudBackedUpAt: z.string().nullable(),
+  cloudError: z.string().nullable(),
+});
+
+type AppBackupMeta = z.infer<typeof appBackupMetaShape>;
+
+function appBackupMeta(row: {
+  id: number;
+  label: string;
+  kind: "manual" | "safety";
+  createdAt: Date;
+  byteSize: number;
+  summary: string;
+  cloudProvider: string | null;
+  cloudAccount: string | null;
+  cloudUrl: string | null;
+  cloudBackedUpAt: Date | null;
+  cloudError: string | null;
+}): AppBackupMeta {
+  const s = parseAppBackupSummary(row.summary);
+  return {
+    id: row.id,
+    label: row.label,
+    kind: row.kind,
+    createdAt: row.createdAt.toISOString(),
+    byteSize: row.byteSize,
+    tableCount: s.tableCount,
+    totalRows: s.totalRows,
+    hitItems: s.hitItems,
+    shoppingItems: s.shoppingItems,
+    meals: s.meals,
+    bitBusinesses: s.bitBusinesses,
+    bitItems: s.bitItems,
+    receiptScans: s.receiptScans,
+    cloudProvider: row.cloudProvider,
+    cloudProviderName: row.cloudProvider
+      ? (BIT_CLOUD_PROVIDER_NAMES[row.cloudProvider as BitCloudProviderId] ??
+        row.cloudProvider)
+      : null,
+    cloudAccount: row.cloudAccount,
+    cloudUrl: row.cloudUrl,
+    cloudBackedUpAt: row.cloudBackedUpAt
+      ? row.cloudBackedUpAt.toISOString()
+      : null,
+    cloudError: row.cloudError,
+  };
+}
+
+const appBackupRestoreResponse = z.object({
+  ok: z.boolean(),
+  error: z.string().nullable(),
+  safetyBackupId: z.number().nullable(),
+  tablesRestored: z.number(),
+  rowsRestored: z.number(),
+});
+
+type AppBackupRestoreResult = z.infer<typeof appBackupRestoreResponse>;
+
+const fixBitRoundDateResponse = z.object({
+  ok: z.literal(true),
+  corrected: z.boolean(),
+  roundId: z.number().nullable(),
+  from: z.string().nullable(),
+  to: z.string().nullable(),
+});
+
+// ---- HIT Analytics (Derek, 2026-11-22) ------------------------------
+// Monthly household analytics, computed ONLY from the household's
+// own records: receipt log records (dated spend with priced lines),
+// price observations from Shopping List refreshes, stock snapshots,
+// check-off state, purchase/usage logs and item expiries. A metric
+// the records can't support comes back null / empty and the tab
+// shows an honest "not enough data yet" state — figures are never
+// invented. One computation serves both the live current month and
+// the stored monthly reports (generateHitMonthlyReport freezes the
+// previous month's payload into hit_analytics_reports on the 1st).
+
+const hitAnalyticsPayload = z.object({
+  month: z.string(),
+  monthLabel: z.string(),
+  rangeLabel: z.string(),
+  // True for the current month viewed live (month not over yet).
+  partial: z.boolean(),
+  spentCents: z.number(),
+  receiptCount: z.number(),
+  // Receipts whose total (or any line price) could be read.
+  pricedReceiptCount: z.number(),
+  prevMonthSpentCents: z.number().nullable(),
+  // % change vs the previous month; complete months only.
+  deltaPct: z.number().nullable(),
+  savedCents: z.number().nullable(),
+  wastedCents: z.number().nullable(),
+  pantryValueCents: z.number().nullable(),
+  pantryPricedCount: z.number(),
+  pantryItemCount: z.number(),
+  // Six months ending at the report month; null = no receipts
+  // were logged that month (a gap, never a zero).
+  trend: z.array(
+    z.object({
+      month: z.string(),
+      label: z.string(),
+      spentCents: z.number().nullable(),
+    }),
+  ),
+  categories: z.array(z.object({ name: z.string(), cents: z.number() })),
+  unpricedLines: z.number(),
+  staples: z.array(
+    z.object({
+      item: z.string(),
+      firstCents: z.number(),
+      firstLabel: z.string(),
+      latestCents: z.number(),
+      latestLabel: z.string(),
+      pct: z.number(),
+    }),
+  ),
+  habits: z.object({
+    trips: z.number(),
+    receipts: z.number(),
+    avgBasketCents: z.number().nullable(),
+    biggestCents: z.number().nullable(),
+    topWeekday: z.string().nullable(),
+    smallShops: z.number(),
+    followThroughPct: z.number().nullable(),
+    checkedCount: z.number(),
+  }),
+  impulse: z
+    .object({
+      count: z.number(),
+      cents: z.number(),
+      items: z.array(
+        z.object({
+          name: z.string(),
+          cents: z.number(),
+          buys: z.number(),
+        }),
+      ),
+    })
+    .nullable(),
+  mostBought: z.array(
+    z.object({
+      name: z.string(),
+      buys: z.number(),
+      cents: z.number(),
+      avgGapDays: z.number().nullable(),
+    }),
+  ),
+  // Cheapest-store basket comparison; null when the price log
+  // can't price at least half the basket at two or more stores.
+  storeBasket: z
+    .array(
+      z.object({
+        store: z.string(),
+        basketCents: z.number(),
+        covered: z.number(),
+        basketSize: z.number(),
+      }),
+    )
+    .nullable(),
+  costPerMealCents: z.number().nullable(),
+  mealsCosted: z.number(),
+  mealsEaten: z.number(),
+  waste: z.array(
+    z.object({
+      item: z.string(),
+      expiryDate: z.string(),
+      stock: z.number(),
+      cents: z.number().nullable(),
+    }),
+  ),
+  expiriesTracked: z.number(),
+  runOuts: z.array(
+    z.object({
+      item: z.string(),
+      stock: z.number(),
+      daysLeft: z.number(),
+    }),
+  ),
+  fakeDeals: z.array(
+    z.object({
+      item: z.string(),
+      saleCents: z.number(),
+      usualCents: z.number(),
+      pct: z.number(),
+      verdict: z.enum(["real", "fake"]),
+    }),
+  ),
+  budget: z.object({
+    monthlyBudgetCents: z.number().nullable(),
+    // The fortnightly pay cycle (Derek, 2026-11-22): the last
+    // pay date the household entered, the next payday after
+    // the report's through-date, and the month's spending
+    // split into the fortnight pay periods that cross it.
+    // The .default()s let a report stored before this shape
+    // existed still read back (its pay-cycle section simply
+    // shows as not set).
+    lastPayDate: z.string().nullable().default(null),
+    nextPayday: z.string().nullable().default(null),
+    payPeriods: z
+      .array(
+        z.object({
+          start: z.string(),
+          end: z.string(),
+          spentCents: z.number(),
+          current: z.boolean(),
+        }),
+      )
+      .default([]),
+    forecastCents: z.number().nullable(),
+  }),
+  // The year view (Derek, 2026-11-22): a section of the
+  // report itself — the report year's months from January
+  // through the report month, each month's actual spend
+  // (null = no receipts logged that month, a gap never a
+  // zero) against the monthly budget. Months after the
+  // report month are null: the report never reaches into
+  // its own future. Null for reports stored before this
+  // section existed.
+  yearBudget: z
+    .object({
+      year: z.number(),
+      monthlyBudgetCents: z.number().nullable(),
+      months: z.array(
+        z.object({
+          month: z.string(),
+          label: z.string(),
+          spentCents: z.number().nullable(),
+        }),
+      ),
+    })
+    .nullable()
+    .default(null),
+});
+
+type HitAnalyticsPayload = z.infer<typeof hitAnalyticsPayload>;
+
+const ANALYTICS_MONTH_NAMES = [
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December",
+];
+const ANALYTICS_MONTH_SHORT = [
+  "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+  "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/** "2026-11" -> { start: "2026-11-01", end: "2026-12-01", days: 30 } */
+function analyticsMonthRange(month: string): {
+  start: string;
+  end: string;
+  days: number;
+} {
+  const [y = 1970, m = 1] = month.split("-").map(Number);
+  const start = `${month}-01`;
+  const end =
+    m === 12 ? `${y + 1}-01-01` : `${y}-${String(m + 1).padStart(2, "0")}-01`;
+  const days = new Date(y, m, 0).getDate();
+  return { start, end, days };
+}
+
+function analyticsMonthLabel(month: string): string {
+  const [y = 1970, m = 1] = month.split("-").map(Number);
+  return `${ANALYTICS_MONTH_NAMES[m - 1] ?? ""} ${y}`;
+}
+
+function shiftMonthKey(month: string, delta: number): string {
+  const [y = 1970, m = 1] = month.split("-").map(Number);
+  const t = y * 12 + (m - 1) + delta;
+  return `${Math.floor(t / 12)}-${String((t % 12) + 1).padStart(2, "0")}`;
+}
+
+const DAY_MS = 86_400_000;
+
+/** Whole days since the epoch for a "YYYY-MM-DD" key (UTC, so
+    day differences are exact across DST changes). */
+function dayNumberOf(key: string): number {
+  return Math.round(Date.parse(`${key}T00:00:00Z`) / DAY_MS);
+}
+
+/** The "YYYY-MM-DD" key for a day number from dayNumberOf. */
+function dateKeyOfDayNumber(n: number): string {
+  return new Date(n * DAY_MS).toISOString().slice(0, 10);
+}
+
+/**
+ * The fortnightly pay cycle (Derek, 2026-11-22): paydays
+ * repeat every 14 days from the household's last pay date.
+ * Returns the first payday strictly after the given day
+ * number — a day that is itself a payday rolls to the one a
+ * fortnight later.
+ */
+function nextPaydayAfter(lastPayDate: string, dayNumber: number): number {
+  const anchor = dayNumberOf(lastPayDate);
+  const rem = (((dayNumber - anchor) % 14) + 14) % 14;
+  return rem === 0 ? dayNumber + 14 : dayNumber + (14 - rem);
+}
+
+function normItemName(s: string): string {
+  return s.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+/** The recipe-need price key: lowercase, punctuation-free, single-spaced. */
+function normIngredientKey(s: string): string {
+  return s
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function medianOf(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  const a = sorted[mid] ?? 0;
+  const b = sorted[mid - 1] ?? a;
+  return sorted.length % 2 === 1 ? a : Math.round((a + b) / 2);
+}
+
+type ReceiptLineParsed = {
+  name: string;
+  receiptText: string;
+  item: string | null;
+  quantity: number;
+  price: number | null;
+};
+type ReceiptParsed = {
+  date: string;
+  store: string | null;
+  totalCents: number | null;
+  lines: ReceiptLineParsed[];
+  spentCents: number;
+  priced: boolean;
+};
+
+function parseReceiptRecords(
+  rows: (typeof schema.receiptRecords.$inferSelect)[],
+  scanItemsById: Map<number, (string | null)[]>,
+): ReceiptParsed[] {
+  return rows.map((r) => {
+    let lines: ReceiptLineParsed[] = [];
+    try {
+      const parsed: unknown = JSON.parse(r.linesJson);
+      if (Array.isArray(parsed)) {
+        lines = parsed
+          .filter(
+            (l): l is Record<string, unknown> =>
+              typeof l === "object" && l !== null,
+          )
+          .map((l) => ({
+            name: typeof l.name === "string" ? l.name : "",
+            receiptText:
+              typeof l.receiptText === "string" ? l.receiptText : "",
+            item: typeof l.item === "string" ? l.item : null,
+            quantity: typeof l.quantity === "number" ? l.quantity : 1,
+            price: typeof l.price === "number" ? l.price : null,
+          }));
+      }
+    } catch {
+      lines = [];
+    }
+    // Records written before the item marker was stored carry no
+    // per-line match; the scan's own lines (same order) supply
+    // it — the same positional backfill getReceiptFiles applies.
+    const scanItems = scanItemsById.get(r.receiptScanId);
+    if (scanItems) {
+      lines = lines.map((l, i) => ({
+        ...l,
+        item: l.item ?? scanItems[i] ?? null,
+        name: l.name !== "" ? l.name : (l.item ?? l.receiptText),
+      }));
+    }
+    const lineSum = lines.reduce(
+      (s, l) => s + (l.price != null ? Math.round(l.price * 100) : 0),
+      0,
+    );
+    const totalCents = r.total != null ? Math.round(r.total * 100) : null;
+    return {
+      date: r.receiptDate,
+      store: r.store,
+      totalCents,
+      lines,
+      spentCents: totalCents ?? lineSum,
+      priced: totalCents != null || lines.some((l) => l.price != null),
+    };
+  });
+}
+
+async function computeHitAnalytics(
+  ctx: Ctx,
+  month: string,
+  partial: boolean,
+  throughKey: string,
+): Promise<HitAnalyticsPayload> {
+  const db = ctx.db<typeof schema>();
+  const { timeZone } = await loadAccountSettings(ctx);
+  const { start, end, days: daysInMonth } = analyticsMonthRange(month);
+  const inMonth = (key: string) => key >= start && key < end;
+
+  const [
+    receiptRows,
+    scanRows,
+    observations,
+    hitRows,
+    addedRows,
+    snapshotRows,
+    checkedRows,
+    expiryRows,
+    usageRows,
+    needPriceRows,
+    pickRows,
+    ingredientRows,
+    budgetRows,
+  ] = await Promise.all([
+    db.select().from(schema.receiptRecords),
+    db.select().from(schema.receiptScans),
+    db.select().from(schema.priceObservations),
+    db.select().from(schema.hitItems),
+    db.select().from(schema.hitAddedItems),
+    db.select().from(schema.stockSnapshots),
+    db.select().from(schema.checkedItems),
+    db.select().from(schema.itemExpiries),
+    db.select().from(schema.usageLog),
+    db.select().from(schema.recipeNeedPrices),
+    db.select().from(schema.picks),
+    db.select().from(schema.mealIngredients),
+    db.select().from(schema.hitBudgetSettings),
+  ]);
+
+  // Each scan's per-line matched item (or null), by scan id —
+  // the positional backfill for records stored without it.
+  const scanItemsById = new Map<number, (string | null)[]>();
+  for (const s of scanRows) {
+    if (!s.linesJson) continue;
+    try {
+      const parsed: unknown = JSON.parse(s.linesJson);
+      if (Array.isArray(parsed)) {
+        scanItemsById.set(
+          s.id,
+          parsed.map((l) =>
+            typeof l === "object" && l !== null &&
+            typeof (l as { item?: unknown }).item === "string"
+              ? ((l as { item: string }).item as string)
+              : null,
+          ),
+        );
+      }
+    } catch {
+      // An unreadable scan simply supplies no backfill.
+    }
+  }
+  const receipts = parseReceiptRecords(receiptRows, scanItemsById);
+  const monthReceipts = receipts.filter((r) => inMonth(r.date));
+  const spentCents = monthReceipts.reduce((s, r) => s + r.spentCents, 0);
+  const pricedReceiptCount = monthReceipts.filter((r) => r.priced).length;
+
+  // Previous month (delta + trend share the same per-month sums).
+  const spentForMonth = (mk: string): { spent: number; count: number } => {
+    const r = analyticsMonthRange(mk);
+    const rows = receipts.filter(
+      (x) => x.date >= r.start && x.date < r.end,
+    );
+    return {
+      spent: rows.reduce((s, x) => s + x.spentCents, 0),
+      count: rows.length,
+    };
+  };
+  const prev = spentForMonth(shiftMonthKey(month, -1));
+  const deltaPct =
+    !partial && prev.count > 0 && monthReceipts.length > 0 && prev.spent > 0
+      ? Math.round(((spentCents - prev.spent) / prev.spent) * 1000) / 10
+      : null;
+
+  const trend = Array.from({ length: 6 }, (_, i) => {
+    const mk = shiftMonthKey(month, i - 5);
+    const { spent, count } = spentForMonth(mk);
+    const mNum = Number(mk.split("-")[1] ?? 1);
+    return {
+      month: mk,
+      label: ANALYTICS_MONTH_SHORT[mNum - 1] ?? "",
+      spentCents: count > 0 ? spent : null,
+    };
+  });
+
+  // Inventory: category + stock by normalized item name — the
+  // same precedence getHitList uses (the item's own row carries
+  // its category and count directly since the sheet retirement).
+  const categoryByNorm = new Map<string, string>();
+  const stockByNorm = new Map<string, number>();
+  const addedByNorm = new Map<
+    string,
+    typeof schema.hitAddedItems.$inferSelect
+  >();
+  for (const r of hitRows) {
+    const k = normItemName(r.item);
+    categoryByNorm.set(k, r.category);
+    stockByNorm.set(k, r.stock);
+  }
+  for (const r of addedRows) {
+    const k = normItemName(r.item);
+    addedByNorm.set(k, r);
+    if (!categoryByNorm.has(k)) {
+      categoryByNorm.set(k, r.category);
+      stockByNorm.set(k, r.stock);
+    }
+  }
+
+  // Price observations grouped by item, capped at the report's end.
+  const obsByNorm = new Map<
+    string,
+    { name: string; priceCents: number; date: string; store: string | null }[]
+  >();
+  for (const o of observations) {
+    if (o.date > throughKey) continue;
+    const k = normItemName(o.item);
+    const list = obsByNorm.get(k) ?? [];
+    list.push({
+      name: o.item,
+      priceCents: o.priceCents,
+      date: o.date,
+      store: o.store,
+    });
+    obsByNorm.set(k, list);
+  }
+  const usualCentsByNorm = new Map<string, number>();
+  for (const [k, list] of obsByNorm) {
+    usualCentsByNorm.set(
+      k,
+      medianOf(list.map((o) => o.priceCents)),
+    );
+  }
+
+  // Last unit price paid per matched item (receipts, newest first).
+  const lastReceiptUnitByNorm = new Map<string, number>();
+  for (const r of [...receipts].sort((a, b) => (a.date < b.date ? 1 : -1))) {
+    if (r.date > throughKey) continue;
+    for (const l of r.lines) {
+      if (l.item == null || l.price == null || l.quantity <= 0) continue;
+      const k = normItemName(l.item);
+      if (!lastReceiptUnitByNorm.has(k)) {
+        lastReceiptUnitByNorm.set(
+          k,
+          Math.round((l.price * 100) / l.quantity),
+        );
+      }
+    }
+  }
+  const lastUnitPrice = (name: string): number | null => {
+    const k = normItemName(name);
+    const obs = obsByNorm.get(k);
+    if (obs && obs.length > 0) {
+      const latest = [...obs].sort((a, b) => (a.date < b.date ? 1 : -1))[0];
+      if (latest) return latest.priceCents;
+    }
+    const receiptUnit = lastReceiptUnitByNorm.get(k);
+    if (receiptUnit != null) return receiptUnit;
+    const added = addedByNorm.get(k);
+    if (added) {
+      return added.salePriceCents ?? added.regularPriceCents ?? null;
+    }
+    return null;
+  };
+
+  // Spending by category (priced receipt lines only).
+  const catTotals = new Map<string, number>();
+  let unpricedLines = 0;
+  for (const r of monthReceipts) {
+    for (const l of r.lines) {
+      if (l.price == null) {
+        unpricedLines += 1;
+        continue;
+      }
+      const cat =
+        (l.item != null
+          ? categoryByNorm.get(normItemName(l.item))
+          : undefined) ?? "Not in your list";
+      catTotals.set(cat, (catTotals.get(cat) ?? 0) + Math.round(l.price * 100));
+    }
+  }
+  const categories = [...catTotals.entries()]
+    .map(([name, cents]) => ({ name, cents }))
+    .sort((a, b) => b.cents - a.cents);
+
+  // Price changes on staples: items with 2+ observations on
+  // different days, biggest movers first.
+  const staples = [...obsByNorm.entries()]
+    .map(([k, list]) => {
+      const sorted = [...list].sort((a, b) =>
+        a.date < b.date ? -1 : a.date > b.date ? 1 : 0,
+      );
+      const first = sorted[0];
+      const latest = sorted[sorted.length - 1];
+      if (!first || !latest || first.date === latest.date || first.priceCents <= 0) {
+        return null;
+      }
+      const pct =
+        Math.round(
+          ((latest.priceCents - first.priceCents) / first.priceCents) * 1000,
+        ) / 10;
+      if (pct === 0) return null;
+      return {
+        item: latest.name,
+        firstCents: first.priceCents,
+        firstLabel: shortDateLabel(first.date),
+        latestCents: latest.priceCents,
+        latestLabel: shortDateLabel(latest.date),
+        pct,
+        sortKey: Math.abs(pct),
+        norm: k,
+      };
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null)
+    .sort((a, b) => b.sortKey - a.sortKey)
+    .slice(0, 6)
+    .map(({ sortKey: _s, norm: _n, ...rest }) => rest);
+
+  // Real sale savings: receipt lines paid below the item's usual
+  // (median observed) price.
+  let savedSum = 0;
+  let savedLines = 0;
+  for (const r of monthReceipts) {
+    for (const l of r.lines) {
+      if (l.item == null || l.price == null || l.quantity <= 0) continue;
+      const usual = usualCentsByNorm.get(normItemName(l.item));
+      if (usual == null) continue;
+      const unitPaid = (l.price * 100) / l.quantity;
+      if (unitPaid < usual) {
+        savedSum += (usual - unitPaid) * l.quantity;
+        savedLines += 1;
+      }
+    }
+  }
+  const savedCents = savedLines > 0 ? Math.round(savedSum) : null;
+
+  // Fake-deal check: current sale prices on app-added items vs
+  // their usual price (the item's regular price, else the median
+  // observed price).
+  const fakeDeals = addedRows
+    .filter((r) => r.salePriceCents != null)
+    .map((r) => {
+      const sale = r.salePriceCents ?? 0;
+      const usual =
+        r.regularPriceCents ??
+        usualCentsByNorm.get(normItemName(r.item)) ??
+        null;
+      if (usual == null || usual <= 0) return null;
+      const pct = Math.round(((usual - sale) / usual) * 100);
+      return {
+        item: r.item,
+        saleCents: sale,
+        usualCents: usual,
+        pct,
+        verdict: (sale < usual ? "real" : "fake") as "real" | "fake",
+      };
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null)
+    .sort((a, b) =>
+      a.verdict !== b.verdict
+        ? a.verdict === "fake"
+          ? -1
+          : 1
+        : Math.abs(b.pct) - Math.abs(a.pct),
+    )
+    .slice(0, 6);
+
+  // Habits.
+  const tripDays = new Set(monthReceipts.map((r) => r.date));
+  const weekdayCounts = new Map<string, number>();
+  for (const d of tripDays) {
+    const name = new Date(`${d}T00:00:00Z`).toLocaleDateString("en-CA", {
+      weekday: "long",
+      timeZone: "UTC",
+    });
+    weekdayCounts.set(name, (weekdayCounts.get(name) ?? 0) + 1);
+  }
+  const topWeekday =
+    [...weekdayCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+  const checkedInMonth = checkedRows.filter((c) => {
+    const key = receiptTorontoDate(c.checkedAt, timeZone);
+    return inMonth(key);
+  });
+  const restockedCount = checkedInMonth.filter(
+    (c) => c.restockedAt != null,
+  ).length;
+  const habits = {
+    trips: tripDays.size,
+    receipts: monthReceipts.length,
+    avgBasketCents:
+      monthReceipts.length > 0
+        ? Math.round(spentCents / monthReceipts.length)
+        : null,
+    biggestCents:
+      monthReceipts.length > 0
+        ? Math.max(...monthReceipts.map((r) => r.spentCents))
+        : null,
+    topWeekday,
+    smallShops: monthReceipts.filter((r) => r.spentCents < 3500).length,
+    followThroughPct:
+      checkedInMonth.length > 0
+        ? Math.round((restockedCount / checkedInMonth.length) * 100)
+        : null,
+    checkedCount: checkedInMonth.length,
+  };
+
+  // Impulse / off-list buys: receipt lines that matched no HIT
+  // List item.
+  let impulse: HitAnalyticsPayload["impulse"] = null;
+  if (monthReceipts.length > 0) {
+    const byName = new Map<string, { cents: number; buys: number }>();
+    let count = 0;
+    let cents = 0;
+    for (const r of monthReceipts) {
+      for (const l of r.lines) {
+        if (l.item != null) continue;
+        count += 1;
+        const c = l.price != null ? Math.round(l.price * 100) : 0;
+        cents += c;
+        const cur = byName.get(l.name) ?? { cents: 0, buys: 0 };
+        cur.cents += c;
+        cur.buys += 1;
+        byName.set(l.name, cur);
+      }
+    }
+    impulse = {
+      count,
+      cents,
+      items: [...byName.entries()]
+        .map(([name, v]) => ({ name, cents: v.cents, buys: v.buys }))
+        .sort((a, b) => b.cents - a.cents)
+        .slice(0, 5),
+    };
+  }
+
+  // Most-bought (this month) + average gap between buys (history).
+  const boughtByName = new Map<
+    string,
+    { buys: number; cents: number; dates: Set<string> }
+  >();
+  for (const r of receipts) {
+    if (r.date > throughKey) continue;
+    for (const l of r.lines) {
+      const cur = boughtByName.get(l.name) ?? {
+        buys: 0,
+        cents: 0,
+        dates: new Set<string>(),
+      };
+      cur.dates.add(r.date);
+      if (inMonth(r.date)) {
+        cur.buys += 1;
+        cur.cents += l.price != null ? Math.round(l.price * 100) : 0;
+      }
+      boughtByName.set(l.name, cur);
+    }
+  }
+  const mostBought = [...boughtByName.entries()]
+    .filter(([, v]) => v.buys > 0)
+    .map(([name, v]) => {
+      const dates = [...v.dates].sort();
+      let avgGapDays: number | null = null;
+      if (dates.length >= 3) {
+        const first = dates[0] ?? "";
+        const last = dates[dates.length - 1] ?? "";
+        const span =
+          (new Date(`${last}T00:00:00Z`).getTime() -
+            new Date(`${first}T00:00:00Z`).getTime()) /
+          86400000;
+        avgGapDays = Math.round((span / (dates.length - 1)) * 10) / 10;
+      }
+      return { name, buys: v.buys, cents: v.cents, avgGapDays };
+    })
+    .sort((a, b) => b.buys - a.buys || b.cents - a.cents)
+    .slice(0, 6);
+
+  // Cheapest store for the usual basket: the 10 most-bought items
+  // of the trailing 3 months, priced from each store's latest
+  // observation.
+  let storeBasket: HitAnalyticsPayload["storeBasket"] = null;
+  {
+    const trailing = new Map<string, number>();
+    const tStart = analyticsMonthRange(shiftMonthKey(month, -2)).start;
+    for (const r of receipts) {
+      if (r.date < tStart || r.date > throughKey) continue;
+      for (const l of r.lines) {
+        trailing.set(l.name, (trailing.get(l.name) ?? 0) + 1);
+      }
+    }
+    const basket = [...trailing.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 10)
+      .map(([name]) => normItemName(name));
+    if (basket.length >= 3) {
+      const byStore = new Map<string, Map<string, { price: number; date: string }>>();
+      for (const o of observations) {
+        if (o.date > throughKey || !o.store) continue;
+        const storeMap = byStore.get(o.store) ?? new Map();
+        const k = normItemName(o.item);
+        const cur = storeMap.get(k);
+        if (!cur || o.date >= cur.date) {
+          storeMap.set(k, { price: o.priceCents, date: o.date });
+        }
+        byStore.set(o.store, storeMap);
+      }
+      const need = Math.ceil(basket.length / 2);
+      const rows = [...byStore.entries()]
+        .map(([store, prices]) => {
+          let covered = 0;
+          let sum = 0;
+          for (const item of basket) {
+            const p = prices.get(item);
+            if (p) {
+              covered += 1;
+              sum += p.price;
+            }
+          }
+          return { store, basketCents: sum, covered, basketSize: basket.length };
+        })
+        .filter((r) => r.covered >= need)
+        .sort((a, b) => a.basketCents - b.basketCents);
+      if (rows.length >= 2) storeBasket = rows.slice(0, 4);
+    }
+  }
+
+  // Waste: items whose recorded expiry date fell in the month and
+  // that still show stock on hand.
+  const waste = expiryRows
+    .filter((e) => inMonth(e.expiryDate) && e.expiryDate <= throughKey)
+    .map((e) => {
+      const stock = stockByNorm.get(normItemName(e.item)) ?? 0;
+      if (stock <= 0) return null;
+      const unit = lastUnitPrice(e.item);
+      return {
+        item: e.item,
+        expiryDate: e.expiryDate,
+        stock,
+        cents: unit != null ? unit * stock : null,
+      };
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null)
+    .sort((a, b) => (a.expiryDate < b.expiryDate ? -1 : 1));
+  const wastedCents =
+    waste.length > 0 && waste.every((w) => w.cents != null)
+      ? waste.reduce((s, w) => s + (w.cents ?? 0), 0)
+      : null;
+
+  // Run-out predictions from stock snapshots: a steady decline
+  // over at least 3 days, with a fresh last snapshot.
+  const snapsByItem = new Map<string, { date: string; stock: number }[]>();
+  for (const s of snapshotRows) {
+    if (s.date > throughKey) continue;
+    const list = snapsByItem.get(s.item) ?? [];
+    list.push({ date: s.date, stock: s.stock });
+    snapsByItem.set(s.item, list);
+  }
+  const runOuts: HitAnalyticsPayload["runOuts"] = [];
+  const throughMs = new Date(`${throughKey}T00:00:00Z`).getTime();
+  for (const [item, list] of snapsByItem) {
+    const sorted = [...list].sort((a, b) => (a.date < b.date ? -1 : 1));
+    const last = sorted[sorted.length - 1];
+    if (!last || last.stock <= 0) continue;
+    const lastMs = new Date(`${last.date}T00:00:00Z`).getTime();
+    if ((throughMs - lastMs) / 86400000 > 10) continue;
+    const windowStart = lastMs - 45 * 86400000;
+    const series = sorted.filter(
+      (s) => new Date(`${s.date}T00:00:00Z`).getTime() >= windowStart,
+    );
+    const first = series[0];
+    if (!first || first.date === last.date) continue;
+    const spanDays =
+      (lastMs - new Date(`${first.date}T00:00:00Z`).getTime()) / 86400000;
+    if (spanDays < 3) continue;
+    const decline = first.stock - last.stock;
+    if (decline <= 0) continue;
+    const daysLeft = Math.round(last.stock / (decline / spanDays));
+    if (daysLeft <= 30) {
+      runOuts.push({ item, stock: last.stock, daysLeft });
+    }
+  }
+  runOuts.sort((a, b) => a.daysLeft - b.daysLeft);
+
+  // Cost per meal: meals marked eaten in the month (usage log),
+  // costed from checked ingredient prices where at least half the
+  // meal's ingredients have a price on record.
+  const eatenPickIds = new Set<number>();
+  for (const u of usageRows) {
+    if (u.undone !== 0 || u.pickId == null) continue;
+    if (inMonth(receiptTorontoDate(u.createdAt, timeZone)))
+      eatenPickIds.add(u.pickId);
+  }
+  const picksById = new Map(pickRows.map((p) => [p.id, p]));
+  const ingredientsByMeal = new Map<number, string[]>();
+  for (const ing of ingredientRows) {
+    const list = ingredientsByMeal.get(ing.mealId) ?? [];
+    list.push(ing.name);
+    ingredientsByMeal.set(ing.mealId, list);
+  }
+  const needPriceByMeal = new Map<string, number>();
+  for (const np of needPriceRows) {
+    if (np.status !== "done") continue;
+    const price = np.salePriceCents ?? np.regularPriceCents;
+    if (price != null) {
+      needPriceByMeal.set(`${np.mealId}::${np.ingredientKey}`, price);
+    }
+  }
+  let costedSum = 0;
+  let costedCount = 0;
+  for (const pickId of eatenPickIds) {
+    const pick = picksById.get(pickId);
+    if (!pick) continue;
+    const ings = ingredientsByMeal.get(pick.mealId) ?? [];
+    if (ings.length === 0) continue;
+    let priced = 0;
+    let sum = 0;
+    for (const ing of ings) {
+      const p = needPriceByMeal.get(
+        `${pick.mealId}::${normIngredientKey(ing)}`,
+      );
+      if (p != null) {
+        priced += 1;
+        sum += p;
+      }
+    }
+    if (priced / ings.length >= 0.5) {
+      costedSum += sum / Math.max(1, pick.servings);
+      costedCount += 1;
+    }
+  }
+  const costPerMealCents =
+    costedCount > 0 ? Math.round(costedSum / costedCount) : null;
+
+  // Food value at home: stock on hand × last known unit price.
+  let pantrySum = 0;
+  let pantryPriced = 0;
+  let pantryCount = 0;
+  for (const [k, stock] of stockByNorm) {
+    if (stock <= 0) continue;
+    pantryCount += 1;
+    const unit = lastUnitPrice(k);
+    if (unit != null) {
+      pantrySum += unit * stock;
+      pantryPriced += 1;
+    }
+  }
+
+  // Budget & payday cycle. Paydays repeat every 14 days
+  // (a fortnight) from the household's last pay date; the
+  // month's spending is split into the pay periods that
+  // cross it — a period runs from one payday to the day
+  // before the next, so the segment at the month's start
+  // belongs to the payday just before the month. With no
+  // last pay date set there is no cycle to show: the report
+  // says so rather than guessing one.
+  const budgetRow = budgetRows[0];
+  const monthlyBudgetCents = budgetRow?.monthlyBudgetCents ?? null;
+  const lastPayDate = budgetRow?.lastPayDate ?? null;
+  let nextPayday: string | null = null;
+  const payPeriods: {
+    start: string;
+    end: string;
+    spentCents: number;
+    current: boolean;
+  }[] = [];
+  if (lastPayDate != null) {
+    const startN = dayNumberOf(start);
+    const endN = dayNumberOf(end);
+    // Segment starts: the month start (the tail of the
+    // period already running), then each payday in the
+    // month.
+    const segStarts: number[] = [startN];
+    for (
+      let p = nextPaydayAfter(lastPayDate, startN - 1);
+      p < endN;
+      p += 14
+    ) {
+      if (p > startN) segStarts.push(p);
+    }
+    for (let i = 0; i < segStarts.length; i++) {
+      const segStart = segStarts[i] ?? startN;
+      const segEndN = segStarts[i + 1] ?? endN; // exclusive
+      payPeriods.push({
+        start: dateKeyOfDayNumber(segStart),
+        end: dateKeyOfDayNumber(segEndN - 1),
+        spentCents: monthReceipts
+          .filter((r) => {
+            const d = dayNumberOf(r.date);
+            return d >= segStart && d < segEndN;
+          })
+          .reduce((s, r) => s + r.spentCents, 0),
+        current:
+          partial &&
+          throughKey >= dateKeyOfDayNumber(segStart) &&
+          throughKey < dateKeyOfDayNumber(segEndN),
+      });
+    }
+    nextPayday = dateKeyOfDayNumber(
+      nextPaydayAfter(lastPayDate, dayNumberOf(throughKey)),
+    );
+  }
+  // The year view: January through the report month of the
+  // report's year, from the same per-month receipt sums as
+  // the trend. Later months stay null — a stored report is
+  // never rewritten, so its year section must not fill in
+  // from receipts logged after it was written.
+  const reportYear = Number(month.split("-")[0] ?? 1970);
+  const reportMonthNum = Number(month.split("-")[1] ?? 1);
+  const yearMonths = Array.from({ length: 12 }, (_, i) => {
+    const mk = `${reportYear}-${String(i + 1).padStart(2, "0")}`;
+    if (i + 1 > reportMonthNum) {
+      return {
+        month: mk,
+        label: ANALYTICS_MONTH_SHORT[i] ?? "",
+        spentCents: null,
+      };
+    }
+    const { spent, count } = spentForMonth(mk);
+    return {
+      month: mk,
+      label: ANALYTICS_MONTH_SHORT[i] ?? "",
+      spentCents: count > 0 ? spent : null,
+    };
+  });
+  const yearBudget = {
+    year: reportYear,
+    monthlyBudgetCents,
+    months: yearMonths,
+  };
+
+  let forecastCents: number | null = null;
+  if (partial && monthReceipts.length > 0) {
+    const elapsed = Number(throughKey.split("-")[2] ?? 1);
+    if (elapsed > 0 && elapsed < daysInMonth) {
+      forecastCents = Math.round(
+        spentCents + (spentCents / elapsed) * (daysInMonth - elapsed),
+      );
+    }
+  }
+
+  const monthNum = Number(month.split("-")[1] ?? 1);
+  const rangeLabel = partial
+    ? `${ANALYTICS_MONTH_SHORT[monthNum - 1] ?? ""} 1–${Number(throughKey.split("-")[2] ?? 1)}`
+    : `${ANALYTICS_MONTH_SHORT[monthNum - 1] ?? ""} 1–${daysInMonth}`;
+
+  return {
+    month,
+    monthLabel: analyticsMonthLabel(month),
+    rangeLabel,
+    partial,
+    spentCents,
+    receiptCount: monthReceipts.length,
+    pricedReceiptCount,
+    prevMonthSpentCents: prev.count > 0 ? prev.spent : null,
+    deltaPct,
+    savedCents,
+    wastedCents,
+    pantryValueCents: pantryPriced > 0 ? pantrySum : null,
+    pantryPricedCount: pantryPriced,
+    pantryItemCount: pantryCount,
+    trend,
+    categories,
+    unpricedLines,
+    staples,
+    habits,
+    impulse,
+    mostBought,
+    storeBasket,
+    costPerMealCents,
+    mealsCosted: costedCount,
+    mealsEaten: eatenPickIds.size,
+    waste,
+    expiriesTracked: expiryRows.length,
+    runOuts: runOuts.slice(0, 6),
+    fakeDeals,
+    budget: {
+      monthlyBudgetCents,
+      lastPayDate,
+      nextPayday,
+      payPeriods,
+      forecastCents,
+    },
+    yearBudget,
+  };
+}
+
+/** The stored report for a month, parsed; null when none exists. */
+async function storedHitReport(
+  ctx: Ctx,
+  month: string,
+): Promise<{ payload: HitAnalyticsPayload; generatedAt: Date } | null> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.hitAnalyticsReports)
+    .where(eq(schema.hitAnalyticsReports.month, month));
+  const row = rows[0];
+  if (!row) return null;
+  try {
+    return {
+      payload: JSON.parse(row.payloadJson) as HitAnalyticsPayload,
+      generatedAt: row.generatedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Computes and stores a past month's report if it isn't stored
+ * yet (a stored report is never rewritten). Returns whether a
+ * report now exists and whether this call created it.
+ */
+async function ensureHitMonthlyReport(
+  ctx: Ctx,
+  month: string,
+): Promise<{ exists: boolean; created: boolean }> {
+  const existing = await storedHitReport(ctx, month);
+  if (existing) return { exists: true, created: false };
+  const { end } = analyticsMonthRange(month);
+  const lastDay = new Date(
+    new Date(`${end}T00:00:00Z`).getTime() - 86400000,
+  )
+    .toISOString()
+    .slice(0, 10);
+  const payload = await computeHitAnalytics(ctx, month, false, lastDay);
+  const db = ctx.db<typeof schema>();
+  await db
+    .insert(schema.hitAnalyticsReports)
+    .values({ month, payloadJson: JSON.stringify(payload) })
+    .onConflictDoNothing();
+  return { exists: true, created: true };
+}
+
 export const Actions = {
   getList: defineAction({
     description:
-      "Returns the cached Shopping List rows (from the connected household sheet, when one is set) with check-off state and per-item purchase-confirmation (restocked) state, the sheet's updated stamp, and the last refresh time.",
+      "Returns the Shopping List rows with check-off state and per-item purchase-confirmation (restocked) state, the list's updated stamp, and the last update time. The app's own database is the authority (the Google Sheet was retired; see retireGoogleSheet): every row's stock is the item's HIT inventory count (loadStockMaps) — the count the inventory itself holds, so the list and the inventory can never disagree; an item with no HIT inventory entry keeps its stored row stock. Each inventory-held row's section is recomputed from that count (deriveListSection): at zero — or below its par while pars are on — the row sits in \"Out of Stock\" wherever it was filed; above zero and at/above par it never sits in \"Out of Stock\" (a priced row moves to \"Low Stock on Sale Now\"; an unpriced row is withheld until its stock drops back), and a moved row's check-off / Purchased state migrates to its recomputed section::item key so nothing is lost. \"Membership Alternatives\" rows are never re-derived — that section is a where-else-to-buy axis, not a stock state. syncPendingCount is always 0 since the retirement (nothing syncs to a sheet anymore). Items flagged for shopping (shopping_flags — set from the Meal Planner, or by name on request) that are NOT on the list are appended in the \"Out of Stock\" section with their HIT List stock and store, so a flag actually puts the item on the Shopping List; a flagged item that IS on the list shows as its row only, never twice. Items the user upgraded from Low Stock on Sale Now (low_stock_upgrades) are appended in \"Out of Stock\" as copies of their low-stock rows — sale price, buy-at store, end of sale and recorded source carried over, and flagged upgradedFromLowStock so the row can offer a Remove that deletes the upgrade record — unless the item is already listed in Out of Stock, in which case no copy is made. When HIT item pars are turned on, items whose stock is below their par and that are not already on the list are appended the same way, in \"Out of Stock\", exactly as out-of-stock items are treated. Inventory items at zero stock that are not otherwise on the list are appended in \"Out of Stock\" the same way — the sheet-era list carried them as cached rows, and since the sheet retirement nothing rewrites those rows, so this append is what puts an item that newly runs out (a stocktake count, a stepper run, a usage deduction) onto the Shopping List; a cached row under either stock-state title, an upgrade copy, or a flagged / below-par append already owning the item's place is never duplicated, and a Membership Alternatives row does not block the append (that section legitimately sits beside an Out of Stock row). No sale without a source (Derek, 2026-11-22): a row that carries a price but has no recorded source in item_sources is withheld from the returned items in every section — it reappears as soon as a source is recorded for it, and its stored row and check-off state are untouched meanwhile. Also returns saleSearch — the latest on-demand sale search's state (running / done / failed with its error and counts) for the Refresh button; a run still 'running' past the stuck limit is settled to failed here with the reason, so the tab never spins forever on a search whose task died. Each Out of Stock row also carries flyerScan — the state of the quick flyer scan that ran when the item went out of stock (started by recordStockChange on the transition to zero, or by scanOutOfStockItem for an item already at zero; the scan's hand-back is saveOutOfStockScan) — settled to failed here the same way when its task dies, so the row shows the reason instead of an endless check.",
     request: z.object({}),
     response: getListResponse,
     handler: async (ctx): Promise<z.infer<typeof getListResponse>> => {
       const db = ctx.db<typeof schema>();
-      const [rows, metaRows, checkedRows, watchedRows, obsRows, sourceRows] =
-        await Promise.all([
-          db
-            .select()
-            .from(schema.listItems)
-            .orderBy(asc(schema.listItems.sortOrder)),
-          db.select().from(schema.listMeta),
-          db.select().from(schema.checkedItems),
-          db.select().from(schema.watchedItems),
-          db
-            .select()
-            .from(schema.priceObservations)
-            .orderBy(asc(schema.priceObservations.id)),
-          db.select().from(schema.itemSources),
-        ]);
+      const [
+        rows,
+        metaRows,
+        checkedRows,
+        watchedRows,
+        obsRows,
+        sourceRows,
+        flagRows,
+        hitRows,
+        addedRows,
+        parSettingRows,
+        parRows,
+        upgradeRows,
+        saleSearchRows,
+        scanRows,
+      ] = await Promise.all([
+        db
+          .select()
+          .from(schema.listItems)
+          .orderBy(asc(schema.listItems.sortOrder)),
+        db.select().from(schema.listMeta),
+        db.select().from(schema.checkedItems),
+        db.select().from(schema.watchedItems),
+        db
+          .select()
+          .from(schema.priceObservations)
+          .orderBy(asc(schema.priceObservations.id)),
+        db.select().from(schema.itemSources),
+        db.select().from(schema.shoppingFlags),
+        db.select().from(schema.hitItems),
+        db.select().from(schema.hitAddedItems),
+        db.select().from(schema.hitParSettings),
+        db.select().from(schema.hitItemPars),
+        db.select().from(schema.lowStockUpgrades),
+        db.select().from(schema.listSaleSearch),
+        db.select().from(schema.outOfStockScans),
+      ]);
       const checked = new Set(
         checkedRows.filter((r) => r.checked === 1).map((r) => r.itemKey),
       );
@@ -5973,6 +13276,7 @@ export const Actions = {
         trendByItem.set(key, {
           lowestCents: lowest.priceCents,
           lowestDate: shortDateLabel(lowest.date),
+          lowestStore: lowest.store ?? null,
           direction:
             latest.priceCents < prev.priceCents
               ? "down"
@@ -5982,45 +13286,668 @@ export const Actions = {
         });
       }
       const meta = metaRows[0];
+      // Stock overlay (Derek, 2026-11-22; simplified at the
+      // sheet retirement): the Shopping List reads the
+      // inventory's own count. Every row for an item the HIT
+      // inventory holds is overlaid with that item's stock
+      // (loadStockMaps) so the list and the inventory can never
+      // disagree — this is the rule that fixed Coconut Milk
+      // showing out of stock against an inventory count of 7.
+      // The overlay applies to every row (the low-stock upgrade
+      // copies below inherit it from these rows), and the Out
+      // of stock badge and everything else the client derives
+      // from the stock count follow the inventory value. A row
+      // whose item the inventory doesn't hold keeps its stored
+      // stock. pendingAdjustmentCount is always 0 since the
+      // retirement (nothing is pending — changes save directly).
+      const { effective, pendingAdjustmentCount } =
+        await loadStockMaps(ctx);
+      const inventoryNames = new Set<string>();
+      for (const r of hitRows)
+        inventoryNames.add(r.item.trim().toLowerCase());
+      for (const r of addedRows)
+        inventoryNames.add(r.item.trim().toLowerCase());
+      // HIT pars, for the section re-derivation below and the
+      // below-par appends further down: an item only counts as
+      // needing buying at a positive stock when pars are turned
+      // on AND it sits below a real (positive) stored par.
+      const parsEnabled = (parSettingRows[0]?.enabled ?? 0) === 1;
+      const parByName = new Map<string, number>();
+      for (const pr of parRows) {
+        if (pr.par > 0)
+          parByName.set(pr.item.trim().toLowerCase(), pr.par);
+      }
+      const allSheetItems = rows.map((row) => {
+        const key = itemKey(row.section, row.item);
+        const itemName = row.item.trim().toLowerCase();
+        return {
+          key,
+          section: row.section,
+          item: row.item,
+          stock: inventoryNames.has(itemName)
+            ? (effective.get(itemName) ?? row.stock)
+            : row.stock,
+          usualStore: row.usualStore,
+          bestPriceRaw: row.bestPriceRaw,
+          priceCents: row.priceCents,
+          savingsNote: row.savingsNote,
+          buyAt: row.buyAt,
+          endOfSale: row.endOfSale,
+          exactProduct: row.exactProduct,
+          checked: checked.has(key),
+          restocked: restocked.has(key),
+          watched: watched.has(itemName),
+          priceTrend: trendByItem.get(itemName) ?? null,
+          source:
+            sourceByItemSection.get(
+              `${itemName}|${canonicalSectionTitle(row.section).toLowerCase()}`,
+            ) ??
+            legacySourceByItem.get(itemName) ??
+            null,
+          upgradedFromLowStock: false,
+          flyerScan: null,
+        };
+      });
+      // No sale without a source (Derek, 2026-11-22): a sheet
+      // row that carries a price but has NO recorded source
+      // (item_sources — the verified Flipp / store page the
+      // price came from) is withheld from the list entirely,
+      // in every section. Derek found the first two rows of
+      // both Low Stock on Sale Now and Membership Alternatives
+      // showing prices with no source behind them while the
+      // third row in each had one; his rule is that any item
+      // that goes into these lists carries its source and its
+      // info. The cached row, its check-off state and its
+      // price observations are untouched — the row reappears
+      // on the next read as soon as a source is recorded for
+      // it (setItemSource), and unpriced rows are never
+      // withheld. Because the withheld rows never reach the
+      // returned items, an unsourced low-stock row also can't
+      // be upgraded onto the main list (the upgrade copies
+      // below are built from these filtered items).
+      // Section re-derivation (Derek, 2026-11-22): the overlay
+      // above fixed each row's COUNT, but the sheet had also
+      // assigned the row's SECTION from its stale count, so
+      // Coconut Milk read stock 7 while still sitting in "Out
+      // of Stock" under the key "Out of Stock::Coconut Milk".
+      // Every inventory-held row's section is now recomputed
+      // from the same effective stock it displays
+      // (deriveListSection): at zero — or below par while pars
+      // are on — it belongs in "Out of Stock" wherever the
+      // sheet filed it; above zero and at/above par it must NOT
+      // sit in "Out of Stock" (a priced row moves to "Low Stock
+      // on Sale Now"; an unpriced row is withheld here, exactly
+      // like the no-source withholding below — its cached row
+      // and check-off state are untouched, and it returns the
+      // moment its stock drops back). Rows for items the
+      // inventory doesn't hold keep the sheet's section, like
+      // they keep its stock.
+      //
+      // Check-off state follows the row: checked_items is
+      // keyed "section::item", so state recorded under a key
+      // the row no longer carries — the sheet-section key after
+      // a move, or the recomputed key after the stock moved
+      // back — is migrated to the row's final key (when both
+      // keys hold a row they merge — the final key's struck
+      // flag stands, and a Purchased stamp is carried over
+      // rather than ever lost). setChecked / confirmPurchased
+      // work off the returned key, so they behave exactly as
+      // for an unmoved row, and saveList keeps migrated keys
+      // across refreshes (see its keep rule). The migration is
+      // the only write here; the pending-adjustment queue stays
+      // untouched and read-only.
+      const checkedRowByKey = new Map(
+        checkedRows.map((r) => [r.itemKey, r]),
+      );
+      // Plan every row's derived section first: a moved row
+      // whose new key would collide with another row's final
+      // key (the sheet listing the same item in both stock-state
+      // sections at once) stays in its sheet section instead —
+      // two returned rows never share a key.
+      const plans = allSheetItems.map((si) => {
+        const nameKey = si.item.trim().toLowerCase();
+        const derived = inventoryNames.has(nameKey)
+          ? deriveListSection({
+              section: si.section,
+              stock: si.stock,
+              priceCents: si.priceCents,
+              par: parsEnabled ? parByName.get(nameKey) : undefined,
+            })
+          : si.section;
+        return { si, nameKey, derived };
+      });
+      const finalKeyCounts = new Map<string, number>();
+      for (const p of plans) {
+        if (p.derived === null) continue;
+        const k = itemKey(p.derived, p.si.item);
+        finalKeyCounts.set(k, (finalKeyCounts.get(k) ?? 0) + 1);
+      }
+      // Resolve each plan's final section: a move whose new key
+      // would collide with another row's final key is reverted
+      // to the sheet section (see the plan comment above).
+      const resolved = plans.map((p) => {
+        let derived = p.derived;
+        if (
+          derived !== null &&
+          derived !== p.si.section &&
+          (finalKeyCounts.get(itemKey(derived, p.si.item)) ?? 0) > 1
+        )
+          derived = p.si.section;
+        return { ...p, final: derived };
+      });
+      // Check-off state migration, grouped per item over the
+      // returned stock-state rows: a checked_items row is
+      // ORPHANED when it sits under a key no returned row for
+      // its item carries — the sheet-section key after a move
+      // out, or the recomputed key after the stock moved back.
+      // Each orphan migrates to the final key of the row that
+      // owns it (the row whose stored key it is; for the other
+      // stock-state key, the item's single stock-state row).
+      // When the final key already holds a row the two merge:
+      // the final key's struck flag stands, and a Purchased
+      // stamp from either side is kept. stateOverride records
+      // the merged state per final key for the assembly below.
+      const migrations: BatchItem<"sqlite">[] = [];
+      const stateOverride = new Map<
+        string,
+        { checked: boolean; restocked: boolean }
+      >();
+      const stockGroups = new Map<string, typeof resolved>();
+      for (const p of resolved) {
+        if (p.final === null) continue;
+        if (!inventoryNames.has(p.nameKey)) continue;
+        const c = canonicalSectionTitle(p.final);
+        if (c !== "Out of Stock" && c !== "Low Stock on Sale Now")
+          continue;
+        const g = stockGroups.get(p.nameKey) ?? [];
+        g.push(p);
+        stockGroups.set(p.nameKey, g);
+      }
+      for (const group of stockGroups.values()) {
+        const lead = group[0];
+        if (!lead) continue;
+        const finalKeys = new Set<string>();
+        for (const p of group) {
+          if (p.final !== null)
+            finalKeys.add(itemKey(p.final, p.si.item));
+        }
+        // Every key this item's state could sit under: its
+        // rows' stored keys plus both stock-state keys.
+        const candidateKeys = new Set<string>([
+          ...group.map((p) => p.si.key),
+          itemKey("Out of Stock", lead.si.item),
+          itemKey("Low Stock on Sale Now", lead.si.item),
+        ]);
+        const orphansByTarget = new Map<string, string[]>();
+        for (const key of candidateKeys) {
+          if (finalKeys.has(key)) continue;
+          if (!checkedRowByKey.has(key)) continue;
+          const owner = group.find((p) => p.si.key === key);
+          const target =
+            owner && owner.final !== null
+              ? itemKey(owner.final, owner.si.item)
+              : group.length === 1 && lead.final !== null
+                ? itemKey(lead.final, lead.si.item)
+                : null;
+          if (target === null) continue;
+          const list = orphansByTarget.get(target) ?? [];
+          list.push(key);
+          orphansByTarget.set(target, list);
+        }
+        for (const [targetKey, orphanKeys] of orphansByTarget) {
+          const targetRow = checkedRowByKey.get(targetKey);
+          const orphanRows: (typeof checkedRows)[number][] = [];
+          for (const k of orphanKeys) {
+            const r = checkedRowByKey.get(k);
+            if (r) orphanRows.push(r);
+          }
+          const survivor = targetRow ?? orphanRows[0];
+          if (!survivor) continue;
+          const mergedChecked = survivor.checked === 1;
+          const mergedRestocked =
+            targetRow?.restockedAt != null ||
+            orphanRows.some((r) => r.restockedAt != null);
+          stateOverride.set(targetKey, {
+            checked: mergedChecked,
+            restocked: mergedRestocked,
+          });
+          if (!targetRow) {
+            const [firstOrphan, ...extraOrphans] = orphanKeys;
+            if (firstOrphan) {
+              migrations.push(
+                db
+                  .update(schema.checkedItems)
+                  .set({ itemKey: targetKey })
+                  .where(eq(schema.checkedItems.itemKey, firstOrphan)),
+              );
+            }
+            for (const k of extraOrphans) {
+              migrations.push(
+                db
+                  .delete(schema.checkedItems)
+                  .where(eq(schema.checkedItems.itemKey, k)),
+              );
+            }
+          } else {
+            for (const k of orphanKeys) {
+              migrations.push(
+                db
+                  .delete(schema.checkedItems)
+                  .where(eq(schema.checkedItems.itemKey, k)),
+              );
+            }
+          }
+          // A Purchased stamp the surviving row lacks is
+          // carried over from an orphan before it is deleted —
+          // a stamp is never lost in a merge.
+          if (mergedRestocked && survivor.restockedAt == null) {
+            const donor = orphanRows.find(
+              (r) => r.restockedAt != null,
+            );
+            if (donor) {
+              migrations.push(
+                db
+                  .update(schema.checkedItems)
+                  .set({ restockedAt: donor.restockedAt })
+                  .where(eq(schema.checkedItems.itemKey, targetKey)),
+              );
+            }
+          }
+        }
+      }
+      if (migrations.length > 0) {
+        const [first, ...rest] = migrations;
+        if (first) await db.batch([first, ...rest]);
+        ctx.invalidateQueries();
+      }
+      const resectedItems: typeof allSheetItems = [];
+      for (const p of resolved) {
+        if (p.final === null) continue;
+        const finalKey = itemKey(p.final, p.si.item);
+        const ov = stateOverride.get(finalKey);
+        if (p.final === p.si.section) {
+          // Section unchanged — but orphaned state may have
+          // been migrated onto this key above (the stock moved
+          // back), in which case the merged state wins.
+          resectedItems.push(
+            ov
+              ? { ...p.si, checked: ov.checked, restocked: ov.restocked }
+              : p.si,
+          );
+          continue;
+        }
+        const oldRow = checkedRowByKey.get(p.si.key);
+        const newRow = checkedRowByKey.get(finalKey);
+        resectedItems.push({
+          ...p.si,
+          key: finalKey,
+          section: p.final,
+          checked:
+            ov?.checked ??
+            (newRow ? newRow.checked === 1 : oldRow?.checked === 1),
+          restocked:
+            ov?.restocked ??
+            ((newRow?.restockedAt ?? oldRow?.restockedAt) != null),
+          // A source recorded under the section the row now
+          // sits in counts too, so a moved priced row is never
+          // withheld by the no-source filter below over a
+          // section rename alone.
+          source:
+            p.si.source ??
+            sourceByItemSection.get(
+              `${p.nameKey}|${p.final.toLowerCase()}`,
+            ) ??
+            null,
+        });
+      }
+      const sheetItems = resectedItems.filter(
+        (i) => i.priceCents == null || i.source != null,
+      );
+      // Upgraded low-stock items (Derek, 2026-11-22): an item
+      // the user upgraded from Low Stock on Sale Now shows on
+      // the main Shopping List as a copy of its low-stock sheet
+      // row, in the "Out of Stock" section, with the row's sale
+      // price, buy-at store, end of sale, exact product and
+      // recorded source carried over — it renders there exactly
+      // like any other sale row. The copy is keyed as an Out of
+      // Stock row, so its check-off / Purchased state is its
+      // own. An item the sheet itself lists in Out of Stock is
+      // already on the Shopping List and is never copied; the
+      // low-stock row itself stays in its section either way.
+      const upgradedItems: z.infer<typeof itemShape>[] = [];
+      if (upgradeRows.length > 0) {
+        const upgradeNames = new Set(
+          upgradeRows.map((r) => r.item.trim().toLowerCase()),
+        );
+        const outNames = new Set(
+          sheetItems
+            .filter(
+              (i) => canonicalSectionTitle(i.section) === "Out of Stock",
+            )
+            .map((i) => i.item.trim().toLowerCase()),
+        );
+        const seenUpgrades = new Set<string>();
+        for (const si of sheetItems) {
+          if (
+            canonicalSectionTitle(si.section) !== "Low Stock on Sale Now"
+          )
+            continue;
+          const nameKey = si.item.trim().toLowerCase();
+          if (!upgradeNames.has(nameKey) || seenUpgrades.has(nameKey))
+            continue;
+          seenUpgrades.add(nameKey);
+          if (outNames.has(nameKey)) continue;
+          const key = itemKey("Out of Stock", si.item);
+          upgradedItems.push({
+            ...si,
+            key,
+            section: "Out of Stock",
+            upgradedFromLowStock: true,
+            checked: checked.has(key),
+            restocked: restocked.has(key),
+            source:
+              sourceByItemSection.get(`${nameKey}|out of stock`) ??
+              sourceByItemSection.get(
+                `${nameKey}|low stock on sale now`,
+              ) ??
+              legacySourceByItem.get(nameKey) ??
+              null,
+          });
+          outNames.add(nameKey);
+        }
+      }
+      // Flagged for shopping (Beta 0.34): a flag is a promise the
+      // item shows up on the Shopping List. Until this fix the flag
+      // was only read back by the Meal Planner — the item reached
+      // the list only if the sheet's own Shopping List tab happened
+      // to name it, so a flagged item that wasn't on the sheet
+      // (Hemp Seeds, flagged 2026-11-18 while at zero stock) never
+      // appeared. A flagged item with no sheet row now rides along
+      // here in the "Out of Stock" section, with its HIT List
+      // stock (effective — sheet count plus unapplied adjustments)
+      // and store; it has no sheet price, so the price fields are
+      // null. It leaves the list when the flag is removed or when
+      // the sheet's list takes it over (the name match below).
+      // (The effective map comes from the loadStockMaps call
+      // above, shared with the sheet-row overlay.)
+      const onListNames = new Set(
+        rows.map((r) => r.item.trim().toLowerCase()),
+      );
+      const hitByName = new Map<string, { item: string; store: string }>();
+      for (const r of hitRows) {
+        hitByName.set(r.item.trim().toLowerCase(), {
+          item: r.item,
+          store: r.store,
+        });
+      }
+      for (const r of addedRows) {
+        const key = r.item.trim().toLowerCase();
+        if (!hitByName.has(key)) {
+          hitByName.set(key, { item: r.item, store: r.store });
+        }
+      }
+      const flaggedItems: z.infer<typeof itemShape>[] = [];
+      const seenFlags = new Set<string>();
+      for (const f of flagRows) {
+        const nameKey = f.sheetName.trim().toLowerCase();
+        if (!nameKey || seenFlags.has(nameKey)) continue;
+        seenFlags.add(nameKey);
+        if (onListNames.has(nameKey)) continue;
+        const hit = hitByName.get(nameKey);
+        const displayName = hit?.item ?? f.sheetName;
+        const key = itemKey("Out of Stock", displayName);
+        flaggedItems.push({
+          key,
+          section: "Out of Stock",
+          item: displayName,
+          stock: effective.get(nameKey) ?? 0,
+          usualStore: hit?.store ?? "",
+          bestPriceRaw: null,
+          priceCents: null,
+          savingsNote: null,
+          buyAt: null,
+          endOfSale: null,
+          exactProduct: null,
+          checked: checked.has(key),
+          restocked: restocked.has(key),
+          watched: watched.has(nameKey),
+          priceTrend: trendByItem.get(nameKey) ?? null,
+          source:
+            sourceByItemSection.get(`${nameKey}|out of stock`) ??
+            legacySourceByItem.get(nameKey) ??
+            null,
+          upgradedFromLowStock: false,
+          flyerScan: null,
+        });
+      }
+      // Below-par items (2026-11-19): when HIT pars are turned
+      // on, any inventory item whose stock is below its par
+      // joins the Shopping List in "Out of Stock", treated
+      // exactly like an out-of-stock item. Items already on the
+      // list or already added via a shopping flag are not
+      // duplicated. (A deleted item has no inventory row, so it
+      // can never join.)
+      const belowParItems: z.infer<typeof itemShape>[] = [];
+      if (parsEnabled && parRows.length > 0) {
+        const alreadyAdded = new Set([
+          ...onListNames,
+          ...flaggedItems.map((i) => i.item.trim().toLowerCase()),
+        ]);
+        const seenPar = new Set<string>();
+        for (const pr of parRows) {
+          if (pr.par <= 0) continue;
+          const nameKey = pr.item.trim().toLowerCase();
+          if (!nameKey || seenPar.has(nameKey)) continue;
+          seenPar.add(nameKey);
+          if (alreadyAdded.has(nameKey)) continue;
+          const hit = hitByName.get(nameKey);
+          if (!hit) continue;
+          const stock = effective.get(nameKey) ?? 0;
+          if (stock >= pr.par) continue;
+          const key = itemKey("Out of Stock", hit.item);
+          belowParItems.push({
+            key,
+            section: "Out of Stock",
+            item: hit.item,
+            stock,
+            usualStore: hit.store ?? "",
+            bestPriceRaw: null,
+            priceCents: null,
+            savingsNote: null,
+            buyAt: null,
+            endOfSale: null,
+            exactProduct: null,
+            checked: checked.has(key),
+            restocked: restocked.has(key),
+            watched: watched.has(nameKey),
+            priceTrend: trendByItem.get(nameKey) ?? null,
+            source:
+              sourceByItemSection.get(`${nameKey}|out of stock`) ??
+              legacySourceByItem.get(nameKey) ??
+              null,
+            upgradedFromLowStock: false,
+            flyerScan: null,
+          });
+        }
+      }
+      // Out-of-stock items (path restored, Derek, 2026-11-28):
+      // every inventory item whose effective stock is zero
+      // belongs on the Shopping List in "Out of Stock". While
+      // the sheet's Shopping List tab was maintained by the
+      // scans it carried a row for each run-out item, and the
+      // section re-derivation above kept those rows current;
+      // since the sheet retired, nothing rewrites the cached
+      // rows, so an item that newly runs out — a stocktake
+      // count (the Count stock refresh in Settings), a stepper
+      // run, a usage deduction — reached the list only if it
+      // already had a cached row, was flagged for shopping, or
+      // sat below a par. A HIT List update that zeroed an item
+      // with none of those (Clothing detergent) silently never
+      // populated the Shopping List. The append below is the
+      // missing leg, built exactly like the flagged and
+      // below-par appends: HIT stock and store, no price. An
+      // item is skipped when it already owns a place here —
+      // a cached row under either stock-state title (returned
+      // above re-derived into Out of Stock, or withheld by the
+      // no-source rule, in which case that row still owns the
+      // item's place and returns once its source is recorded),
+      // an upgrade copy, or a flagged / below-par append. A
+      // Membership Alternatives row does NOT skip it: that
+      // section is a where-else-to-buy axis and legitimately
+      // sits beside the item's Out of Stock row (see
+      // deriveListSection). The row leaves again the moment
+      // the item's stock rises above zero, exactly like the
+      // flagged and below-par appends leave when their reason
+      // goes.
+      const outOfStockItems: z.infer<typeof itemShape>[] = [];
+      {
+        const alreadyAdded = new Set<string>();
+        for (const r of rows) {
+          const c = canonicalSectionTitle(r.section);
+          if (c === "Out of Stock" || c === "Low Stock on Sale Now")
+            alreadyAdded.add(r.item.trim().toLowerCase());
+        }
+        for (const i of [
+          ...upgradedItems,
+          ...flaggedItems,
+          ...belowParItems,
+        ])
+          alreadyAdded.add(i.item.trim().toLowerCase());
+        for (const [nameKey, hit] of hitByName) {
+          if (alreadyAdded.has(nameKey)) continue;
+          if (effective.get(nameKey) !== 0) continue;
+          const key = itemKey("Out of Stock", hit.item);
+          outOfStockItems.push({
+            key,
+            section: "Out of Stock",
+            item: hit.item,
+            stock: 0,
+            usualStore: hit.store ?? "",
+            bestPriceRaw: null,
+            priceCents: null,
+            savingsNote: null,
+            buyAt: null,
+            endOfSale: null,
+            exactProduct: null,
+            checked: checked.has(key),
+            restocked: restocked.has(key),
+            watched: watched.has(nameKey),
+            priceTrend: trendByItem.get(nameKey) ?? null,
+            source:
+              sourceByItemSection.get(`${nameKey}|out of stock`) ??
+              legacySourceByItem.get(nameKey) ??
+              null,
+            upgradedFromLowStock: false,
+            flyerScan: null,
+          });
+        }
+      }
+      // Quick flyer scans (Derek, 2026-11-28): each Out of
+      // Stock row carries its scan's state (attached in the
+      // return below). A scan still marked "running" past the
+      // stuck limit means its background task died without
+      // ever calling saveOutOfStockScan: it is settled to
+      // failed here (and persisted, so every later read
+      // agrees) with the reason shown on the row — the same
+      // treatment as the sale search state below.
+      const scanByName = new Map<string, z.infer<typeof flyerScanShape>>();
+      for (const s of scanRows) {
+        let status = s.status;
+        let error = s.error;
+        if (
+          status === "running" &&
+          s.startedAt &&
+          isStuckPending(s.startedAt)
+        ) {
+          status = "failed";
+          error =
+            "The quick flyer scan never reported back — its background task stalled or stopped before finishing. No results from it were applied; the next full Refresh will price the item instead.";
+          await db
+            .update(schema.outOfStockScans)
+            .set({ status: "failed", error, finishedAt: new Date() })
+            .where(eq(schema.outOfStockScans.item, s.item));
+        }
+        scanByName.set(s.item.trim().toLowerCase(), { status, error });
+      }
+      // The on-demand sale search's latest state for the tab.
+      // A run still marked "running" past the stuck limit means
+      // its background task died without ever calling
+      // saveSaleSearchResults: the state is settled to failed
+      // here (and persisted, so every later read agrees) with
+      // the reason shown on the tab — never an endless spin.
+      const saleSearchRow = saleSearchRows[0];
+      let saleSearchState: z.infer<typeof saleSearchShape> = {
+        status: "idle",
+        startedAt: null,
+        finishedAt: null,
+        error: null,
+        searchedCount: null,
+        updatedCount: null,
+      };
+      if (saleSearchRow) {
+        let status = saleSearchRow.status;
+        let error = saleSearchRow.error;
+        let finishedAt = saleSearchRow.finishedAt;
+        if (
+          status === "running" &&
+          saleSearchRow.startedAt &&
+          isStuckPending(saleSearchRow.startedAt)
+        ) {
+          status = "failed";
+          error =
+            "The sale search never reported back — its background task stalled or stopped before finishing. No results from it were applied; tap Refresh to run it again.";
+          finishedAt = new Date();
+          await db
+            .update(schema.listSaleSearch)
+            .set({ status: "failed", error, finishedAt })
+            .where(eq(schema.listSaleSearch.id, 1));
+        }
+        saleSearchState = {
+          status:
+            status === "running" ||
+            status === "done" ||
+            status === "failed"
+              ? status
+              : "idle",
+          startedAt: saleSearchRow.startedAt
+            ? saleSearchRow.startedAt.toISOString()
+            : null,
+          finishedAt: finishedAt ? finishedAt.toISOString() : null,
+          error,
+          searchedCount: saleSearchRow.searchedCount,
+          updatedCount: saleSearchRow.updatedCount,
+        };
+      }
       return {
         updatedStamp: meta?.updatedStamp ?? null,
         refreshedAt: meta?.refreshedAt
           ? meta.refreshedAt.toISOString()
           : null,
-        items: rows.map((row) => {
-          const key = itemKey(row.section, row.item);
-          const itemName = row.item.trim().toLowerCase();
-          return {
-            key,
-            section: row.section,
-            item: row.item,
-            stock: row.stock,
-            usualStore: row.usualStore,
-            bestPriceRaw: row.bestPriceRaw,
-            priceCents: row.priceCents,
-            savingsNote: row.savingsNote,
-            buyAt: row.buyAt,
-            endOfSale: row.endOfSale,
-            exactProduct: row.exactProduct,
-            checked: checked.has(key),
-            restocked: restocked.has(key),
-            watched: watched.has(itemName),
-            priceTrend: trendByItem.get(itemName) ?? null,
-            source:
-              sourceByItemSection.get(
-                `${itemName}|${canonicalSectionTitle(row.section).toLowerCase()}`,
-              ) ??
-              legacySourceByItem.get(itemName) ??
-              null,
-          };
-        }),
+        saleSearch: saleSearchState,
+        syncPendingCount: pendingAdjustmentCount,
+        items: [
+          ...sheetItems,
+          ...upgradedItems,
+          ...flaggedItems,
+          ...belowParItems,
+          ...outOfStockItems,
+          // The quick flyer scan's state rides on the item's
+          // Out of Stock row (and only there — the scan is
+          // about the item being out of stock).
+        ].map((i) => ({
+          ...i,
+          flyerScan:
+            canonicalSectionTitle(i.section) === "Out of Stock"
+              ? (scanByName.get(i.item.trim().toLowerCase()) ?? null)
+              : null,
+        })),
       };
     },
   }),
 
   saveList: defineAction({
     description:
-      "Replaces the cached Shopping List with rows freshly read from the household sheet's Shopping List tab. Called by the refresh agent task; preserves check-off state for items still on the list and prunes the rest. Section titles are normalized to the canonical current titles (\"Out of Stock\", \"Low Stock on Sale Now\", \"Membership Alternatives\") as they're stored, so retired spellings (\"0 Stock\", \"FFS (Frequent Flyer Alternatives)\", \"Costco Alt.\") don't linger in the cache, and check-off rows recorded under an old spelling are re-keyed to the canonical one instead of being pruned. Also appends each priced item to the app's price-observation log (one observation per item per day per distinct price) that powers the lowest-seen price trends.",
+      "Replaces the Shopping List rows wholesale with the rows given — the list rewrite path (the tab's Refresh button doesn't use it — the on-demand sale search updates rows in place via saveSaleSearchResults; nothing reads a spreadsheet anymore since the sheet retirement). Preserves check-off state for items still on the list and prunes the rest — except check-off rows for flagged-for-shopping items, which stay while their flag stands (those items ride onto the list without a stored row; see getList), and check-off rows keyed under either stock-state section (\"Out of Stock\" / \"Low Stock on Sale Now\") for a still-listed inventory item, which stay because getList re-derives those rows' sections from HIT stock and migrates the state between the two keys as the stock moves (see getList). Section titles are normalized to the canonical current titles (\"Out of Stock\", \"Low Stock on Sale Now\", \"Membership Alternatives\") as they're stored, so retired spellings (\"0 Stock\", \"FFS (Frequent Flyer Alternatives)\", \"Costco Alt.\") don't linger, and check-off rows recorded under an old spelling are re-keyed to the canonical one instead of being pruned. Also appends each priced item to the app's price-observation log (one observation per item per day per distinct price) that powers the lowest-seen price trends.",
     request: z.object({
       updatedStamp: z.string().nullable(),
       items: z.array(
@@ -6039,6 +13966,7 @@ export const Actions = {
     response: z.object({ saved: z.number() }),
     handler: async (ctx, args): Promise<{ saved: number }> => {
       const db = ctx.db<typeof schema>();
+      const { timeZone } = await loadAccountSettings(ctx);
       const statements: BatchItem<"sqlite">[] = [
         db.delete(schema.listItems),
         db
@@ -6079,6 +14007,72 @@ export const Actions = {
           itemKey(canonicalSectionTitle(it.section), it.item),
         ),
       );
+      // Flagged-for-shopping items ride onto the list in the
+      // "Out of Stock" section without a sheet row (see getList),
+      // so their check-off / Purchased rows are kept while the
+      // flag stands even though no sheet row claims them.
+      const flagRows = await db.select().from(schema.shoppingFlags);
+      const flaggedNames = new Set(
+        flagRows.map((f) => f.sheetName.trim().toLowerCase()),
+      );
+      // Upgraded low-stock items ride onto the list in the
+      // "Out of Stock" section as copies of their sheet rows
+      // (see getList), so their check-off rows are kept while
+      // the upgrade stands — the copy's key names the Out of
+      // Stock section even though the sheet row itself sits in
+      // Low Stock on Sale Now.
+      const upgradeRows = await db.select().from(schema.lowStockUpgrades);
+      const upgradeNames = new Set(
+        upgradeRows.map((r) => r.item.trim().toLowerCase()),
+      );
+      // Below-par items ride onto the list the same way while
+      // HIT pars are on (see getList), so their check-off rows
+      // are kept while pars are on and a par is set for them.
+      const [saveParSettingRows, saveParRows] = await Promise.all([
+        db.select().from(schema.hitParSettings),
+        db.select().from(schema.hitItemPars),
+      ]);
+      const saveParsEnabled = (saveParSettingRows[0]?.enabled ?? 0) === 1;
+      const parNames = saveParsEnabled
+        ? new Set(
+            saveParRows
+              .filter((r) => r.par > 0)
+              .map((r) => r.item.trim().toLowerCase()),
+          )
+        : new Set<string>();
+      // Re-derived sections (see getList / deriveListSection):
+      // a sheet row whose HIT effective stock moves it out of
+      // the section the sheet filed it under is shown — and
+      // checked off — under the recomputed section's key, and
+      // getList migrates the check-off row between the two
+      // stock-state sections' keys as the stock moves. A
+      // check-off row keyed under either stock-state section
+      // for a still-listed inventory item is therefore kept
+      // here, whichever of the two keys it currently sits
+      // under — getList migrates it to the currently-correct
+      // key on the next read, and pruning it here would lose
+      // the state in between.
+      const [saveHitRows, saveAddedRows] = await Promise.all([
+        db.select().from(schema.hitItems),
+        db.select().from(schema.hitAddedItems),
+      ]);
+      const saveInventoryNames = new Set<string>();
+      for (const r of saveHitRows)
+        saveInventoryNames.add(r.item.trim().toLowerCase());
+      for (const r of saveAddedRows)
+        saveInventoryNames.add(r.item.trim().toLowerCase());
+      const stockStateNames = new Set<string>();
+      for (const it of args.items) {
+        const canonical = canonicalSectionTitle(it.section);
+        if (
+          canonical !== "Out of Stock" &&
+          canonical !== "Low Stock on Sale Now"
+        )
+          continue;
+        const nameKey = it.item.trim().toLowerCase();
+        if (saveInventoryNames.has(nameKey))
+          stockStateNames.add(nameKey);
+      }
       const checkedRows = await db.select().from(schema.checkedItems);
       const claimedKeys = new Set<string>();
       for (const row of checkedRows) {
@@ -6092,7 +14086,24 @@ export const Actions = {
           canonicalSectionTitle(rowSection),
           itemNameOfKey(row.itemKey),
         );
-        if (keepKeys.has(normalizedKey) && !claimedKeys.has(normalizedKey)) {
+        const keepForFlag =
+          canonicalSectionTitle(rowSection) === "Out of Stock" &&
+          (flaggedNames.has(itemNameOfKey(row.itemKey).trim().toLowerCase()) ||
+            parNames.has(itemNameOfKey(row.itemKey).trim().toLowerCase()) ||
+            upgradeNames.has(itemNameOfKey(row.itemKey).trim().toLowerCase()));
+        const keepForRederived =
+          stockStateNames.has(
+            itemNameOfKey(row.itemKey).trim().toLowerCase(),
+          ) &&
+          (canonicalSectionTitle(rowSection) === "Out of Stock" ||
+            canonicalSectionTitle(rowSection) ===
+              "Low Stock on Sale Now");
+        if (
+          (keepKeys.has(normalizedKey) ||
+            keepForFlag ||
+            keepForRederived) &&
+          !claimedKeys.has(normalizedKey)
+        ) {
           claimedKeys.add(normalizedKey);
           if (normalizedKey !== row.itemKey) {
             statements.push(
@@ -6114,7 +14125,7 @@ export const Actions = {
       // distinct price (a same-day re-refresh at the same price adds
       // nothing). Rows without a parseable price are skipped — the
       // log only ever holds prices actually seen on the sheet.
-      const today = todayKeyToronto();
+      const today = todayKeyToronto(timeZone);
       const existingObs = await db.select().from(schema.priceObservations);
       const seenObs = new Set(
         existingObs.map(
@@ -6145,7 +14156,7 @@ export const Actions = {
 
   setItemSource: defineAction({
     description:
-      "Records (or replaces) where a Shopping List item's price was found: the exact URL the price was verified on — the Flipp flyer/item URL when the sale was found on Flipp (sourceType \"flipp\"), otherwise the store product-page URL (sourceType \"website\"). Keyed by item name + section in its own table, so sheet refreshes never wipe it and an item listed in two sections (Out of Stock + Membership Alternatives) keeps a separate source per row: pass the section the priced row sits in (any known spelling — it's stored under the canonical title). When section is omitted the source is stored section-less and applies to the item in any section (legacy behaviour). The grocery scan jobs call this when they write a price to the Shopping List; only record a URL that was actually opened and verified — never guess one.",
+      "Records (or replaces) where a Shopping List item's price was found: the exact URL the price was verified on — the Flipp flyer/item URL when the sale was found on Flipp (sourceType \"flipp\"), otherwise the store product-page URL (sourceType \"website\"). Keyed by item name + section in its own table, so list rewrites never wipe it and an item listed in two sections (Out of Stock + Membership Alternatives) keeps a separate source per row: pass the section the priced row sits in (any known spelling — it's stored under the canonical title). When section is omitted the source is stored section-less and applies to the item in any section (legacy behaviour). The grocery scan jobs call this when they write a price to the Shopping List; only record a URL that was actually opened and verified — never guess one.",
     request: z.object({
       item: z.string().min(1),
       section: z.string().max(120).nullable().optional(),
@@ -6161,6 +14172,7 @@ export const Actions = {
     response: z.object({ ok: z.literal(true) }),
     handler: async (ctx, args): Promise<{ ok: true }> => {
       const db = ctx.db<typeof schema>();
+      const { timeZone } = await loadAccountSettings(ctx);
       const item = args.item.trim();
       const section = args.section?.trim()
         ? canonicalSectionTitle(args.section)
@@ -6174,7 +14186,7 @@ export const Actions = {
           url: args.url,
           sourceType: args.sourceType,
           store: args.store?.trim() ? args.store.trim() : null,
-          updatedDate: todayKeyToronto(),
+          updatedDate: todayKeyToronto(timeZone),
           updatedAt: now,
         })
         .onConflictDoUpdate({
@@ -6183,7 +14195,7 @@ export const Actions = {
             url: args.url,
             sourceType: args.sourceType,
             store: args.store?.trim() ? args.store.trim() : null,
-            updatedDate: todayKeyToronto(),
+            updatedDate: todayKeyToronto(timeZone),
             updatedAt: now,
           },
         });
@@ -6238,9 +14250,84 @@ export const Actions = {
     },
   }),
 
+  getSaleSearchSettings: defineAction({
+    description:
+      "Returns the Shopping List sale search's area settings — the household's inputted home address and chosen search radius (HIT Settings; both null until set) — plus every store's persisted flyer status for the settings list: found (with where the flyer was found — Flipp or the store's own website — and its URL), not found yet, provisionally flyerless (a first full Flipp + website search found no flyer; the user was notified in the alerts feed), or confirmed flyerless (7 more consecutive no-flyer searches after the provisional one), each with its consecutive no-flyer count and when it was last checked.",
+    request: z.object({}),
+    response: z.object({
+      homeAddress: z.string().nullable(),
+      radiusKm: z.number().nullable(),
+      stores: z.array(
+        z.object({
+          store: z.string(),
+          status: z.enum([
+            "found",
+            "not_found",
+            "provisional_flyerless",
+            "confirmed_flyerless",
+          ]),
+          flyerSource: z.enum(["flipp", "website"]).nullable(),
+          flyerUrl: z.string().nullable(),
+          missCount: z.number(),
+          lastCheckedAt: z.string().nullable(),
+        }),
+      ),
+    }),
+    handler: async (ctx) => {
+      const db = ctx.db<typeof schema>();
+      const [settingsRows, storeRows] = await Promise.all([
+        db.select().from(schema.saleSearchSettings),
+        db.select().from(schema.storeFlyerStatus),
+      ]);
+      const settings = settingsRows[0];
+      return {
+        homeAddress: settings?.homeAddress ?? null,
+        radiusKm: settings?.radiusKm ?? null,
+        stores: storeRows
+          .map((r) => ({
+            store: r.store,
+            status: r.status,
+            flyerSource: r.flyerSource ?? null,
+            flyerUrl: r.flyerUrl,
+            missCount: r.missCount,
+            lastCheckedAt: r.lastCheckedAt
+              ? r.lastCheckedAt.toISOString()
+              : null,
+          }))
+          .sort((a, b) => a.store.localeCompare(b.store)),
+      };
+    },
+  }),
+
+  saveSaleSearchSettings: defineAction({
+    description:
+      "Saves the sale search area from HIT Settings: the household's home address (an empty address clears it) and chosen search radius in kilometres (null clears it), upserting the single settings row. Every later sale search — the daily morning run and a manual Refresh press alike — builds its store list from the stores near this address within this radius. Nothing else is touched.",
+    request: z.object({
+      homeAddress: z.string().trim().max(300),
+      radiusKm: z.number().int().min(1).max(100).nullable(),
+    }),
+    response: saleSearchSettingsSavedResponse,
+    handler: async (
+      ctx,
+      args,
+    ): Promise<z.infer<typeof saleSearchSettingsSavedResponse>> => {
+      const db = ctx.db<typeof schema>();
+      const homeAddress = args.homeAddress ? args.homeAddress : null;
+      await db
+        .insert(schema.saleSearchSettings)
+        .values({ id: 1, homeAddress, radiusKm: args.radiusKm })
+        .onConflictDoUpdate({
+          target: schema.saleSearchSettings.id,
+          set: { homeAddress, radiusKm: args.radiusKm },
+        });
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
   refreshList: defineAction({
     description:
-      "Starts a background refresh that re-reads the Shopping List tab of the household Google Sheet and saves the current rows into this app.",
+      "Starts the Shopping List's on-demand sale search (the tab's Refresh button, pressed between the recurring scheduled updates; the daily scheduled refresh calls this same action): records the run as 'running' and starts a background agent task that runs Derek's sale-search procedure — it takes the household's inputted address and chosen radius (getSaleSearchSettings), builds the list of nearby stores (the household's chains, the list's own stores, and every flyer-tracked store), checks each store's current flyer on Flipp first and then on the store's own website, cross-references the found flyers against the Shopping List (Low Stock on Sale Now included) for current prices and sale status, and reports back through saveSaleSearchResults, which is what completes the run, advances the Updated stamp, and updates each store's flyer status. No Google Sheet read is involved, so the refresh no longer depends on the sheet pipeline landing. If a search is already running and not yet stale, refuses with that reason; if the task cannot be started, the run is recorded failed with the reason so the tab shows it.",
     request: z.object({}),
     response: z.object({
       started: z.boolean(),
@@ -6254,41 +14341,931 @@ export const Actions = {
       taskId: string | null;
       error: string | null;
     }> => {
-      if (!SPREADSHEET_ID) {
+      const db = ctx.db<typeof schema>();
+      const existing = await db.select().from(schema.listSaleSearch);
+      const current = existing[0];
+      if (
+        current &&
+        current.status === "running" &&
+        current.startedAt &&
+        !isStuckPending(current.startedAt)
+      ) {
         return {
           started: false,
           taskId: null,
           error:
-            "No household sheet is configured — set SPREADSHEET_ID in server/src/actions.ts to your sheet's ID first.",
+            "A sale search is already running — give it a moment to finish, then refresh again.",
         };
       }
+      const startedAt = new Date();
+      await db
+        .insert(schema.listSaleSearch)
+        .values({
+          id: 1,
+          status: "running",
+          startedAt,
+          finishedAt: null,
+          error: null,
+          searchedCount: null,
+          updatedCount: null,
+        })
+        .onConflictDoUpdate({
+          target: schema.listSaleSearch.id,
+          set: {
+            status: "running",
+            startedAt,
+            finishedAt: null,
+            error: null,
+            searchedCount: null,
+            updatedCount: null,
+          },
+        });
+      // Sale search area + flyer tracking (Derek, 2026-11-22):
+      // every sale search — this manual Refresh and the daily
+      // morning run alike, since both start here — is anchored
+      // on the household's inputted address and chosen radius
+      // (HIT Settings), and every store it checks carries a
+      // persisted flyer status. A provisionally flyerless store
+      // is only confirmed after 7 MORE no-flyer searches, so
+      // tracked stores stay on the check list even when nothing
+      // on the Shopping List points at them right now; the task
+      // is told where each tracked store stands.
+      const { areaLine, trackedLine } = await saleSearchContextLines(ctx);
       const result = await ctx.agent.spawnTask(
         [
-          "Refresh the Shopping List app's cached data from Google Sheets.",
+          "Run a sale search for the Shopping List (started by the Refresh button between the recurring scheduled updates, or by the daily scheduled refresh — the same procedure governs both). Do NOT read any Google Sheet in this task: the list as the app shows it is the starting point, and this search is what updates its prices.",
           "",
-          `1. Confirm Google Sheets is connected: run \`/opt/hatch/bin/hatch_gws_cli sheets status\`. If it is not connected, stop and report that.`,
-          `2. Read the Shopping List tab of the household spreadsheet (spreadsheetId ${SPREADSHEET_ID}): run \`/opt/hatch/bin/hatch_gws_cli sheets spreadsheets values get --params '{"spreadsheetId":"${SPREADSHEET_ID}","range":"Shopping List!A1:Z80"}'\`.`,
-          "3. Parse the values grid with these rules:",
-          "   - Row 1 is the title (ignore). Row 2 is the updated stamp, e.g. \"Updated Nov 12, 2026\" — pass it verbatim as updatedStamp (null if absent).",
-          "   - A row with a single non-empty cell whose text is one of \"Out of Stock\", \"Low Stock on Sale Now\", \"Membership Alternatives\" (older sheets may say \"Membership alternatives\", \"0 Stock\", \"FFS (Frequent Flyer Alternatives)\", \"FFS\", or \"Costco Alt.\") starts a new section; following rows belong to it. Pass the section name through verbatim.",
-          "   - A row whose first cell is \"Item\" is a column header (columns: Item, Stock, Usual Store, Best Price, Buy At, End of Sale, Exact Product) — skip it.",
-          "   - Blank rows are separators — skip them.",
-          "   - Every other row is an item in the current section: item = col A, stock = col B parsed as an integer, usualStore = col C, bestPrice = col D (null when empty — never invent a price), buyAt = col E (null when empty), endOfSale = col F (null when empty), exactProduct = col G (null when empty).",
-          "4. Call the saveList action exactly once with { updatedStamp, items } containing every parsed item in sheet order.",
-          "Do not edit the spreadsheet. Do not add, drop, or reorder items.",
+          `THE SEARCH AREA: ${areaLine}`,
+          `FLYER TRACKING: ${trackedLine}`,
+          "",
+          "1. Build the list of stores to check: the stores close to the household's address within the chosen radius — the stores the household shops at (Walmart (walmart.ca), Real Canadian Superstore, Metro, No Frills, Food Basics, Costco (costco.ca), Canadian Tire, Giant Tiger, FreshCo, and Shoppers Drug Mart), the stores named on the Shopping List itself (its items' buy-at and usual stores), and every tracked store named above, whether or not anything on the list points at it today.",
+          "2. Call the getList action to read the Shopping List exactly as the app shows it now: every item in every section (Out of Stock, Low Stock on Sale Now, Membership Alternatives, and any other section present), with its usual store, current price, buy-at store, sale end and exact product. Those items — the Low Stock on Sale Now items included — are what you price. (Items getList withholds for having a price but no recorded source don't appear; that's expected — you can't see them, so skip them.)",
+          "3. For EACH store on the check list, look for the store's current flyer: search Flipp first for that store's flyers near the household's address. If Flipp does not have that store, search the internet for the store's own website and look for a flyer there. If there is still no flyer, that store's flyer outcome for this search is \"none\" — report it exactly that way; the app deems the store provisionally flyerless and notifies the user on the first no-flyer search, and confirms it flyerless only after 7 more no-flyer searches, so never declare a store flyerless yourself and never skip re-checking one.",
+          "4. Cross-reference every flyer you found against the items on the list: for each item, search the found flyers AND the wider internet (the store's own website and other retailer pages) for the item's current price and sale status. Use the item's exact product when one is recorded; otherwise the item itself — same brand and size, never a substitute. If the item's usual store is Costco, only a Costco price counts — never price a Costco item at another store.",
+          "5. Base every price on a page you actually opened and verified — never a search snippet alone, and never guess a price, a sale end, a flyer, or a URL. For each item you searched, report one result:",
+          "   - bestPrice: the verified current price, written like \"$3.97\" — when the page states a savings amount for a sale price, include it in the app's format: \"$3.97 (Save $1.00)\". If the item is on sale, report the sale price; if it is not on sale but you verified its current regular price, report that instead (endOfSale null).",
+          "   - buyAt: the store selling at that price. endOfSale: the sale end exactly as the flyer or page states it (null for a regular price or when none is stated). exactProduct: the exact product name / size the price is for.",
+          "   - sourceUrl / sourceType / sourceStore: the exact page you verified the price on — the Flipp flyer/item URL (sourceType \"flipp\") or the store product-page URL (sourceType \"website\") — and that store's name as sourceStore. A price reported WITHOUT a verified source page is rejected by the app (no source, no sale), so if you cannot open and verify the page, do not report the price.",
+          "   - If you checked an item and could not verify any current price for it, report bestPrice null and null source fields: the app clears its old price rather than keep a stale one.",
+          "6. Call the saveSaleSearchResults action exactly once with { searchedCount: <how many items you searched>, results: [ one entry per item you searched, with item and section copied exactly as getList returned them ], storeFlyerResults: [ one entry per store you checked: { store: <the store's name>, outcome: \"flipp\" if you found its flyer on Flipp, \"website\" if you found its flyer on the store's own website, \"none\" if a full Flipp + website check found no flyer, flyerUrl: <the flyer page URL when found, otherwise null> } ] }.",
+          "7. If the search cannot be carried out at all (for example Flipp and the store sites are unreachable), still call saveSaleSearchResults exactly once, with { searchedCount: 0, results: [], error: \"<the real reason, in plain words>\" }, so the app shows the user what went wrong instead of a silent timeout.",
+          "Do not edit any spreadsheet. Do not invent prices, sale dates, flyers, or URLs.",
         ].join("\n"),
-        { expectsAction: "saveList", dedupeKey: "shopping-list-refresh" },
+        {
+          expectsAction: "saveSaleSearchResults",
+          dedupeKey: "shopping-list-sale-search",
+        },
       );
       if (!result.ok) {
+        await db
+          .update(schema.listSaleSearch)
+          .set({
+            status: "failed",
+            finishedAt: new Date(),
+            error: `The sale search couldn't be started: ${result.error}`,
+          })
+          .where(eq(schema.listSaleSearch.id, 1));
         return { started: false, taskId: null, error: result.error };
       }
+      ctx.invalidateQueries();
       return { started: true, taskId: result.taskId, error: null };
+    },
+  }),
+
+  saveSaleSearchResults: defineAction({
+    description:
+      "The hand-back for the Shopping List's on-demand sale search (started by refreshList): the search task calls this exactly once with one result per item it searched. With error set, the run is recorded failed with that reason and nothing else changes. Otherwise each result is applied IN PLACE to the item's cached Shopping List row — the row set, sections, stock counts, check-off / Purchased state and the pending stock adjustments are never touched (stock shown on the list comes from the HIT inventory, not these rows). A result whose price parses AND carries a verified source (sourceUrl + sourceType) updates the row's price, savings note, buy-at store, sale end and exact product, records the source (the setItemSource upsert, keyed by item + canonical section), and appends a price observation like saveList does. A priced result with NO verified source is rejected — the row keeps its old values and the item is named in unsourcedItems. A result with bestPrice null (searched, no current price verified) clears the row's price fields so a stale sale doesn't linger. Matching is by item + section as getList displays them: because getList re-derives a row's section from its effective stock, a result reported under a stock-state section ('Out of Stock' / 'Low Stock on Sale Now') also matches the item's single stored stock-state row under the other title, and its source is recorded under both sections so the row reads it either way. Items the search names that aren't cached rows are skipped and named in unknownItems. Finishing stamps list_meta with the current date/time as the Updated stamp and marks the run done with the searched / updated counts. The hand-back also carries one flyer outcome per store checked (storeFlyerResults): a found flyer (Flipp or the store's website) resets that store's persisted flyer status to found with its miss count cleared; a 'none' outcome (a full Flipp + website check, no flyer) advances the store's consecutive miss count in the same batch — the first miss marks it provisionally flyerless and writes the user a notification in the alerts feed, and only the 8th consecutive miss (the provisional search plus 7 more) confirms it flyerless. An error hand-back applies no flyer outcomes — a search that never ran proves nothing about any store's flyer. PRUNE ON REFRESH (Derek, 2026-11-23): a successful hand-back also prunes the list — a cached stock-state row whose reason for being listed is gone — filed under Out of Stock with its stock back above zero, or at/above its par while pars are on, and never while still below its par — is DELETED, with its stock-state check-off rows, instead of being re-priced in place, and any result reported for it in this same hand-back is skipped (the Coconut Milk case: stock back at 7 while its old row kept being refreshed in Low Stock on Sale Now). Items with any live check-off in a stock-state section are never pruned — a struck-off row awaiting its Purchased confirmation and a purchased row awaiting its Remove keep their flow — and Membership Alternatives rows are never pruned (a where-else-to-buy axis, not a stock state). Pruned item names come back in prunedItems. The item rejoins the list the usual ways if it runs low again: flagged, below par, or a list rewrite.",
+    request: z.object({
+      searchedCount: z.number().int().min(0).max(500),
+      error: z.string().trim().min(1).max(1000).nullable().optional(),
+      results: z
+        .array(
+          z.object({
+            item: z.string().trim().min(1).max(200),
+            section: z.string().trim().min(1).max(120),
+            bestPrice: z.string().trim().max(120).nullable(),
+            buyAt: z.string().trim().max(120).nullable(),
+            endOfSale: z.string().trim().max(120).nullable(),
+            exactProduct: z.string().trim().max(300).nullable(),
+            sourceUrl: z
+              .string()
+              .url()
+              .refine((u) => /^https?:\/\//i.test(u), {
+                message: "Source URL must be http(s)",
+              })
+              .nullable(),
+            sourceType: z.enum(["flipp", "website"]).nullable(),
+            sourceStore: z.string().trim().max(120).nullable(),
+          }),
+        )
+        .max(500),
+      // Per-store flyer outcomes (Derek's sale-search
+      // procedure): one entry per store the search checked —
+      // "flipp" / "website" when its current flyer was found
+      // there (flyerUrl the flyer page), "none" when a full
+      // Flipp + website check found no flyer. Applied to the
+      // persisted store_flyer_status in the same batch as the
+      // price results (see the handler). Optional so a
+      // hand-back that predates flyer tracking still applies.
+      storeFlyerResults: z
+        .array(
+          z.object({
+            store: z.string().trim().min(1).max(120),
+            outcome: z.enum(["flipp", "website", "none"]),
+            flyerUrl: z
+              .string()
+              .url()
+              .refine((u) => /^https?:\/\//i.test(u), {
+                message: "Flyer URL must be http(s)",
+              })
+              .nullable(),
+          }),
+        )
+        .max(100)
+        .optional(),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      updated: z.number(),
+      unsourcedItems: z.array(z.string()),
+      unknownItems: z.array(z.string()),
+      prunedItems: z.array(z.string()),
+      // Stores this hand-back marked provisionally flyerless
+      // (their first no-flyer search) — each also got an
+      // alerts-feed notification in the same batch.
+      flyerlessNotified: z.array(z.string()),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: true;
+      updated: number;
+      unsourcedItems: string[];
+      unknownItems: string[];
+      prunedItems: string[];
+      flyerlessNotified: string[];
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const now = new Date();
+      if (args.error) {
+        await db
+          .insert(schema.listSaleSearch)
+          .values({
+            id: 1,
+            status: "failed",
+            startedAt: now,
+            finishedAt: now,
+            error: args.error,
+            searchedCount: args.searchedCount,
+            updatedCount: 0,
+          })
+          .onConflictDoUpdate({
+            target: schema.listSaleSearch.id,
+            set: {
+              status: "failed",
+              finishedAt: now,
+              error: args.error,
+              searchedCount: args.searchedCount,
+              updatedCount: 0,
+            },
+          });
+        ctx.invalidateQueries();
+        return {
+          ok: true,
+          updated: 0,
+          unsourcedItems: [],
+          unknownItems: [],
+          prunedItems: [],
+          flyerlessNotified: [],
+        };
+      }
+      const { timeZone } = await loadAccountSettings(ctx);
+      const rows = await db.select().from(schema.listItems);
+      const rowByKey = new Map<string, (typeof rows)[number]>();
+      const stockStateRowsByName = new Map<
+        string,
+        (typeof rows)[number][]
+      >();
+      for (const r of rows) {
+        const nameKey = r.item.trim().toLowerCase();
+        rowByKey.set(
+          `${canonicalSectionTitle(r.section).toLowerCase()}|${nameKey}`,
+          r,
+        );
+        // getList re-derives an inventory-held row's section
+        // from its effective stock (a row stored under "Out of
+        // Stock" displays under "Low Stock on Sale Now" once
+        // its stock is above zero, and back), so the search —
+        // which reads getList — reports the DISPLAYED section,
+        // not necessarily the stored one. Index the stock-state
+        // rows by name so such a result still finds its row.
+        const storedSection = canonicalSectionTitle(r.section);
+        if (
+          storedSection === "Out of Stock" ||
+          storedSection === "Low Stock on Sale Now"
+        ) {
+          const list = stockStateRowsByName.get(nameKey) ?? [];
+          list.push(r);
+          stockStateRowsByName.set(nameKey, list);
+        }
+      }
+      // Prune on refresh (Derek, 2026-11-23; see the action
+      // description): stock-state rows whose inventory stock
+      // has recovered leave the list in this hand-back instead
+      // of being re-priced. Computed before the results loop so
+      // a pruned row's own result is skipped, and applied as
+      // deletes in the same batch as everything else.
+      const { effective: pruneStock } = await loadStockMaps(ctx);
+      const [pruneParSettings, pruneParRows, pruneCheckedRows] =
+        await Promise.all([
+          db.select().from(schema.hitParSettings),
+          db.select().from(schema.hitItemPars),
+          db.select().from(schema.checkedItems),
+        ]);
+      const pruneParsOn = (pruneParSettings[0]?.enabled ?? 0) === 1;
+      const pruneParByKey = new Map(
+        pruneParRows.map((r) => [r.item.trim().toLowerCase(), r.par]),
+      );
+      const checkedStockNames = new Set<string>();
+      for (const c of pruneCheckedRows) {
+        if (c.checked !== 1) continue;
+        const sec = canonicalSectionTitle(c.itemKey.split("::")[0] ?? "");
+        if (sec === "Out of Stock" || sec === "Low Stock on Sale Now")
+          checkedStockNames.add(
+            itemNameOfKey(c.itemKey).trim().toLowerCase(),
+          );
+      }
+      const prunedRowIds = new Set<number>();
+      const prunedItems: string[] = [];
+      for (const r of rows) {
+        const storedSection = canonicalSectionTitle(r.section);
+        if (
+          storedSection !== "Out of Stock" &&
+          storedSection !== "Low Stock on Sale Now"
+        )
+          continue;
+        const nameKey = r.item.trim().toLowerCase();
+        if (checkedStockNames.has(nameKey)) continue;
+        const stock = pruneStock.get(nameKey);
+        if (stock == null || stock <= 0) continue;
+        const par = pruneParByKey.get(nameKey);
+        // Still below its par (pars on): still needs buying —
+        // never pruned, wherever the row is filed.
+        if (pruneParsOn && par != null && stock < par) continue;
+        // The row's reason for being listed must be gone: it
+        // was filed as Out of Stock and the item is back in
+        // stock, or its stock has reached its par. A Low Stock
+        // row with no par recovery to judge by stays — that
+        // section is the in-stock-on-sale shelf, and its rows
+        // keep being re-priced as before.
+        const reachedPar = pruneParsOn && par != null && stock >= par;
+        if (storedSection !== "Out of Stock" && !reachedPar)
+          continue;
+        prunedRowIds.add(r.id);
+        if (!prunedItems.some((n) => n.toLowerCase() === nameKey))
+          prunedItems.push(r.item);
+      }
+      const existingObs = await db.select().from(schema.priceObservations);
+      const seenObs = new Set(
+        existingObs.map(
+          (o) => `${o.item.trim().toLowerCase()}|${o.date}|${o.priceCents}`,
+        ),
+      );
+      const today = todayKeyToronto(timeZone);
+      const statements: BatchItem<"sqlite">[] = [];
+      let updated = 0;
+      const unsourcedItems: string[] = [];
+      const unknownItems: string[] = [];
+      for (const res of args.results) {
+        const section = canonicalSectionTitle(res.section);
+        const nameKey = res.item.trim().toLowerCase();
+        let row = rowByKey.get(`${section.toLowerCase()}|${nameKey}`);
+        if (
+          !row &&
+          (section === "Out of Stock" ||
+            section === "Low Stock on Sale Now")
+        ) {
+          // Displayed-vs-stored section (see the index above):
+          // the item's single stock-state row is the match.
+          const candidates = stockStateRowsByName.get(nameKey) ?? [];
+          if (candidates.length === 1) row = candidates[0];
+        }
+        if (!row) {
+          unknownItems.push(res.item);
+          continue;
+        }
+        // Pruned above: the row is leaving the list in this
+        // hand-back, so its result is not applied.
+        if (prunedRowIds.has(row.id)) continue;
+        const { priceCents, savingsNote } = parsePrice(res.bestPrice);
+        if (res.bestPrice != null && priceCents == null) {
+          // A price string the app can't read as a price: not a
+          // verified finding — leave the row exactly as it was.
+          unsourcedItems.push(res.item);
+          continue;
+        }
+        if (priceCents != null && (!res.sourceUrl || !res.sourceType)) {
+          // No source, no sale (Derek, 2026-11-22): a priced
+          // finding without its verified page is rejected, so
+          // the row never carries a price nothing stands behind.
+          unsourcedItems.push(res.item);
+          continue;
+        }
+        if (priceCents == null) {
+          // Searched, no current price verified: clear the stale
+          // price fields (price, savings, buy-at, sale end). The
+          // row itself, its section and its check-off state stay.
+          if (
+            row.bestPriceRaw != null ||
+            row.priceCents != null ||
+            row.buyAt != null ||
+            row.endOfSale != null
+          ) {
+            statements.push(
+              db
+                .update(schema.listItems)
+                .set({
+                  bestPriceRaw: null,
+                  priceCents: null,
+                  savingsNote: null,
+                  buyAt: null,
+                  endOfSale: null,
+                  exactProduct: res.exactProduct ?? row.exactProduct,
+                })
+                .where(eq(schema.listItems.id, row.id)),
+            );
+            updated++;
+          }
+          continue;
+        }
+        const sourceUrl = res.sourceUrl as string;
+        const sourceType = res.sourceType as "flipp" | "website";
+        const buyAt = res.buyAt ?? row.buyAt;
+        statements.push(
+          db
+            .update(schema.listItems)
+            .set({
+              bestPriceRaw: res.bestPrice,
+              priceCents,
+              savingsNote,
+              buyAt,
+              endOfSale: res.endOfSale,
+              exactProduct: res.exactProduct ?? row.exactProduct,
+            })
+            .where(eq(schema.listItems.id, row.id)),
+        );
+        // Record the source under the row's STORED section
+        // (getList's primary lookup) and, when the search
+        // reported the row under its displayed section instead,
+        // under that section too — the same row reads its
+        // source under either key as its stock moves it
+        // between the stock-state sections.
+        const sourceSections = new Set<string>([
+          canonicalSectionTitle(row.section),
+        ]);
+        if (section !== canonicalSectionTitle(row.section))
+          sourceSections.add(section);
+        for (const sourceSection of sourceSections) {
+          statements.push(
+            db
+              .insert(schema.itemSources)
+              .values({
+                item: row.item,
+                section: sourceSection,
+                url: sourceUrl,
+                sourceType,
+                store: res.sourceStore ?? buyAt,
+                updatedDate: today,
+                updatedAt: now,
+              })
+              .onConflictDoUpdate({
+                target: [
+                  schema.itemSources.item,
+                  schema.itemSources.section,
+                ],
+                set: {
+                  url: sourceUrl,
+                  sourceType,
+                  store: res.sourceStore ?? buyAt,
+                  updatedDate: today,
+                  updatedAt: now,
+                },
+              }),
+          );
+        }
+        const obsKey = `${row.item.trim().toLowerCase()}|${today}|${priceCents}`;
+        if (!seenObs.has(obsKey)) {
+          seenObs.add(obsKey);
+          statements.push(
+            db.insert(schema.priceObservations).values({
+              item: row.item,
+              priceCents,
+              store: buyAt,
+              date: today,
+            }),
+          );
+        }
+        updated++;
+      }
+      // Flyer tracking (Derek, 2026-11-22): apply this search's
+      // per-store flyer outcomes to the persisted statuses, in
+      // the same batch as the price results, so a search's
+      // prices and its flyer findings always land together.
+      // The rules themselves live in
+      // buildFlyerOutcomeStatements, shared with the quick
+      // out-of-stock scan's hand-back.
+      const flyerlessNotified: string[] = [];
+      if (args.storeFlyerResults && args.storeFlyerResults.length > 0) {
+        const flyerApplied = await buildFlyerOutcomeStatements(
+          ctx,
+          args.storeFlyerResults,
+          now,
+        );
+        statements.push(...flyerApplied.statements);
+        flyerlessNotified.push(...flyerApplied.flyerlessNotified);
+      }
+      if (prunedRowIds.size > 0) {
+        for (const r of rows) {
+          if (!prunedRowIds.has(r.id)) continue;
+          statements.push(
+            db
+              .delete(schema.listItems)
+              .where(eq(schema.listItems.id, r.id)),
+          );
+        }
+        const prunedNameKeys = new Set(
+          prunedItems.map((n) => n.toLowerCase()),
+        );
+        for (const c of pruneCheckedRows) {
+          const sec = canonicalSectionTitle(
+            c.itemKey.split("::")[0] ?? "",
+          );
+          if (sec !== "Out of Stock" && sec !== "Low Stock on Sale Now")
+            continue;
+          if (
+            !prunedNameKeys.has(
+              itemNameOfKey(c.itemKey).trim().toLowerCase(),
+            )
+          )
+            continue;
+          statements.push(
+            db
+              .delete(schema.checkedItems)
+              .where(eq(schema.checkedItems.itemKey, c.itemKey)),
+          );
+        }
+      }
+      statements.push(
+        db
+          .insert(schema.listMeta)
+          .values({
+            id: 1,
+            updatedStamp: saleSearchStamp(now, timeZone),
+            refreshedAt: now,
+          })
+          .onConflictDoUpdate({
+            target: schema.listMeta.id,
+            set: {
+              updatedStamp: saleSearchStamp(now, timeZone),
+              refreshedAt: now,
+            },
+          }),
+        db
+          .insert(schema.listSaleSearch)
+          .values({
+            id: 1,
+            status: "done",
+            startedAt: now,
+            finishedAt: now,
+            error: null,
+            searchedCount: args.searchedCount,
+            updatedCount: updated,
+          })
+          .onConflictDoUpdate({
+            target: schema.listSaleSearch.id,
+            set: {
+              status: "done",
+              finishedAt: now,
+              error: null,
+              searchedCount: args.searchedCount,
+              updatedCount: updated,
+            },
+          }),
+      );
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      ctx.invalidateQueries();
+      return { ok: true, updated, unsourcedItems, unknownItems, prunedItems, flyerlessNotified };
+    },
+  }),
+
+  scanOutOfStockItem: defineAction({
+    description:
+      "Asks for one out-of-stock item's quick flyer scan (Derek, 2026-11-28): the Shopping List tab calls this for an Out of Stock row carrying no scan state — an item that was already at zero before the scan existed, or whose run-out the automatic trigger didn't see. The transition to zero starts the scan on its own (recordStockChange calls startOutOfStockScan), so this is only the catch-up: it starts the scan unless one is already running or already done for the item's current out-of-stock episode (a failed scan may be retried). An item that isn't in the inventory, or isn't at zero, starts nothing.",
+    request: z.object({ item: z.string().min(1).max(120) }),
+    response: z.object({
+      started: z.boolean(),
+      alreadyScanned: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      started: boolean;
+      alreadyScanned: boolean;
+      error: string | null;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const nameKey = args.item.trim().toLowerCase();
+      const [hitRows, addedRows] = await Promise.all([
+        db.select().from(schema.hitItems),
+        db.select().from(schema.hitAddedItems),
+      ]);
+      const row =
+        hitRows.find((r) => r.item.trim().toLowerCase() === nameKey) ??
+        addedRows.find((r) => r.item.trim().toLowerCase() === nameKey);
+      if (!row) {
+        return {
+          started: false,
+          alreadyScanned: false,
+          error: "That item isn't in the inventory, so there's nothing to scan.",
+        };
+      }
+      if (row.stock > 0) {
+        return { started: false, alreadyScanned: false, error: null };
+      }
+      const res = await startOutOfStockScan(
+        ctx,
+        row.item,
+        row.store ?? "",
+        false,
+      );
+      return {
+        started: res.started,
+        alreadyScanned: res.already,
+        error: res.error,
+      };
+    },
+  }),
+
+  saveOutOfStockScan: defineAction({
+    description:
+      "The hand-back for one item's quick flyer scan (started by recordStockChange when the item's count hit zero, or by scanOutOfStockItem): the scan task calls this exactly once for its one item. With error set, the item's scan is recorded failed with that reason and nothing else changes. Otherwise the scan is marked done and the findings are applied like the full sale search applies its own (saveSaleSearchResults): a price that parses AND carries a verified source (sourceUrl + sourceType) updates the item's stock-state Shopping List row in place — or creates its Out of Stock row when the item only rides on the list as getList's zero-stock append, which has no stored row — records the source under both stock-state sections (the row reads it under either key as its stock moves), and appends a price observation; a priced finding with NO verified source is rejected and the row keeps its old values; a null bestPrice (searched, no current price verified) clears a stored row's stale price fields. ALTERNATIVE: only when the item's usual store is a membership store (Costco / Amazon — recomputed here from the inventory, never taken from the task) and the scan reports an alternative with a parseable price and a verified source, the alternative is filed under Membership Alternatives — the item's existing row there updated in place, or a new one created — with its source recorded under that section and a price observation appended; an alternative reported for a non-membership item, or without a source, is ignored, and no alternative reported leaves any existing Membership Alternatives row untouched. The hand-back also carries one flyer outcome per store checked (storeFlyerResults), applied to the persisted flyer statuses by the same rules as the full search (buildFlyerOutcomeStatements); an error hand-back applies no flyer outcomes — a scan that never ran proves nothing about any store's flyer.",
+    request: z.object({
+      item: z.string().trim().min(1).max(200),
+      error: z.string().trim().min(1).max(1000).nullable().optional(),
+      bestPrice: z.string().trim().max(120).nullable().default(null),
+      buyAt: z.string().trim().max(120).nullable().default(null),
+      endOfSale: z.string().trim().max(120).nullable().default(null),
+      exactProduct: z.string().trim().max(300).nullable().default(null),
+      sourceUrl: z
+        .string()
+        .url()
+        .refine((u) => /^https?:\/\//i.test(u), {
+          message: "Source URL must be http(s)",
+        })
+        .nullable()
+        .default(null),
+      sourceType: z.enum(["flipp", "website"]).nullable().default(null),
+      sourceStore: z.string().trim().max(120).nullable().default(null),
+      alternative: z
+        .object({
+          bestPrice: z.string().trim().min(1).max(120),
+          buyAt: z.string().trim().max(120).nullable().default(null),
+          endOfSale: z.string().trim().max(120).nullable().default(null),
+          exactProduct: z.string().trim().max(300).nullable().default(null),
+          sourceUrl: z
+            .string()
+            .url()
+            .refine((u) => /^https?:\/\//i.test(u), {
+              message: "Source URL must be http(s)",
+            })
+            .nullable()
+            .default(null),
+          sourceType: z.enum(["flipp", "website"]).nullable().default(null),
+          sourceStore: z.string().trim().max(120).nullable().default(null),
+        })
+        .nullable()
+        .default(null),
+      // Per-store flyer outcomes, exactly as the full sale
+      // search reports them (see saveSaleSearchResults).
+      storeFlyerResults: z
+        .array(
+          z.object({
+            store: z.string().trim().min(1).max(120),
+            outcome: z.enum(["flipp", "website", "none"]),
+            flyerUrl: z
+              .string()
+              .url()
+              .refine((u) => /^https?:\/\//i.test(u), {
+                message: "Flyer URL must be http(s)",
+              })
+              .nullable(),
+          }),
+        )
+        .max(100)
+        .optional(),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      pricedItem: z.boolean(),
+      savedAlternative: z.boolean(),
+      flyerlessNotified: z.array(z.string()),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: true;
+      pricedItem: boolean;
+      savedAlternative: boolean;
+      flyerlessNotified: string[];
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const now = new Date();
+      const nameKey = args.item.trim().toLowerCase();
+      const [hitRows, addedRows, scanRows] = await Promise.all([
+        db.select().from(schema.hitItems),
+        db.select().from(schema.hitAddedItems),
+        db.select().from(schema.outOfStockScans),
+      ]);
+      const invRow =
+        hitRows.find((r) => r.item.trim().toLowerCase() === nameKey) ??
+        addedRows.find((r) => r.item.trim().toLowerCase() === nameKey);
+      const scanRow = scanRows.find(
+        (r) => r.item.trim().toLowerCase() === nameKey,
+      );
+      const canonicalItem = invRow?.item ?? scanRow?.item ?? args.item;
+      const membershipStore =
+        membershipStoreOf(invRow?.store) ??
+        scanRow?.membershipStore ??
+        null;
+      if (args.error) {
+        await db
+          .insert(schema.outOfStockScans)
+          .values({
+            item: canonicalItem,
+            status: "failed",
+            membershipStore,
+            startedAt: scanRow?.startedAt ?? now,
+            finishedAt: now,
+            error: args.error,
+          })
+          .onConflictDoUpdate({
+            target: schema.outOfStockScans.item,
+            set: { status: "failed", finishedAt: now, error: args.error },
+          });
+        ctx.invalidateQueries();
+        return {
+          ok: true,
+          pricedItem: false,
+          savedAlternative: false,
+          flyerlessNotified: [],
+        };
+      }
+      const { timeZone } = await loadAccountSettings(ctx);
+      const today = todayKeyToronto(timeZone);
+      const rows = await db.select().from(schema.listItems);
+      const stockStateRow = rows.find((r) => {
+        if (r.item.trim().toLowerCase() !== nameKey) return false;
+        const c = canonicalSectionTitle(r.section);
+        return c === "Out of Stock" || c === "Low Stock on Sale Now";
+      });
+      const membershipRow = rows.find(
+        (r) =>
+          r.item.trim().toLowerCase() === nameKey &&
+          canonicalSectionTitle(r.section) === "Membership Alternatives",
+      );
+      let nextSortOrder =
+        rows.reduce((m, r) => Math.max(m, r.sortOrder), -1) + 1;
+      const existingObs = await db.select().from(schema.priceObservations);
+      const seenObs = new Set(
+        existingObs.map(
+          (o) => `${o.item.trim().toLowerCase()}|${o.date}|${o.priceCents}`,
+        ),
+      );
+      const statements: BatchItem<"sqlite">[] = [];
+      const sourceStatement = (
+        section: string,
+        url: string,
+        type: "flipp" | "website",
+        store: string | null,
+      ) =>
+        db
+          .insert(schema.itemSources)
+          .values({
+            item: canonicalItem,
+            section,
+            url,
+            sourceType: type,
+            store,
+            updatedDate: today,
+            updatedAt: now,
+          })
+          .onConflictDoUpdate({
+            target: [schema.itemSources.item, schema.itemSources.section],
+            set: {
+              url,
+              sourceType: type,
+              store,
+              updatedDate: today,
+              updatedAt: now,
+            },
+          });
+      const observationStatement = (
+        priceCents: number,
+        store: string | null,
+      ) => {
+        const obsKey = `${nameKey}|${today}|${priceCents}`;
+        if (seenObs.has(obsKey)) return null;
+        seenObs.add(obsKey);
+        return db.insert(schema.priceObservations).values({
+          item: canonicalItem,
+          priceCents,
+          store,
+          date: today,
+        });
+      };
+      // The scan itself is done, whatever it found.
+      statements.push(
+        db
+          .insert(schema.outOfStockScans)
+          .values({
+            item: canonicalItem,
+            status: "done",
+            membershipStore,
+            startedAt: scanRow?.startedAt ?? now,
+            finishedAt: now,
+            error: null,
+          })
+          .onConflictDoUpdate({
+            target: schema.outOfStockScans.item,
+            set: { status: "done", finishedAt: now, error: null },
+          }),
+      );
+      // The item's own price — the full sale search's rules
+      // (see saveSaleSearchResults): no source, no sale; a
+      // null price clears a stored row's stale price fields.
+      let pricedItem = false;
+      {
+        const { priceCents, savingsNote } = parsePrice(args.bestPrice);
+        if (
+          priceCents != null &&
+          args.sourceUrl &&
+          args.sourceType &&
+          args.bestPrice != null
+        ) {
+          const sourceUrl = args.sourceUrl;
+          const sourceType = args.sourceType;
+          const buyAt = args.buyAt ?? stockStateRow?.buyAt ?? null;
+          if (stockStateRow) {
+            statements.push(
+              db
+                .update(schema.listItems)
+                .set({
+                  bestPriceRaw: args.bestPrice,
+                  priceCents,
+                  savingsNote,
+                  buyAt,
+                  endOfSale: args.endOfSale,
+                  exactProduct:
+                    args.exactProduct ?? stockStateRow.exactProduct,
+                })
+                .where(eq(schema.listItems.id, stockStateRow.id)),
+            );
+          } else {
+            statements.push(
+              db.insert(schema.listItems).values({
+                section: "Out of Stock",
+                item: canonicalItem,
+                stock: 0,
+                usualStore: invRow?.store ?? "",
+                bestPriceRaw: args.bestPrice,
+                priceCents,
+                savingsNote,
+                buyAt,
+                endOfSale: args.endOfSale,
+                exactProduct: args.exactProduct,
+                sortOrder: nextSortOrder++,
+              }),
+            );
+          }
+          // Recorded under both stock-state sections, like the
+          // full search records stored + displayed: the same
+          // row reads its source under either key as its stock
+          // moves it between them.
+          for (const section of ["Out of Stock", "Low Stock on Sale Now"])
+            statements.push(
+              sourceStatement(
+                section,
+                sourceUrl,
+                sourceType,
+                args.sourceStore ?? buyAt,
+              ),
+            );
+          const obs = observationStatement(priceCents, buyAt);
+          if (obs) statements.push(obs);
+          pricedItem = true;
+        } else if (
+          args.bestPrice == null &&
+          stockStateRow &&
+          (stockStateRow.bestPriceRaw != null ||
+            stockStateRow.priceCents != null ||
+            stockStateRow.buyAt != null ||
+            stockStateRow.endOfSale != null)
+        ) {
+          statements.push(
+            db
+              .update(schema.listItems)
+              .set({
+                bestPriceRaw: null,
+                priceCents: null,
+                savingsNote: null,
+                buyAt: null,
+                endOfSale: null,
+                exactProduct:
+                  args.exactProduct ?? stockStateRow.exactProduct,
+              })
+              .where(eq(schema.listItems.id, stockStateRow.id)),
+          );
+        }
+      }
+      // The membership alternative (see the action
+      // description): only for a membership-store item, only
+      // with a parseable price and a verified source.
+      let savedAlternative = false;
+      if (membershipStore && args.alternative) {
+        const alt = args.alternative;
+        const { priceCents, savingsNote } = parsePrice(alt.bestPrice);
+        if (priceCents != null && alt.sourceUrl && alt.sourceType) {
+          const buyAt = alt.buyAt ?? membershipRow?.buyAt ?? null;
+          if (membershipRow) {
+            statements.push(
+              db
+                .update(schema.listItems)
+                .set({
+                  bestPriceRaw: alt.bestPrice,
+                  priceCents,
+                  savingsNote,
+                  buyAt,
+                  endOfSale: alt.endOfSale,
+                  exactProduct: alt.exactProduct ?? membershipRow.exactProduct,
+                })
+                .where(eq(schema.listItems.id, membershipRow.id)),
+            );
+          } else {
+            statements.push(
+              db.insert(schema.listItems).values({
+                section: "Membership Alternatives",
+                item: canonicalItem,
+                stock: 0,
+                usualStore: invRow?.store ?? membershipStore,
+                bestPriceRaw: alt.bestPrice,
+                priceCents,
+                savingsNote,
+                buyAt,
+                endOfSale: alt.endOfSale,
+                exactProduct: alt.exactProduct,
+                sortOrder: nextSortOrder++,
+              }),
+            );
+          }
+          statements.push(
+            sourceStatement(
+              "Membership Alternatives",
+              alt.sourceUrl,
+              alt.sourceType,
+              alt.sourceStore ?? buyAt,
+            ),
+          );
+          const obs = observationStatement(priceCents, buyAt);
+          if (obs) statements.push(obs);
+          savedAlternative = true;
+        }
+      }
+      // Flyer tracking, by the full search's rules.
+      const flyerlessNotified: string[] = [];
+      if (args.storeFlyerResults && args.storeFlyerResults.length > 0) {
+        const flyerApplied = await buildFlyerOutcomeStatements(
+          ctx,
+          args.storeFlyerResults,
+          now,
+        );
+        statements.push(...flyerApplied.statements);
+        flyerlessNotified.push(...flyerApplied.flyerlessNotified);
+      }
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      ctx.invalidateQueries();
+      return { ok: true, pricedItem, savedAlternative, flyerlessNotified };
     },
   }),
 
   setChecked: defineAction({
     description:
-      "Marks a Shopping List item as struck off (checked) or not. Local to this app only; the Google Sheet is not changed, and checking an item off never changes inventory by itself — only the item's Purchased confirmation does. Un-checking flips the row's checked flag rather than deleting the row, so a purchase confirmation (restocked stamp) survives an un-check / re-check within the same list; saveList still prunes rows for items that leave the list.",
+      "Marks a Shopping List item as struck off (checked) or not. Local to this app only; checking an item off never changes inventory by itself — only the item's Purchased confirmation does. Un-checking flips the row's checked flag rather than deleting the row, so a purchase confirmation (restocked stamp) survives an un-check / re-check within the same list; saveList still prunes rows for items that leave the list.",
     request: z.object({ key: z.string().min(1), checked: z.boolean() }),
     response: z.object({ ok: z.literal(true) }),
     handler: async (ctx, args): Promise<{ ok: true }> => {
@@ -6314,7 +15291,7 @@ export const Actions = {
 
   confirmPurchased: defineAction({
     description:
-      "Confirms ONE struck-off Shopping List item from its on-row Purchased button: records a pending stock adjustment (+quantity from the row's counter, source 'finish-shop') for the HIT List item it matches by name, so its stock in the app goes up right away, and stamps the item confirmed so its button shows 'Purchased ✓' and it can't be recorded twice. The guard is per INVENTORY ITEM across all sections: the same item can sit in two sections at once (Out of Stock + Membership Alternatives), and a purchase confirmed from any one of its rows blocks a second recording from any other row in the same list — every checked row for the item is stamped together. If the item has no checked row at all there is nothing to stamp, so nothing is recorded. The sheet itself is not edited (read-only connection) — Muse's auto-scan applies the adjustment to the sheet later via getPendingStockAdjustments / markStockAdjustmentsApplied. An item with no matching HIT List item records nothing and reports matched: false; an already-confirmed item reports alreadyConfirmed: true and records nothing again. Each recorded purchase also writes a purchase_log row linked to its adjustment, which the HIT List Activity log lists and undoPurchase can reverse.",
+      "Confirms ONE struck-off Shopping List item from its on-row Purchased button: records a pending stock adjustment (+quantity from the row's counter, source 'finish-shop') for the HIT List item it matches by name, so its stock in the app goes up right away, and stamps the item confirmed so its button shows 'Purchased ✓' and it can't be recorded twice. The guard is per INVENTORY ITEM across all sections: the same item can sit in two sections at once (Out of Stock + Membership Alternatives), and a purchase confirmed from any one of its rows blocks a second recording from any other row in the same list — every checked row for the item is stamped together. If the item has no checked row at all there is nothing to stamp, so nothing is recorded. The stock change is saved to the inventory immediately. An item with no matching HIT List item records nothing and reports matched: false; an already-confirmed item reports alreadyConfirmed: true and records nothing again. Each recorded purchase also writes a purchase_log row linked to its adjustment, which the HIT List Activity log lists and undoPurchase can reverse.",
     request: z.object({
       key: z.string().min(1),
       item: z.string().min(1).max(120),
@@ -6333,76 +15310,146 @@ export const Actions = {
       alreadyConfirmed: boolean;
       recorded: boolean;
     }> => {
+      const res = await performConfirmPurchased(ctx, args);
+      return {
+        matched: res.matched,
+        alreadyConfirmed: res.alreadyConfirmed,
+        recorded: res.recorded,
+      };
+    },
+  }),
+
+  confirmPurchasedAll: defineAction({
+    description:
+      "The Shopping List header's 'Purchased all' (Derek, 2026-11-22): marks every item passed in — the Shopping List section's unpurchased items, each with the quantity its row's counter shows — as purchased in one tap, through the exact path a single row's Purchased confirmation takes (performConfirmPurchased): each item is struck off if it wasn't already, its +quantity stock adjustment (source 'finish-shop') and purchase-log row are recorded, and its rows are stamped 'Purchased ✓'. Items already confirmed record nothing again; an item with no matching HIT List item is left completely untouched (not struck, not stamped) and is reported in unmatched. Returns how many purchases were recorded and their purchase-log ids, so the client can offer an Undo (undoPurchasedAll) of exactly this tap's purchases.",
+    request: z.object({
+      items: z
+        .array(
+          z.object({
+            key: z.string().min(1),
+            item: z.string().min(1).max(120),
+            quantity: z.number().int().min(1).max(999),
+          }),
+        )
+        .min(1)
+        .max(500),
+    }),
+    response: z.object({
+      purchased: z.number().int(),
+      purchaseIds: z.array(z.number().int()),
+      unmatched: z.array(z.string()),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      purchased: number;
+      purchaseIds: number[];
+      unmatched: string[];
+    }> => {
+      let purchased = 0;
+      const purchaseIds: number[] = [];
+      const unmatched: string[] = [];
+      const seen = new Set<string>();
+      for (const entry of args.items) {
+        const nameKey = entry.item.trim().toLowerCase();
+        if (seen.has(nameKey)) continue;
+        seen.add(nameKey);
+        const res = await performConfirmPurchased(ctx, entry, {
+          ensureChecked: true,
+        });
+        if (!res.matched) {
+          unmatched.push(entry.item);
+          continue;
+        }
+        if (res.recorded && res.purchaseId != null) {
+          purchased += 1;
+          purchaseIds.push(res.purchaseId);
+        }
+      }
+      return { purchased, purchaseIds, unmatched };
+    },
+  }),
+
+  undoPurchasedAll: defineAction({
+    description:
+      "Undoes a 'Purchased all' tap (Derek, 2026-11-22): runs the single-purchase undo (performUndoPurchase — the Activity log's purchase Undo) for each purchase-log id the batch recorded, reversing each purchase's stock effect and clearing its Purchased stamp so the items are back on the list to get. Ids that no longer exist or are already undone are skipped; returns how many purchases were actually undone.",
+    request: z.object({
+      ids: z.array(z.number().int().positive()).min(1).max(500),
+    }),
+    response: z.object({ undone: z.number().int() }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ undone: number }> => {
+      let undone = 0;
+      for (const id of args.ids) {
+        const res = await performUndoPurchase(ctx, id);
+        if (res.ok) undone += 1;
+      }
+      if (undone > 0) ctx.invalidateQueries();
+      return { undone };
+    },
+  }),
+
+  removeListItem: defineAction({
+    description:
+      "Removes a Shopping List item from the list — a purchased row's Remove button, or a swipe-delete on any listed row (Derek, 2026-11-22 / 2026-11-23): for the named item, in every section it sits in, this deletes its cached list rows, its check-off / Purchased-confirmation rows, its Low Stock on Sale Now upgrade marker and its flag-for-shopping, so the bought item leaves the Shopping List entirely. The purchase itself is untouched — the inventory adjustment and the purchase-log entry stand; only the item's place on the list is cleared. A later list rewrite (saveList) that still lists the item can bring its row back (unchecked), and an item still below its par rejoins by the par rule, as it still needs buying.",
+    request: z.object({ item: z.string().min(1).max(120) }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
       const db = ctx.db<typeof schema>();
-      const [hitRows, addedRows, allCheckedRows] = await Promise.all([
-        db.select().from(schema.hitItems),
-        db.select().from(schema.hitAddedItems),
-        db.select().from(schema.checkedItems),
-      ]);
-      // Match by item name, preferring the sheet's own spelling.
-      const canonical = new Map<string, string>();
-      for (const r of hitRows) {
-        canonical.set(r.item.trim().toLowerCase(), r.item);
+      const nameKey = args.item.trim().toLowerCase();
+      const [listRows, checkedRows, upgradeRows, flagRows] =
+        await Promise.all([
+          db.select().from(schema.listItems),
+          db.select().from(schema.checkedItems),
+          db.select().from(schema.lowStockUpgrades),
+          db.select().from(schema.shoppingFlags),
+        ]);
+      const statements: BatchItem<"sqlite">[] = [];
+      for (const row of listRows) {
+        if (row.item.trim().toLowerCase() === nameKey) {
+          statements.push(
+            db
+              .delete(schema.listItems)
+              .where(eq(schema.listItems.id, row.id)),
+          );
+        }
       }
-      for (const r of addedRows) {
-        const key = r.item.trim().toLowerCase();
-        if (!canonical.has(key)) canonical.set(key, r.item);
+      for (const row of checkedRows) {
+        if (
+          itemNameOfKey(row.itemKey).trim().toLowerCase() === nameKey
+        ) {
+          statements.push(
+            db
+              .delete(schema.checkedItems)
+              .where(eq(schema.checkedItems.itemKey, row.itemKey)),
+          );
+        }
       }
-      const name = canonical.get(args.item.trim().toLowerCase());
-      if (!name) {
-        return { matched: false, alreadyConfirmed: false, recorded: false };
+      for (const row of upgradeRows) {
+        if (row.item.trim().toLowerCase() === nameKey) {
+          statements.push(
+            db
+              .delete(schema.lowStockUpgrades)
+              .where(eq(schema.lowStockUpgrades.id, row.id)),
+          );
+        }
       }
-      // The double-confirm guard is per inventory item across ALL
-      // sections: every checked row whose key names this item,
-      // whatever section it sits in. One purchase covers the item —
-      // if any of its rows is already stamped, nothing records
-      // again; if it has no checked row at all, there is nothing to
-      // stamp, so nothing records either.
-      const nameKey = name.trim().toLowerCase();
-      const itemRows = allCheckedRows.filter(
-        (r) => itemNameOfKey(r.itemKey).trim().toLowerCase() === nameKey,
-      );
-      if (itemRows.some((r) => r.restockedAt != null)) {
-        return { matched: true, alreadyConfirmed: true, recorded: false };
-      }
-      if (itemRows.length === 0) {
-        return { matched: true, alreadyConfirmed: false, recorded: false };
-      }
-      // Record the adjustment first so its id can link the
-      // purchase-log row (the Activity log's purchase entry, whose
-      // Undo reverses exactly this adjustment).
-      const { role } = await loadAccountSettings(ctx);
-      const [adj] = await db
-        .insert(schema.stockAdjustments)
-        .values({
-          item: name,
-          delta: args.quantity,
-          source: "finish-shop",
-          actor: role,
-        })
-        .returning({ id: schema.stockAdjustments.id });
-      const statements: BatchItem<"sqlite">[] = [
-        db.insert(schema.purchaseLog).values({
-          item: name,
-          quantity: args.quantity,
-          adjustmentId: adj?.id ?? null,
-          actor: role,
-        }),
-      ];
-      // Stamp every checked row for the item, so its row in any
-      // other section also shows "Purchased ✓" and stays blocked.
-      for (const row of itemRows) {
-        statements.push(
-          db
-            .update(schema.checkedItems)
-            .set({ restockedAt: new Date() })
-            .where(eq(schema.checkedItems.itemKey, row.itemKey)),
-        );
+      for (const row of flagRows) {
+        if (row.sheetName.trim().toLowerCase() === nameKey) {
+          statements.push(
+            db
+              .delete(schema.shoppingFlags)
+              .where(eq(schema.shoppingFlags.id, row.id)),
+          );
+        }
       }
       const [first, ...rest] = statements;
       if (first) await db.batch([first, ...rest]);
       ctx.invalidateQueries();
-      return { matched: true, alreadyConfirmed: false, recorded: true };
+      return { ok: true as const };
     },
   }),
 
@@ -6414,7 +15461,7 @@ export const Actions = {
 
   getHitList: defineAction({
     description:
-      "Returns the household inventory: cached HIT List rows from the sheet merged with items added in the app (which carry their formal name/SKU and price-check results), with totals, the last refresh time, the most recent daily stock snapshot date (lastCountedDate — the counted-last stamp; null when no snapshot exists), and how many app-added items are still waiting to be included in the sync updates to the shared household copy. Stock counts are effective stock (sheet count + app-side adjustments not yet applied to the sheet); each item also carries its sheet count, pending delta, sale-watch star state, a run-out forecast in days when snapshot history supports one, and its optional app-side expiry date. watchedItems lists every starred item so sale scans can include them regardless of stock.",
+      "Returns the household inventory — the app's own database is the authority (the Google Sheet was retired; see retireGoogleSheet): the inventory rows merged with items added in the app (which carry their price-check results), with totals, when the inventory last changed, and the most recent daily stock snapshot date (lastCountedDate — the counted-last stamp; null when no snapshot exists). Each item's stock is simply its stored count — every change is saved to it directly, so the legacy sheetStock / pendingDelta / pendingSync fields always mirror the count / 0 / false, and pendingSyncCount / pendingStockCount are always 0. Each item also carries its sale-watch star state, a run-out forecast in days when snapshot history supports one, and its optional app-side expiry date. watchedItems lists every starred item so sale scans can include them regardless of stock.",
     request: z.object({}),
     response: hitListResponse,
     handler: async (ctx): Promise<z.infer<typeof hitListResponse>> => {
@@ -6442,7 +15489,7 @@ export const Actions = {
             .where(eq(schema.hitAddedItems.id, r.id));
         }
       }
-      const [rows, metaRows, addedRows, watchedRows, adjRows, snapRows, expiryRows] =
+      const [rows, metaRows, addedRows, watchedRows, snapRows, expiryRows, parSettingRows, parRows] =
         await Promise.all([
           db
             .select()
@@ -6454,72 +15501,86 @@ export const Actions = {
             .from(schema.hitAddedItems)
             .orderBy(asc(schema.hitAddedItems.id)),
           db.select().from(schema.watchedItems),
-          db.select().from(schema.stockAdjustments),
           db.select().from(schema.stockSnapshots),
           db.select().from(schema.itemExpiries),
+          db.select().from(schema.hitParSettings),
+          db.select().from(schema.hitItemPars),
         ]);
+      const parsEnabled = (parSettingRows[0]?.enabled ?? 0) === 1;
+      const parByKey = new Map(
+        parRows.map((r) => [r.item.trim().toLowerCase(), r.par]),
+      );
       const expiryByKey = new Map(
         expiryRows.map((r) => [r.item.trim().toLowerCase(), r.expiryDate]),
       );
       const meta = metaRows[0];
-      const { effective, pendingDelta } = await loadStockMaps(ctx);
+      const { effective } = await loadStockMaps(ctx);
       const forecasts = computeForecasts(snapRows, effective);
       const watchedSet = new Set(
         watchedRows.map((r) => r.item.trim().toLowerCase()),
       );
-      const pendingStockItems = new Set(
-        adjRows
-          .filter((a) => a.appliedAt == null)
-          .map((a) => a.item.trim().toLowerCase()),
-      );
       const addedByKey = new Map(
         addedRows.map((r) => [r.item.trim().toLowerCase(), r]),
       );
+      // The item's own row carries everything directly (category,
+      // store, formal name, SKU, count) since the sheet
+      // retirement; an app-added twin row, when one exists for
+      // the same name, contributes its price-check results.
       const merged: z.infer<typeof hitListResponse>["items"] = rows.map(
         (row) => {
           const key = row.item.trim().toLowerCase();
           const added = addedByKey.get(key);
+          const stock = effective.get(key) ?? row.stock;
+          const par = parByKey.get(key) ?? 0;
           return {
             category: row.category,
             item: row.item,
-            stock: effective.get(key) ?? row.stock,
-            sheetStock: row.stock,
-            pendingDelta: pendingDelta.get(key) ?? 0,
+            stock,
+            sheetStock: stock,
+            pendingDelta: 0,
             store: row.store,
-            formalName: added?.formalName ?? null,
-            sku: added?.sku ?? null,
-            pendingSync: added ? added.syncedAt == null : false,
+            formalName: row.formalName ?? added?.formalName ?? null,
+            sku: row.sku ?? added?.sku ?? null,
+            pendingSync: false,
             watched: watchedSet.has(key),
             forecastDays: forecasts.get(key) ?? null,
             priceInfo: added ? toPriceInfo(added) : null,
             expiry: expiryByKey.get(key) ?? null,
+            par,
+            belowPar: parsEnabled && par > 0 && stock < par,
           };
         },
       );
-      // App-added items not (yet) on the sheet are appended after the
-      // sheet rows; the client groups by category either way.
+      // Items added in the app that have no inventory row of
+      // their own are appended after the main rows; the client
+      // groups by category either way.
       const sheetKeys = new Set(
         rows.map((r) => r.item.trim().toLowerCase()),
       );
       for (const added of addedRows) {
         const key = added.item.trim().toLowerCase();
         if (sheetKeys.has(key)) continue;
+        const stock = effective.get(key) ?? added.stock;
+        const par = parByKey.get(key) ?? 0;
         merged.push({
           category: added.category,
           item: added.item,
-          stock: effective.get(key) ?? added.stock,
-          sheetStock: added.stock,
-          pendingDelta: pendingDelta.get(key) ?? 0,
+          stock,
+          sheetStock: stock,
+          pendingDelta: 0,
           store: added.store,
           formalName: added.formalName,
           sku: added.sku,
-          pendingSync: added.syncedAt == null,
+          pendingSync: false,
           watched: watchedSet.has(key),
           forecastDays: forecasts.get(key) ?? null,
           priceInfo: toPriceInfo(added),
           expiry: expiryByKey.get(key) ?? null,
+          par,
+          belowPar: parsEnabled && par > 0 && stock < par,
         });
       }
+      const visible = merged;
       return {
         refreshedAt: meta?.refreshedAt
           ? meta.refreshedAt.toISOString()
@@ -6533,23 +15594,122 @@ export const Actions = {
                 snapRows[0]?.date ?? "",
               ) || null
             : null,
-        totalItems: merged.length,
-        inStock: merged.filter((r) => r.stock > 0).length,
-        outOfStock: merged.filter((r) => r.stock === 0).length,
-        pendingSyncCount: addedRows.filter((r) => r.syncedAt == null)
-          .length,
-        pendingStockCount: pendingStockItems.size,
+        totalItems: visible.length,
+        inStock: visible.filter((r) => r.stock > 0).length,
+        outOfStock: visible.filter((r) => r.stock === 0).length,
+        // Retired with the sheet: nothing syncs anywhere, so
+        // nothing is ever pending.
+        pendingSyncCount: 0,
+        pendingStockCount: 0,
         watchedItems: watchedRows
           .map((r) => r.item)
           .sort((a, b) => a.localeCompare(b)),
-        items: merged,
+        parsEnabled,
+        items: visible,
       };
+    },
+  }),
+
+  getHitPars: defineAction({
+    description:
+      "Returns the HIT item-par setup: whether pars are turned on (the Settings 'Turn on Item Pars' switch) and every stored par value by item name. Values are remembered while pars are off, so turning them back on restores them.",
+    request: z.object({}),
+    response: z.object({
+      enabled: z.boolean(),
+      pars: z.array(z.object({ item: z.string(), par: z.number() })),
+    }),
+    handler: async (
+      ctx,
+    ): Promise<{
+      enabled: boolean;
+      pars: { item: string; par: number }[];
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const [settingRows, parRows] = await Promise.all([
+        db.select().from(schema.hitParSettings),
+        db.select().from(schema.hitItemPars),
+      ]);
+      return {
+        enabled: (settingRows[0]?.enabled ?? 0) === 1,
+        pars: parRows
+          .map((r) => ({ item: r.item, par: r.par }))
+          .sort((a, b) => a.item.localeCompare(b.item)),
+      };
+    },
+  }),
+
+  setHitParsEnabled: defineAction({
+    description:
+      "Turns HIT item pars on or off (the Settings toggle). Turning off hides the pars and stops below-par items from joining the Shopping List, but every stored par value is kept, so turning pars back on restores them exactly.",
+    request: z.object({ enabled: z.boolean() }),
+    response: z.object({ ok: z.literal(true), enabled: z.boolean() }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: true; enabled: boolean }> => {
+      const db = ctx.db<typeof schema>();
+      await db
+        .insert(schema.hitParSettings)
+        .values({ id: 1, enabled: args.enabled ? 1 : 0 })
+        .onConflictDoUpdate({
+          target: schema.hitParSettings.id,
+          set: { enabled: args.enabled ? 1 : 0 },
+        });
+      ctx.invalidateQueries();
+      return { ok: true as const, enabled: args.enabled };
+    },
+  }),
+
+  saveHitPars: defineAction({
+    description:
+      "Saves the HIT item pars from the Settings par-setup pop-up (its Done button): one entry per inventory item — a par above 0 is stored for that item, a par of 0 clears it. The save is against the current HIT List, so it lands as one auto-save of the whole setup.",
+    request: z.object({
+      pars: z.array(
+        z.object({
+          item: z.string().trim().min(1).max(120),
+          par: z.number().int().min(0).max(999),
+        }),
+      ),
+    }),
+    response: z.object({ ok: z.literal(true), saved: z.number() }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: true; saved: number }> => {
+      const db = ctx.db<typeof schema>();
+      const statements: BatchItem<"sqlite">[] = [];
+      const now = new Date();
+      for (const entry of args.pars) {
+        const item = entry.item.trim();
+        if (!item) continue;
+        if (entry.par > 0) {
+          statements.push(
+            db
+              .insert(schema.hitItemPars)
+              .values({ item, par: entry.par, updatedAt: now })
+              .onConflictDoUpdate({
+                target: schema.hitItemPars.item,
+                set: { par: entry.par, updatedAt: now },
+              }),
+          );
+        } else {
+          statements.push(
+            db
+              .delete(schema.hitItemPars)
+              .where(eq(schema.hitItemPars.item, item)),
+          );
+        }
+      }
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      ctx.invalidateQueries();
+      return { ok: true as const, saved: args.pars.length };
     },
   }),
 
   saveHitList: defineAction({
     description:
-      "Replaces the cached HIT List inventory with rows freshly read from the household sheet's HIT List tab. Called by the refresh agent task. Also records today's per-item stock snapshot (used for run-out forecasts; ~60 days kept).",
+      "Replaces the HIT List inventory rows wholesale with the rows given — the inventory import/replace path (the migration pack load uses its own importer; nothing reads a spreadsheet anymore since the sheet retirement). An item that already exists keeps its formal product name and SKU. Also records today's per-item stock snapshot (used for run-out forecasts; ~60 days kept).",
     request: z.object({
       items: z.array(
         z.object({
@@ -6563,6 +15723,15 @@ export const Actions = {
     response: z.object({ saved: z.number() }),
     handler: async (ctx, args): Promise<{ saved: number }> => {
       const db = ctx.db<typeof schema>();
+      // Formal name / SKU live on the item's own row; a wholesale
+      // replace keeps the ones already set for a surviving item.
+      const existingRows = await db.select().from(schema.hitItems);
+      const formalByKey = new Map(
+        existingRows.map((r) => [
+          r.item.trim().toLowerCase(),
+          { formalName: r.formalName, sku: r.sku },
+        ]),
+      );
       const statements: BatchItem<"sqlite">[] = [
         db.delete(schema.hitItems),
         db
@@ -6573,28 +15742,33 @@ export const Actions = {
             set: { refreshedAt: new Date() },
           }),
       ];
-      // Category cells are only filled on the first row of each group
-      // in the sheet; carry the last seen category forward.
+      // Category cells may be filled only on the first row of
+      // each group in an imported list; carry the last seen
+      // category forward.
       let category = "";
       args.items.forEach((it, i) => {
         if (it.category.trim()) category = it.category.trim();
+        const kept = formalByKey.get(it.item.trim().toLowerCase());
         statements.push(
           db.insert(schema.hitItems).values({
             category,
             item: it.item,
             stock: it.stock,
             store: it.store,
+            formalName: kept?.formalName ?? null,
+            sku: kept?.sku ?? null,
             sortOrder: i,
           }),
         );
       });
       // Daily stock snapshot for run-out forecasts: exactly ONE row
-      // per item per local calendar day, upserted on the (date,
+      // per item per Toronto calendar day, upserted on the (date,
       // item) unique index — a same-day re-refresh replaces that
       // day's row instead of adding another, so daily refreshes
       // accumulate the multi-date history the forecasts need.
       // Snapshots older than ~60 days are pruned.
-      const today = todayKeyToronto();
+      const { timeZone } = await loadAccountSettings(ctx);
+      const today = todayKeyToronto(timeZone);
       const cutoff = new Date(`${today}T00:00:00`);
       cutoff.setDate(cutoff.getDate() - 60);
       const cutoffKey = `${cutoff.getFullYear()}-${String(cutoff.getMonth() + 1).padStart(2, "0")}-${String(cutoff.getDate()).padStart(2, "0")}`;
@@ -6625,54 +15799,229 @@ export const Actions = {
     },
   }),
 
-  refreshHitList: defineAction({
+  retireGoogleSheet: defineAction({
     description:
-      "Starts a background refresh that re-reads the HIT List tab of the household Google Sheet and saves the current inventory rows into this app (also feeds the Meal Planner's protein stock).",
+      "Retires the HIT-VANDERLANCAL Google Sheet for real (Phase 1 of the sheet retirement, Derek's direction 2026-11-22) and makes this app's database the household inventory's sole authority. One-time and idempotent — a second call reports alreadyRetired and changes nothing. The fold: every stock change still waiting to be written to the sheet (stock_adjustments not yet applied and not undone) is folded into its item's stored count (the result is exactly the effective count the app already displayed — Phase 0 verified the two agree), and those changes are stamped applied so the queue is empty for good; every standing in-app edit overlay (hit_item_edits) is baked into its item's own row (category, store, formal name, SKU) and the overlay table is emptied; every item the user deleted in the app (hit_removed_items) is removed for good, with its sale-watch star, expiry and par rows, and that table is emptied; today's stock snapshot is recorded from the folded counts. Afterwards nothing reads or writes any spreadsheet: stock changes save directly to the counts (recordStockChange), edits and deletes act on the items themselves, and the old bridge endpoints (getPendingStockAdjustments, getPendingSync) report nothing pending. The inventory this folds is the household's own curated data in THIS instance only — the base app ships with an empty inventory and this action is a no-op fold on an empty one. BIT is untouched (its Drive/cloud manifest backup is separate), and the Receipt Logs spreadsheet is a different sheet, also untouched.",
     request: z.object({}),
     response: z.object({
-      started: z.boolean(),
-      taskId: z.string().nullable(),
-      error: z.string().nullable(),
+      alreadyRetired: z.boolean(),
+      foldedAdjustments: z.number(),
+      itemsUpdated: z.number(),
+      removedItems: z.number(),
+      editsApplied: z.number(),
+      totalItems: z.number(),
     }),
     handler: async (
       ctx,
     ): Promise<{
-      started: boolean;
-      taskId: string | null;
-      error: string | null;
+      alreadyRetired: boolean;
+      foldedAdjustments: number;
+      itemsUpdated: number;
+      removedItems: number;
+      editsApplied: number;
+      totalItems: number;
     }> => {
-      if (!SPREADSHEET_ID) {
+      const db = ctx.db<typeof schema>();
+      const existing = await db.select().from(schema.sheetRetirement);
+      const prior = existing[0];
+      if (prior) {
+        const [hitCount, addedCount] = await Promise.all([
+          db.select().from(schema.hitItems),
+          db.select().from(schema.hitAddedItems),
+        ]);
+        const keys = new Set(
+          hitCount.map((r) => r.item.trim().toLowerCase()),
+        );
+        let total = hitCount.length;
+        for (const r of addedCount) {
+          if (!keys.has(r.item.trim().toLowerCase())) total += 1;
+        }
         return {
-          started: false,
-          taskId: null,
-          error:
-            "No household sheet is configured — set SPREADSHEET_ID in server/src/actions.ts to your sheet's ID first.",
+          alreadyRetired: true,
+          foldedAdjustments: prior.foldedAdjustments,
+          itemsUpdated: prior.itemsUpdated,
+          removedItems: prior.removedItems,
+          editsApplied: prior.editsApplied,
+          totalItems: total,
         };
       }
-      const result = await ctx.agent.spawnTask(
-        [
-          "Refresh the HIT List tab data in the Shopping List app from Google Sheets.",
-          "",
-          `1. Confirm Google Sheets is connected: run \`/opt/hatch/bin/hatch_gws_cli sheets status\`. If it is not connected, stop and report that.`,
-          `2. Read the HIT List tab of the household spreadsheet (spreadsheetId ${SPREADSHEET_ID}): run \`/opt/hatch/bin/hatch_gws_cli sheets spreadsheets values get --params '{"spreadsheetId":"${SPREADSHEET_ID}","range":"HIT List!A1:E120"}'\`.`,
-          "3. Parse the values grid with these rules:",
-          '   - Row 1 is the title ("Household Inventory Tracker") — ignore. Rows 2–3 are the totals header and totals — ignore. Row 5 is the column header (Category, Item Name, Stock, Store, Notes). Item rows start at row 6.',
-          "   - For each row from row 6 on: category = col A (often empty — the sheet only fills it on the first row of each category group; pass the empty string through and the app carries the last category forward), item = col B (skip the row when empty), stock = col C parsed as an integer, store = col D.",
-          "4. Call the saveHitList action exactly once with { items } containing every parsed item in sheet order.",
-          "Do not edit the spreadsheet. Do not add, drop, or reorder items. Never invent a stock count.",
-        ].join("\n"),
-        { expectsAction: "saveHitList", dedupeKey: "hit-list-refresh" },
-      );
-      if (!result.ok) {
-        return { started: false, taskId: null, error: result.error };
+      const now = new Date();
+      const [hitRows, addedRows, adjRows, editRows, removedRows] =
+        await Promise.all([
+          db.select().from(schema.hitItems),
+          db.select().from(schema.hitAddedItems),
+          db.select().from(schema.stockAdjustments),
+          db.select().from(schema.hitItemEdits),
+          db.select().from(schema.hitRemovedItems),
+        ]);
+      // Net waiting change per item (what the app has been
+      // displaying on top of the stored counts).
+      const netByKey = new Map<string, number>();
+      let foldedAdjustments = 0;
+      for (const a of adjRows) {
+        if (a.appliedAt != null || a.undone === 1) continue;
+        foldedAdjustments += 1;
+        const key = a.item.trim().toLowerCase();
+        netByKey.set(key, (netByKey.get(key) ?? 0) + a.delta);
       }
-      return { started: true, taskId: result.taskId, error: null };
+      const removedKeys = new Set(
+        removedRows.map((r) => r.item.trim().toLowerCase()),
+      );
+      const editByKey = new Map(
+        editRows.map((r) => [r.item.trim().toLowerCase(), r]),
+      );
+      const editsAppliedKeys = new Set<string>();
+      let itemsUpdated = 0;
+      let removedItems = 0;
+      // Final counts by item, for today's snapshot below.
+      const finalStock = new Map<string, { item: string; stock: number }>();
+      const hitKeys = new Set<string>();
+      for (const row of hitRows) {
+        const key = row.item.trim().toLowerCase();
+        if (removedKeys.has(key)) {
+          await db
+            .delete(schema.hitItems)
+            .where(eq(schema.hitItems.id, row.id));
+          removedItems += 1;
+          continue;
+        }
+        hitKeys.add(key);
+        const edit = editByKey.get(key);
+        if (edit) editsAppliedKeys.add(key);
+        const next = Math.max(0, row.stock + (netByKey.get(key) ?? 0));
+        const category = edit?.category ?? row.category;
+        const store = edit?.store ?? row.store;
+        const formalName =
+          edit?.formalName != null
+            ? edit.formalName || null
+            : row.formalName;
+        const sku = edit?.sku != null ? edit.sku || null : row.sku;
+        if (
+          next !== row.stock ||
+          category !== row.category ||
+          store !== row.store ||
+          formalName !== row.formalName ||
+          sku !== row.sku
+        ) {
+          await db
+            .update(schema.hitItems)
+            .set({ stock: next, category, store, formalName, sku })
+            .where(eq(schema.hitItems.id, row.id));
+          if (next !== row.stock) itemsUpdated += 1;
+        }
+        finalStock.set(key, { item: row.item, stock: next });
+      }
+      for (const row of addedRows) {
+        const key = row.item.trim().toLowerCase();
+        if (removedKeys.has(key)) {
+          await db
+            .delete(schema.hitAddedItems)
+            .where(eq(schema.hitAddedItems.id, row.id));
+          if (!hitKeys.has(key)) removedItems += 1;
+          continue;
+        }
+        const edit = editByKey.get(key);
+        if (edit) editsAppliedKeys.add(key);
+        // An item with an inventory row of the same name takes
+        // its count from that row (the fold above); its app-added
+        // twin only carries price-check data, so its stored stock
+        // is left as is.
+        const next = hitKeys.has(key)
+          ? row.stock
+          : Math.max(0, row.stock + (netByKey.get(key) ?? 0));
+        const category = edit?.category ?? row.category;
+        const store = edit?.store ?? row.store;
+        const formalName =
+          edit?.formalName != null
+            ? edit.formalName || null
+            : row.formalName;
+        const sku = edit?.sku != null ? edit.sku || null : row.sku;
+        if (
+          next !== row.stock ||
+          category !== row.category ||
+          store !== row.store ||
+          formalName !== row.formalName ||
+          sku !== row.sku
+        ) {
+          await db
+            .update(schema.hitAddedItems)
+            .set({ stock: next, category, store, formalName, sku })
+            .where(eq(schema.hitAddedItems.id, row.id));
+          if (next !== row.stock) itemsUpdated += 1;
+        }
+        if (!hitKeys.has(key)) {
+          finalStock.set(key, { item: row.item, stock: next });
+        }
+      }
+      // The queue is empty for good: every folded change is
+      // stamped applied (its effect now lives in the counts).
+      for (const a of adjRows) {
+        if (a.appliedAt != null || a.undone === 1) continue;
+        await db
+          .update(schema.stockAdjustments)
+          .set({ appliedAt: now })
+          .where(eq(schema.stockAdjustments.id, a.id));
+      }
+      // Deleted items' app-side extras go with them.
+      for (const r of removedRows) {
+        await db
+          .delete(schema.watchedItems)
+          .where(eq(schema.watchedItems.item, r.item));
+        await db
+          .delete(schema.itemExpiries)
+          .where(eq(schema.itemExpiries.item, r.item));
+        await db
+          .delete(schema.hitItemPars)
+          .where(eq(schema.hitItemPars.item, r.item));
+      }
+      // The overlay and deletion-marker tables are retired:
+      // their contents are baked into the items above.
+      await db.delete(schema.hitItemEdits);
+      await db.delete(schema.hitRemovedItems);
+      // Today's stock snapshot from the folded counts, so the
+      // counted-last stamp and the run-out forecasts read the
+      // authoritative numbers from here on.
+      const { timeZone } = await loadAccountSettings(ctx);
+      const today = todayKeyToronto(timeZone);
+      for (const { item, stock } of finalStock.values()) {
+        await db
+          .insert(schema.stockSnapshots)
+          .values({ date: today, item, stock })
+          .onConflictDoUpdate({
+            target: [schema.stockSnapshots.date, schema.stockSnapshots.item],
+            set: { stock },
+          });
+      }
+      await db
+        .insert(schema.hitMeta)
+        .values({ id: 1, refreshedAt: now })
+        .onConflictDoUpdate({
+          target: schema.hitMeta.id,
+          set: { refreshedAt: now },
+        });
+      await db.insert(schema.sheetRetirement).values({
+        id: 1,
+        retiredAt: now,
+        foldedAdjustments,
+        itemsUpdated,
+        removedItems,
+        editsApplied: editsAppliedKeys.size,
+      });
+      ctx.invalidateQueries();
+      return {
+        alreadyRetired: false,
+        foldedAdjustments,
+        itemsUpdated,
+        removedItems,
+        editsApplied: editsAppliedKeys.size,
+        totalItems: finalStock.size,
+      };
     },
   }),
 
   addHitItem: defineAction({
     description:
-      "Adds a new item to the HIT List from the app: category, item name, stock count, store, and optionally the formal product name and SKU. The item shows in the HIT List right away, is queued for the sync updates to the shared household copy, and an automatic Flipp/website price check starts for it (sale price, regular price, and a cheaper alternative when it isn't on sale). The Google Sheet itself is not edited — the sheet connection is read-only.",
+      "Adds a new item to the HIT List from the app: category, item name, stock count, store, and optionally the formal product name and SKU. The item is saved to the inventory right away, and an automatic Flipp/website price check starts for it (sale price, regular price, and a cheaper alternative when it isn't on sale). An item the user previously deleted is simply absent, so adding its name again creates it fresh from the form's values.",
     request: z.object({
       category: z.string().trim().min(1).max(80),
       item: z.string().trim().min(1).max(120),
@@ -6744,6 +16093,139 @@ export const Actions = {
     },
   }),
 
+  updateHitItem: defineAction({
+    description:
+      "Edits the contents of one existing HIT List item from the app (the Edit button on its inventory rows and in the search dropdown): category, store, formal product name and SKU. The edit writes the item's own record directly — the app's database is the inventory's authority since the sheet retirement, so there is no overlay and nothing to sync. The item's name and stock are not changed here (stock has its own steppers/stocktake).",
+    request: z.object({
+      item: z.string().trim().min(1).max(120),
+      category: z.string().trim().min(1).max(80),
+      store: z.string().trim().min(1).max(80),
+      formalName: z.string().trim().max(200).nullable().default(null),
+      sku: z.string().trim().max(60).nullable().default(null),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const key = args.item.trim().toLowerCase();
+      const formalName = args.formalName?.trim()
+        ? args.formalName.trim()
+        : null;
+      const sku = args.sku?.trim() ? args.sku.trim() : null;
+      const addedRows = await db.select().from(schema.hitAddedItems);
+      const added = addedRows.find(
+        (r) => r.item.trim().toLowerCase() === key,
+      );
+      if (added) {
+        // Item added in the app: update its own record. (When an
+        // inventory row of the same name also exists, its formal
+        // name / SKU are kept in step below.)
+        await db
+          .update(schema.hitAddedItems)
+          .set({
+            category: args.category,
+            store: args.store,
+            formalName,
+            sku,
+          })
+          .where(eq(schema.hitAddedItems.id, added.id));
+      }
+      const sheetRows = await db.select().from(schema.hitItems);
+      const sheet = sheetRows.find(
+        (r) => r.item.trim().toLowerCase() === key,
+      );
+      if (!added && !sheet) {
+        return {
+          ok: false,
+          error: "That item isn't on the HIT List.",
+        };
+      }
+      if (sheet) {
+        // The edit lands on the item's own inventory row —
+        // category, store, formal name and SKU are the item's
+        // own data now.
+        await db
+          .update(schema.hitItems)
+          .set({
+            category: args.category,
+            store: args.store,
+            formalName,
+            sku,
+          })
+          .where(eq(schema.hitItems.id, sheet.id));
+      }
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
+  deleteHitItem: defineAction({
+    description:
+      "Deletes one item from the HIT List (the Edit pop-up's Delete option, behind an 'are you sure' confirmation in the client). The item's rows are removed outright — the app's database is the inventory's authority since the sheet retirement, so nothing brings a deleted item back. The item's sale-watch star and expiry date go with it. Re-adding the item later (addHitItem) creates it fresh.",
+    request: z.object({
+      item: z.string().trim().min(1).max(120),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const key = args.item.trim().toLowerCase();
+      const [sheetRows, addedRows] = await Promise.all([
+        db.select().from(schema.hitItems),
+        db.select().from(schema.hitAddedItems),
+      ]);
+      const sheet = sheetRows.find(
+        (r) => r.item.trim().toLowerCase() === key,
+      );
+      const added = addedRows.find(
+        (r) => r.item.trim().toLowerCase() === key,
+      );
+      if (!sheet && !added) {
+        return { ok: false, error: "That item isn't on the HIT List." };
+      }
+      const statements: BatchItem<"sqlite">[] = [];
+      if (added) {
+        statements.push(
+          db
+            .delete(schema.hitAddedItems)
+            .where(eq(schema.hitAddedItems.id, added.id)),
+        );
+      }
+      if (sheet) {
+        statements.push(
+          db
+            .delete(schema.hitItems)
+            .where(eq(schema.hitItems.id, sheet.id)),
+        );
+      }
+      // The item's app-side extras go with it: its sale-watch
+      // star and its expiry date.
+      const canonical = sheet?.item ?? added?.item ?? args.item;
+      statements.push(
+        db
+          .delete(schema.watchedItems)
+          .where(eq(schema.watchedItems.item, canonical)),
+        db
+          .delete(schema.itemExpiries)
+          .where(eq(schema.itemExpiries.item, canonical)),
+      );
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
   getHouseholdSetup: defineAction({
     description:
       "Returns the household setup questionnaire answers saved by the last completed HIT setup (household size, stores, allergies/dietary needs, proteins, staples, frequent meals, reminder and sharing choices) and when it was completed, or null when setup has never been finished.",
@@ -6792,8 +16274,16 @@ export const Actions = {
 
   completeHouseholdSetup: defineAction({
     description:
-      "Finishes the HIT setup questionnaire NON-DESTRUCTIVELY: saves the answers as the household setup profile (upserting the single household_setup row), then seeds starter content ADDITIVELY — each chosen protein and staple becomes a HIT List item (through the app-added items store, so it shows in the HIT List and syncs like any app add) and each chosen frequent meal becomes a meal idea, but ONLY when that name is not already tracked (dedupe by name, case-insensitive, against the sheet items, the app-added items, and the existing meals). Nothing is ever removed, overwritten, or reset: existing HIT List items, meals, and planner picks are untouched. Seeded items start at stock 0 with no price check (they are questionnaire starters, not price-checked adds). Returns the names actually added so the finish screen can say exactly what was new.",
-    request: z.object({ answers: householdSetupAnswers }),
+      "Finishes the HIT setup questionnaire NON-DESTRUCTIVELY: saves the answers as the household setup profile (upserting the single household_setup row), then seeds starter content ADDITIVELY — each chosen protein and staple becomes a HIT List item (through the app-added items store, so it shows in the HIT List and syncs like any app add) and each chosen frequent meal becomes a meal idea, but ONLY when that name is not already tracked (dedupe by name, case-insensitive, against the sheet items, the app-added items, and the existing meals). Nothing is ever removed, overwritten, or reset: existing HIT List items, meals, and planner picks are untouched. Seeded items start at stock 0 with no price check (they are questionnaire starters, not price-checked adds). Returns the names actually added so the finish screen can say exactly what was new. When the optional saleSearchArea payload is present (the questionnaire's opening Sale Search Area step), it is upserted into the SAME single sale_search_settings row that HIT Settings → Sale Search Area edits via saveSaleSearchSettings — one source of truth, so the address and radius entered in setup are exactly what Settings shows and what every sale search anchors on; an empty address / null radius clears the value, matching the Settings entry. When the payload is absent (the step's saved values never loaded), the stored sale search area is left untouched.",
+    request: z.object({
+      answers: householdSetupAnswers,
+      saleSearchArea: z
+        .object({
+          homeAddress: z.string().trim().max(300),
+          radiusKm: z.number().int().min(1).max(100).nullable(),
+        })
+        .optional(),
+    }),
     response: z.object({
       ok: z.literal(true),
       addedItems: z.array(z.string()),
@@ -6810,6 +16300,25 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const answers = args.answers;
       const now = new Date();
+      // Sale Search Area (questionnaire's opening step): write into
+      // the same single sale_search_settings row the Settings entry
+      // edits, with the same semantics as saveSaleSearchSettings.
+      if (args.saleSearchArea) {
+        const homeAddress = args.saleSearchArea.homeAddress
+          ? args.saleSearchArea.homeAddress
+          : null;
+        await db
+          .insert(schema.saleSearchSettings)
+          .values({
+            id: 1,
+            homeAddress,
+            radiusKm: args.saleSearchArea.radiusKm,
+          })
+          .onConflictDoUpdate({
+            target: schema.saleSearchSettings.id,
+            set: { homeAddress, radiusKm: args.saleSearchArea.radiusKm },
+          });
+      }
       const existingSetup = await db.select().from(schema.householdSetup);
       if (existingSetup.length > 0) {
         await db
@@ -6895,18 +16404,177 @@ export const Actions = {
     },
   }),
 
+  addHitStarterPackItems: defineAction({
+    description:
+      "Adds the kept items of one HIT starter pack (Pantry basics, Cleaning basics, Bathroom basics, or Pet basics — the pack contents themselves live in the client) to the HIT List in one go, each at stock 1, through the app-added items store so they show in the HIT List and sync like any app add. An item whose name is already tracked — on the sheet or app-added, compared case-insensitively — is never duplicated: it is skipped and reported in the skipped list so the confirmation can count it. Like the setup questionnaire's seeds, pack adds are bulk starters and start with no price check (priceStatus done).",
+    request: z.object({
+      items: z
+        .array(
+          z.object({
+            item: z.string().trim().min(1).max(120),
+            category: z.string().trim().min(1).max(80),
+          }),
+        )
+        .min(1)
+        .max(60),
+      store: z.string().trim().min(1).max(80).nullable().default(null),
+    }),
+    response: addHitStarterPackItemsResponse,
+    handler: async (
+      ctx,
+      args,
+    ): Promise<z.infer<typeof addHitStarterPackItemsResponse>> => {
+      const db = ctx.db<typeof schema>();
+      const [sheetRows, addedRows] = await Promise.all([
+        db.select().from(schema.hitItems),
+        db.select().from(schema.hitAddedItems),
+      ]);
+      const tracked = new Set<string>();
+      for (const r of sheetRows) tracked.add(r.item.trim().toLowerCase());
+      for (const r of addedRows) tracked.add(r.item.trim().toLowerCase());
+      const store = args.store?.trim() || "Grocery Store";
+      const added: string[] = [];
+      const skipped: string[] = [];
+      for (const entry of args.items) {
+        const name = entry.item.trim();
+        if (!name) continue;
+        const key = name.toLowerCase();
+        if (tracked.has(key)) {
+          skipped.push(name);
+          continue;
+        }
+        tracked.add(key);
+        await db.insert(schema.hitAddedItems).values({
+          category: entry.category.trim(),
+          item: name,
+          stock: 1,
+          store,
+          formalName: null,
+          sku: null,
+          priceStatus: "done",
+          priceCheckStartedAt: null,
+        });
+        added.push(name);
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const, added, skipped };
+    },
+  }),
+
   getAccountSettings: defineAction({
     description:
-      "Returns the Primary vs Connected account settings (Beta 0.01 batch, audit #5): the role THIS copy of the app is acting as ('primary' — the Primary user — or 'connected' — a Connected account; Primary until changed) and the full undo policy — for each undoable action type (purchases, stockAdjustments, eaten, receiptScans, bitCountChanges, wasteLog, manifestImports, requisitionCheckOffs, alertDismissals, posSyncs) whether its actions are 'permanent' (no Undo is offered) or 'reversible' (the Undo works). Every type defaults to 'reversible'.",
+      "Returns the Primary vs Connected account settings (Beta 0.01 batch, audit #5): the role THIS copy of the app is acting as ('primary' — the Primary user — or 'connected' — a Connected account; Primary until changed) and the full undo policy — for each undoable action type (purchases, stockAdjustments, eaten, receiptScans, bitCountChanges, wasteLog, manifestImports, requisitionCheckOffs, alertDismissals, posSyncs) whether its actions are 'permanent' (no Undo is offered) or 'reversible' (the Undo works). Every type defaults to 'reversible'. It also returns timeZone: the app's one clock (Derek, 2026-11-22) — the IANA time zone every timestamp, 'today', and day/month boundary in the app is computed and displayed in, on both sides; default America/Toronto (Eastern). And the Recipe Generator preferences (Derek, 2026-11-25): foodRestriction ('none' | 'dairy-free' | 'vegetarian' | 'vegan') and allergies (free text, comma-separated) — both optional, both honoured by serveReserveRecipe against each recipe's ingredient list.",
     request: z.object({}),
     response: z.object({
       role: z.enum(["primary", "connected"]),
       policy: undoPolicyShape,
+      timeZone: z.string(),
+      foodRestriction: z.enum(["none", "dairy-free", "vegetarian", "vegan"]),
+      allergies: z.string(),
     }),
     handler: async (
       ctx,
-    ): Promise<{ role: ActorRole; policy: UndoPolicy }> => {
+    ): Promise<{
+      role: ActorRole;
+      policy: UndoPolicy;
+      timeZone: string;
+      foodRestriction: FoodRestriction;
+      allergies: string;
+    }> => {
       return await loadAccountSettings(ctx);
+    },
+  }),
+
+  setRecipePreferences: defineAction({
+    description:
+      "Saves the Recipe Generator preferences (Derek, 2026-11-25): the household's food restriction — 'none', 'dairy-free', 'vegetarian', or 'vegan' — and its allergies as free text (comma-separated, e.g. 'peanuts, shellfish'). Both are optional: 'none' with empty allergies means generation runs with no limitations, exactly as before. From the next serve on, serveReserveRecipe only serves recipes whose ingredient lists honour the restriction and contain none of the allergens; when nothing in the reserve fits it searches the library with the same limitations. Set from the Recipe Generator panel; stored on the one account-settings row alongside the time zone.",
+    request: z.object({
+      foodRestriction: z.enum(["none", "dairy-free", "vegetarian", "vegan"]),
+      allergies: z.string().trim().max(300),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      foodRestriction: z.enum(["none", "dairy-free", "vegetarian", "vegan"]),
+      allergies: z.string(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: true;
+      foodRestriction: FoodRestriction;
+      allergies: string;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const existing = await db.select().from(schema.accountSettings);
+      if (existing.length > 0) {
+        await db
+          .update(schema.accountSettings)
+          .set({
+            foodRestriction: args.foodRestriction,
+            allergies: args.allergies,
+          })
+          .where(eq(schema.accountSettings.id, 1));
+      } else {
+        const current = await loadAccountSettings(ctx);
+        await db.insert(schema.accountSettings).values({
+          id: 1,
+          actingRole: current.role,
+          policyJson: JSON.stringify(current.policy),
+          timeZone: current.timeZone,
+          foodRestriction: args.foodRestriction,
+          allergies: args.allergies,
+        });
+      }
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        foodRestriction: args.foodRestriction,
+        allergies: args.allergies,
+      };
+    },
+  }),
+
+  setTimeZone: defineAction({
+    description:
+      "Sets the app's one clock (Derek, 2026-11-22): the IANA time zone every timestamp, 'today', and day/month boundary in the app is computed and displayed in — Last counted and Updated stamps, Recent changes, the activity and receipt logs, analytics month boundaries, the pay cycle, and calendar 'today', on both sides. Set from Settings on either side (the same single setting). An unrecognised zone name is refused and nothing changes. Default America/Toronto (Eastern).",
+    request: z.object({
+      timeZone: z.string().min(1).max(64),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+      timeZone: z.string(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null; timeZone: string }> => {
+      const current = await loadAccountSettings(ctx);
+      if (!isValidTimeZone(args.timeZone)) {
+        return {
+          ok: false,
+          error: "That time zone isn't recognised — pick one from the list.",
+          timeZone: current.timeZone,
+        };
+      }
+      const db = ctx.db<typeof schema>();
+      const existing = await db.select().from(schema.accountSettings);
+      if (existing.length > 0) {
+        await db
+          .update(schema.accountSettings)
+          .set({ timeZone: args.timeZone })
+          .where(eq(schema.accountSettings.id, 1));
+      } else {
+        await db.insert(schema.accountSettings).values({
+          id: 1,
+          actingRole: current.role,
+          policyJson: JSON.stringify(current.policy),
+          timeZone: args.timeZone,
+        });
+      }
+      ctx.invalidateQueries();
+      return { ok: true, error: null, timeZone: args.timeZone };
     },
   }),
 
@@ -7156,7 +16824,7 @@ export const Actions = {
 
   getPendingSync: defineAction({
     description:
-      "Lists the HIT List items added in this app that have not yet been included in the sync updates to the shared household copy (category, item, stock, store, formal name, SKU), so the sync process can carry them in its next update.",
+      "RETIRED with the Google Sheet: this was the outbox of HIT List items added in the app that still had to be carried to the other app by the sync bridge. That bridge is retired (the other side was dropped) and the app's database is the inventory's authority, so nothing is ever pending sync — this always returns an empty list.",
     request: z.object({}),
     response: z.object({
       pending: z.array(
@@ -7174,57 +16842,33 @@ export const Actions = {
     }),
     handler: async (ctx) => {
       const db = ctx.db<typeof schema>();
-      const rows = await db
-        .select()
-        .from(schema.hitAddedItems)
-        .orderBy(asc(schema.hitAddedItems.id));
-      return {
-        pending: rows
-          .filter((r) => r.syncedAt == null)
-          .map((r) => ({
-            id: r.id,
-            category: r.category,
-            item: r.item,
-            stock: r.stock,
-            store: r.store,
-            formalName: r.formalName,
-            sku: r.sku,
-            createdAt: r.createdAt.toISOString(),
-          })),
-      };
+      void db;
+      return { pending: [] };
     },
   }),
 
   markItemsSynced: defineAction({
     description:
-      "Marks app-added HIT List items as included in the sync updates to the shared household copy, clearing them from the pending-sync queue. Called by the sync process after the update carrying them has been sent.",
+      "RETIRED with the Google Sheet: this marked app-added items as carried by the sync bridge to the other app. The bridge is retired and nothing syncs, so this is a no-op that marks nothing.",
     request: z.object({ ids: z.array(z.number().int().positive()).min(1) }),
     response: z.object({ marked: z.number() }),
     handler: async (ctx, args): Promise<{ marked: number }> => {
-      const db = ctx.db<typeof schema>();
-      let marked = 0;
-      for (const id of args.ids) {
-        const res = await db
-          .update(schema.hitAddedItems)
-          .set({ syncedAt: new Date() })
-          .where(eq(schema.hitAddedItems.id, id))
-          .returning({ id: schema.hitAddedItems.id });
-        marked += res.length;
-      }
-      ctx.invalidateQueries();
-      return { marked };
+      void ctx;
+      void args;
+      return { marked: 0 };
     },
   }),
 
   // ---- Stock adjustments, watch stars, barcode, recipe import -----
-  // Pending stock adjustments are how app-side stock changes reach
-  // the sheet: the app records them, shows effective stock right
-  // away, and Muse's 2-hour auto-scan applies them to the sheet via
-  // getPendingStockAdjustments / markStockAdjustmentsApplied.
+  // Stock changes are applied to the item's count immediately via
+  // recordStockChange and kept in stock_adjustments as the audit
+  // trail. getPendingStockAdjustments / markStockAdjustmentsApplied
+  // remain only as the retired sheet bridge's endpoints (see their
+  // descriptions).
 
   adjustStock: defineAction({
     description:
-      "Adjusts one HIT List item's stock by exactly +1 or −1 from the app (the HIT List steppers and the barcode stock-bump). Any other delta is rejected — larger corrections go through their own dedicated flows, not this one. Records a pending stock adjustment (source 'quick-adjust') the auto-scan will write to the sheet; the app's effective stock changes immediately and never goes below 0. A +1 increase also settles the item's Shopping List entry as Purchased (quantity = the increase) when the item is currently on the Shopping List — the settle adds no stock of its own, since this adjustment already applied the increase.",
+      "Adjusts one HIT List item's stock by exactly +1 or −1 from the app (the HIT List steppers and the barcode stock-bump). Any other delta is rejected — larger corrections go through their own dedicated flows, not this one. Applies the change to the item's stock immediately (never below 0) and records it in the stock-change audit trail (source 'quick-adjust'). A +1 increase also settles the item's Shopping List entry as Purchased (quantity = the increase) when the item is currently on the Shopping List — the settle adds no stock of its own, since this adjustment already applied the increase.",
     request: z.object({
       item: z.string().min(1).max(120),
       delta: z
@@ -7235,6 +16879,7 @@ export const Actions = {
         .refine((d) => d !== 0, {
           message: "Delta must be +1 or −1",
         }),
+      clientOpId: clientOpIdField,
     }),
     response: z.object({
       ok: z.boolean(),
@@ -7248,8 +16893,17 @@ export const Actions = {
       ok: boolean;
       error: string | null;
       stock: number | null;
-    }> => {
-      const db = ctx.db<typeof schema>();
+    }> =>
+      await withClientOp(
+        ctx,
+        "adjustStock",
+        args.clientOpId,
+        async (): Promise<{
+          ok: boolean;
+          error: string | null;
+          stock: number | null;
+        }> => {
+          const db = ctx.db<typeof schema>();
       const { effective } = await loadStockMaps(ctx);
       const key = args.item.trim().toLowerCase();
       const current = effective.get(key);
@@ -7264,8 +16918,7 @@ export const Actions = {
           stock: current,
         };
       }
-      // Record the canonical spelling (the sheet's own) so the
-      // auto-scan can find the row.
+      // Use the inventory's own spelling of the name.
       const [hitRows, addedRows] = await Promise.all([
         db.select().from(schema.hitItems),
         db.select().from(schema.hitAddedItems),
@@ -7275,36 +16928,115 @@ export const Actions = {
         addedRows.find((r) => r.item.trim().toLowerCase() === key)?.item ??
         args.item;
       const { role } = await loadAccountSettings(ctx);
-      const [adj] = await db
-        .insert(schema.stockAdjustments)
-        .values({
-          item: canonical,
-          delta: args.delta,
-          source: "quick-adjust",
-          actor: role,
-        })
-        .returning({ id: schema.stockAdjustments.id });
+      const adj = await recordStockChange(ctx, {
+        item: canonical,
+        delta: args.delta,
+        source: "quick-adjust",
+        actor: role,
+      });
       // Alpha 0.91: a stock INCREASE on the HIT List settles the
       // item's Shopping List entry as Purchased (quantity = the
       // increase) when the item is currently on the list. The
-      // adjustment above already applied the increase, so the
+      // change above already applied the increase, so the
       // settle records no stock of its own.
       if (args.delta > 0) {
         await settleShoppingPurchaseFromRestock(
           ctx,
           canonical,
           args.delta,
-          adj?.id ?? null,
+          adj.id,
         );
       }
       ctx.invalidateQueries();
       return { ok: true, error: null, stock: next };
-    },
+        }),
+  }),
+
+  applyStockUpdate: defineAction({
+    description:
+      "Applies ONE confirmed HIT List stock update of any size (unlike adjustStock's ±1 steppers) as a single audit-trail entry. Callers: (1) the voice-update proposal — item + amount spoken or typed into the List search, e.g. 'gloves need six' — ONLY after the user taps Confirm on its confirmation card; nothing calls this for a proposal before that confirmation; (2) the − / + steppers' batched commit: taps on one item accumulate in the client and the whole run is sent here once as its net delta when the tapping pauses, so a run of taps makes one Activity log entry, not one per tap; (3) the direct stock edit (tapping the stock number between the steppers and typing the exact count), sent as the difference from the saved count, folding any still-queued taps into the same single entry. Applies the full signed delta to the item's stock immediately (never below 0) and records it in the stock-change audit trail. viaVoice records how the entry was made: true (the text arrived by voice — speech recognition or keyboard dictation) writes source 'voice', which the Activity log labels 'Voice entry'; false (typed by hand, batched stepper runs, direct number edits) writes source 'quick-adjust', labelled 'Manual entry'. A stock increase also settles the item's Shopping List entry as Purchased (quantity = the increase) when the item is currently on the Shopping List, exactly as a stepper increase does — the settle adds no stock of its own.",
+    request: z.object({
+      item: z.string().min(1).max(120),
+      delta: z
+        .number()
+        .int()
+        .min(-10000)
+        .max(10000)
+        .refine((d) => d !== 0, {
+          message: "Delta must not be zero",
+        }),
+      viaVoice: z.boolean(),
+      clientOpId: clientOpIdField,
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+      stock: z.number().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: boolean;
+      error: string | null;
+      stock: number | null;
+    }> =>
+      await withClientOp(
+        ctx,
+        "applyStockUpdate",
+        args.clientOpId,
+        async (): Promise<{
+          ok: boolean;
+          error: string | null;
+          stock: number | null;
+        }> => {
+          const db = ctx.db<typeof schema>();
+      const { effective } = await loadStockMaps(ctx);
+      const key = args.item.trim().toLowerCase();
+      const current = effective.get(key);
+      if (current == null) {
+        return { ok: false, error: "That item isn't on the HIT List.", stock: null };
+      }
+      const next = current + args.delta;
+      if (next < 0) {
+        return {
+          ok: false,
+          error: "Stock can't go below 0.",
+          stock: current,
+        };
+      }
+      // Use the inventory's own spelling of the name.
+      const [hitRows, addedRows] = await Promise.all([
+        db.select().from(schema.hitItems),
+        db.select().from(schema.hitAddedItems),
+      ]);
+      const canonical =
+        hitRows.find((r) => r.item.trim().toLowerCase() === key)?.item ??
+        addedRows.find((r) => r.item.trim().toLowerCase() === key)?.item ??
+        args.item;
+      const { role } = await loadAccountSettings(ctx);
+      const adj = await recordStockChange(ctx, {
+        item: canonical,
+        delta: args.delta,
+        source: args.viaVoice ? "voice" : "quick-adjust",
+        actor: role,
+      });
+      if (args.delta > 0) {
+        await settleShoppingPurchaseFromRestock(
+          ctx,
+          canonical,
+          args.delta,
+          adj.id,
+        );
+      }
+      ctx.invalidateQueries();
+      return { ok: true, error: null, stock: next };
+        }),
   }),
 
   getPendingStockAdjustments: defineAction({
     description:
-      "Lists the app-side stock adjustments (from Shopping List per-item Purchased confirmations, the HIT List +/− steppers, usage deductions and undos, stocktake corrections, and purchase undos) that have not yet been applied to the Google Sheet, oldest first, so the auto-scan can write them to the HIT List tab.",
+      "RETIRED with the Google Sheet: this listed the stock changes still waiting to be written into the sheet. The retirement folded every waiting change into the counts, and every change since is saved to the count directly — nothing is ever pending, so this always returns an empty list.",
     request: z.object({}),
     response: z.object({
       pending: z.array(
@@ -7319,27 +17051,14 @@ export const Actions = {
     }),
     handler: async (ctx) => {
       const db = ctx.db<typeof schema>();
-      const rows = await db
-        .select()
-        .from(schema.stockAdjustments)
-        .orderBy(asc(schema.stockAdjustments.id));
-      return {
-        pending: rows
-          .filter((r) => r.appliedAt == null && r.undone === 0)
-          .map((r) => ({
-            id: r.id,
-            item: r.item,
-            delta: r.delta,
-            source: r.source,
-            createdAt: r.createdAt.toISOString(),
-          })),
-      };
+      void db;
+      return { pending: [] };
     },
   }),
 
   markStockAdjustmentsApplied: defineAction({
     description:
-      "Marks pending stock adjustments as written to the Google Sheet, clearing their 'pending' markers in the app. Called by the auto-scan after it updates the HIT List tab.",
+      "RETIRED with the Google Sheet: this marked stock changes as written into the sheet. Every change is already in the count (applied_at is stamped when the change is recorded), so this only re-stamps the given rows' applied_at and changes no count.",
     request: z.object({ ids: z.array(z.number().int().positive()).min(1) }),
     response: z.object({ marked: z.number() }),
     handler: async (ctx, args): Promise<{ marked: number }> => {
@@ -7390,7 +17109,7 @@ export const Actions = {
 
   logUsage: defineAction({
     description:
-      "Logs usage (the Meal Planner calendar's per-pick 'Eaten ✓' button, which sends the meal's protein deductions at recipe amounts): writes one usage_log entry per used item and, for deductions, a pending stock adjustment (source 'usage', negative delta) through the existing queue the auto-scan applies to the sheet. 'Used some' entries log with no deduction. When a pick's Eaten tap has nothing tracked to deduct (no protein chosen, or the chosen proteins aren't on the HIT List), the client sends a single zero-deduction 'Used some' marker entry (its item is the meal's first protein name, or the meal name when it has none) so the pick still lands in loggedPickIds and shows as eaten — with getUsageLog's noDeductionPickIds flagging that nothing was deducted. Picking a meal never calls this — only tapping Eaten does. (The HIT List's old per-item quick-use button/sheet was removed; historical 'manual' entries remain in the log.)",
+      "Logs usage (the Meal Planner calendar's per-pick 'Eaten ✓' button, which sends the meal's protein deductions at recipe amounts): writes one usage_log entry per used item and, for deductions, a stock change (source 'usage', negative delta) applied to the item's count immediately. 'Used some' entries log with no deduction. When a pick's Eaten tap has nothing tracked to deduct (no protein chosen, or the chosen proteins aren't on the HIT List), the client sends a single zero-deduction 'Used some' marker entry (its item is the meal's first protein name, or the meal name when it has none) so the pick still lands in loggedPickIds and shows as eaten — with getUsageLog's noDeductionPickIds flagging that nothing was deducted. Picking a meal never calls this — only tapping Eaten does. (The HIT List's old per-item quick-use button/sheet was removed; historical 'manual' entries remain in the log.)",
     request: z.object({
       entries: z
         .array(
@@ -7468,7 +17187,7 @@ export const Actions = {
           actor: role,
         });
         if (deducted > 0) {
-          await db.insert(schema.stockAdjustments).values({
+          await recordStockChange(ctx, {
             item: name,
             delta: -deducted,
             source: "usage",
@@ -7621,7 +17340,7 @@ export const Actions = {
 
   undoUsage: defineAction({
     description:
-      "Undoes one usage-log entry: marks it undone and, if it deducted stock, records a reversing pending stock adjustment (+units, source 'usage-undo') through the existing queue.",
+      "Undoes one usage-log entry: marks it undone and, if it deducted stock, reverses the deduction in the item's count (+units, recorded with source 'usage-undo').",
     request: z.object({ id: z.number().int().positive() }),
     response: z.object({
       ok: z.boolean(),
@@ -7632,7 +17351,7 @@ export const Actions = {
 
   undoPickEaten: defineAction({
     description:
-      "Undoes a Meal Planner pick's whole 'Eaten' tap from the pick row itself (Beta 0.01 batch, audit #5): every non-undone usage-log entry logged for the pick is marked undone and each deduction is reversed with a pending stock adjustment (+units, source 'usage-undo') through the existing queue — the same reversal undoUsage performs per entry, applied to the tap as a whole. The pick returns to its un-eaten state and can be marked eaten again. A pick with no active usage logged reports an error and changes nothing.",
+      "Undoes a Meal Planner pick's whole 'Eaten' tap from the pick row itself (Beta 0.01 batch, audit #5): every non-undone usage-log entry logged for the pick is marked undone and each deduction is reversed in the item's count (+units, recorded with source 'usage-undo') — the same reversal undoUsage performs per entry, applied to the tap as a whole. The pick returns to its un-eaten state and can be marked eaten again. A pick with no active usage logged reports an error and changes nothing.",
     request: z.object({ pickId: z.number().int().positive() }),
     response: z.object({
       ok: z.boolean(),
@@ -7645,7 +17364,7 @@ export const Actions = {
 
   recordStocktake: defineAction({
     description:
-      "Records the confirmed result of a HIT List stocktake: for each counted item whose counted value differs from its current effective stock, records ONE pending stock adjustment for the full difference (source 'stocktake', any size — unlike adjustStock, which stays clamped to ±1) through the same queue the auto-scan applies to the sheet. Items whose count matches their effective stock record nothing, and an empty or all-matching counts list records nothing. The sheet itself is never written here. A counted INCREASE for an item currently on the Shopping List also settles that shopping entry as Purchased (quantity = the increase), adding no stock beyond the stocktake adjustment itself.",
+      "Records the confirmed result of a HIT List stocktake: for each counted item whose counted value differs from its current effective stock, applies the full difference to the item's count (recorded in the audit trail with source 'stocktake', any size — unlike adjustStock, which stays clamped to ±1). Items whose count matches their current stock record nothing, and an empty or all-matching counts list records nothing. A counted INCREASE for an item currently on the Shopping List also settles that shopping entry as Purchased (quantity = the increase), adding no stock beyond the stocktake adjustment itself.",
     request: z.object({
       counts: z
         .array(
@@ -7655,6 +17374,7 @@ export const Actions = {
           }),
         )
         .max(500),
+      clientOpId: clientOpIdField,
     }),
     response: z.object({
       ok: z.boolean(),
@@ -7682,8 +17402,23 @@ export const Actions = {
         delta: number;
       }[];
       error: string | null;
-    }> => {
-      const db = ctx.db<typeof schema>();
+    }> =>
+      await withClientOp(
+        ctx,
+        "recordStocktake",
+        args.clientOpId,
+        async (): Promise<{
+          ok: boolean;
+          recorded: number;
+          changes: {
+            item: string;
+            from: number;
+            to: number;
+            delta: number;
+          }[];
+          error: string | null;
+        }> => {
+          const db = ctx.db<typeof schema>();
       const { effective } = await loadStockMaps(ctx);
       const [hitRows, addedRows] = await Promise.all([
         db.select().from(schema.hitItems),
@@ -7731,50 +17466,35 @@ export const Actions = {
       // Alpha 0.91: a counted INCREASE for an item currently on
       // the Shopping List also settles that shopping entry as
       // Purchased (quantity = the increase). The settle needs each
-      // increase's own adjustment id, so increases are inserted
-      // one by one; the remaining changes keep the batch insert.
-      // Either way the stocktake adjustment is the only stock
-      // recorded — the settle adds none of its own.
-      const increases = changes.filter((ch) => ch.delta > 0);
-      const others = changes.filter((ch) => ch.delta <= 0);
+      // increase's own adjustment id, so every change is recorded
+      // one by one through recordStockChange. Either way the
+      // stocktake change is the only stock recorded — the settle
+      // adds none of its own.
       const { role } = await loadAccountSettings(ctx);
-      if (others.length > 0) {
-        const statements: BatchItem<"sqlite">[] = others.map((ch) =>
-          db.insert(schema.stockAdjustments).values({
-            item: ch.item,
-            delta: ch.delta,
-            source: "stocktake",
-            actor: role,
-          }),
-        );
-        const [first, ...rest] = statements;
-        if (first) await db.batch([first, ...rest]);
-      }
-      for (const ch of increases) {
-        const [adj] = await db
-          .insert(schema.stockAdjustments)
-          .values({
-            item: ch.item,
-            delta: ch.delta,
-            source: "stocktake",
-            actor: role,
-          })
-          .returning({ id: schema.stockAdjustments.id });
-        await settleShoppingPurchaseFromRestock(
-          ctx,
-          ch.item,
-          ch.delta,
-          adj?.id ?? null,
-        );
+      for (const ch of changes) {
+        const adj = await recordStockChange(ctx, {
+          item: ch.item,
+          delta: ch.delta,
+          source: "stocktake",
+          actor: role,
+        });
+        if (ch.delta > 0) {
+          await settleShoppingPurchaseFromRestock(
+            ctx,
+            ch.item,
+            ch.delta,
+            adj.id,
+          );
+        }
       }
       ctx.invalidateQueries();
       return { ok: true, recorded: changes.length, changes, error: null };
-    },
+        }),
   }),
 
   getActivityLog: defineAction({
     description:
-      "Returns the HIT List Activity log: usage entries (Eaten deductions and 'used some' markers from usage_log), purchase confirmations (from purchase_log, written by confirmPurchased), AND direct stock adjustments from the HIT List +/− steppers and stocktakes (stock_adjustments with source 'quick-adjust' / 'stocktake') merged newest-first, up to 40 entries, each labelled by kind ('used' | 'purchased' | 'adjusted') with item, quantity, source, time, and undone state. A stepper/stocktake adjustment that settled a Shopping List purchase is represented by its purchase entry alone (the purchase entry's Undo reverses that adjustment), so it is not listed twice. Undone entries are included and flagged; an undone entry cannot be undone again (undoUsage / undoPurchase / undoStockAdjustment refuse it).",
+      "Returns the HIT List Activity log: usage entries (Eaten deductions and 'used some' markers from usage_log), purchase confirmations (from purchase_log, written by confirmPurchased), AND direct stock adjustments from the HIT List +/− steppers, stocktakes and confirmed voice updates (stock_adjustments with source 'quick-adjust' / 'stocktake' / 'voice') merged newest-first, keeping only the 15 most recent entries (Derek's request — older entries drop off the log, oldest first, as new ones arrive; the underlying records stay, since pending adjustments still count toward stock and the entries anchor the Settings Undo), each labelled by kind ('used' | 'purchased' | 'adjusted') with item, quantity, source, time, and undone state. An adjustment entry's source label names how the entry was made (Derek's request): 'Voice entry' for a confirmed voice update, 'Manual entry' for the steppers, 'Stocktake' for a stocktake. A stepper/stocktake/voice adjustment that settled a Shopping List purchase is represented by its purchase entry alone (the purchase entry's Undo reverses that adjustment), so it is not listed twice. Undone entries are included and flagged; an undone entry cannot be undone again (undoUsage / undoPurchase / undoStockAdjustment refuse it).",
     request: z.object({}),
     response: z.object({
       entries: z.array(
@@ -7808,17 +17528,17 @@ export const Actions = {
           .select()
           .from(schema.usageLog)
           .orderBy(desc(schema.usageLog.id))
-          .limit(40),
+          .limit(20),
         db
           .select()
           .from(schema.purchaseLog)
           .orderBy(desc(schema.purchaseLog.id))
-          .limit(40),
+          .limit(20),
         db
           .select()
           .from(schema.stockAdjustments)
           .orderBy(desc(schema.stockAdjustments.id))
-          .limit(60),
+          .limit(40),
       ]);
       // Adjustments a purchase entry points at are that
       // purchase's stock change — the purchase entry (and its
@@ -7858,7 +17578,9 @@ export const Actions = {
         ...adjustmentRows
           .filter(
             (r) =>
-              (r.source === "quick-adjust" || r.source === "stocktake") &&
+              (r.source === "quick-adjust" ||
+                r.source === "stocktake" ||
+                r.source === "voice") &&
               !purchaseAdjustmentIds.has(r.id),
           )
           .map((r) => ({
@@ -7868,7 +17590,12 @@ export const Actions = {
             item: r.item,
             quantity: r.delta,
             usedSome: false,
-            source: r.source === "stocktake" ? "Stocktake" : "Stock stepper",
+            source:
+              r.source === "stocktake"
+                ? "Stocktake"
+                : r.source === "voice"
+                  ? "Voice entry"
+                  : "Manual entry",
             createdAt: r.createdAt.toISOString(),
             undone: r.undone === 1,
             ...undoMeta(
@@ -7881,7 +17608,10 @@ export const Actions = {
           })),
       ]
         .sort((a, b) => b.ts - a.ts)
-        .slice(0, 40)
+        // The log keeps only the 15 most recent entries
+        // (Derek's request); everything older drops off here,
+        // oldest first.
+        .slice(0, 15)
         .map(({ ts: _ts, ...entry }) => entry);
       return { entries: merged };
     },
@@ -7901,7 +17631,7 @@ export const Actions = {
 
   undoPurchase: defineAction({
     description:
-      "Undoes one purchase-log entry (a Shopping List Purchased confirmation): marks it undone and reverses its stock effect. If the purchase's stock adjustment is still pending, the adjustment row is deleted outright; if the auto-scan has already applied it to the sheet, a compensating negative pending adjustment for the same quantity is recorded (source 'purchase-undo') so the next auto-scan corrects the sheet. The item's checked rows also lose their Purchased stamp, so it can be confirmed again. An already-undone purchase records nothing and reports an error.",
+      "Undoes one purchase-log entry (a Shopping List Purchased confirmation — including one a receipt confirmation's inventory update settled, Beta 0.25): marks it undone and reverses its stock effect. If the purchase's stock adjustment is still pending, the adjustment row is deleted outright; if the auto-scan has already applied it to the sheet, a compensating negative pending adjustment for the same quantity is recorded (source 'purchase-undo') so the next auto-scan corrects the sheet. A receipt scan's adjustment is the one exception to the deletion: it is marked undone instead (with a compensating 'receipt-undo' adjustment when already applied), because the scan's own Undo / Restore works off those rows. The item's checked rows also lose their Purchased stamp, so it can be confirmed again. An already-undone purchase records nothing and reports an error.",
     request: z.object({ id: z.number().int().positive() }),
     response: z.object({
       ok: z.boolean(),
@@ -7912,7 +17642,7 @@ export const Actions = {
 
   setItemExpiry: defineAction({
     description:
-      "Sets or clears the optional expiry date of one HIT List item (app-side display data only — never written to the sheet, never synced). Pass a 'YYYY-MM-DD' date to set it, or null to clear it. The item must be on the HIT List (sheet rows and app-added items both count); the record is keyed by the item's canonical name.",
+      "Sets or clears the optional expiry date of one HIT List item (app-side display data only). Pass a 'YYYY-MM-DD' date to set it, or null to clear it. The item must be on the HIT List (inventory rows and app-added items both count); the record is keyed by the item's canonical name.",
     request: z.object({
       item: z.string().min(1).max(120),
       date: z
@@ -7967,9 +17697,107 @@ export const Actions = {
     },
   }),
 
+  scanHitBarcodePhoto: defineAction({
+    description:
+      "Reads the numbers printed under a barcode in a photo for the HIT List's scan-to-add — Derek's numbers-focused scanner: the camera aims at the human-readable digit strip under the bars, not at the bars themselves, because bar decoding kept failing to lock on on his phone. The model reads only the printed digits (and the product name on the label, when legible); the digits are returned as the code ONLY when they pass the UPC-A / EAN-13 / EAN-8 check digit, so a misread digit can never become a wrong lookup — when the check fails, the raw digits come back unvalidated (code null) for the user to correct by hand. Records nothing: a validated code goes through the usual lookupBarcode flow.",
+    request: z.object({
+      image: z.object({
+        dataBase64: z.string().min(1).max(20_000_000),
+        mimeType: z.string().min(1).max(100),
+      }),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+      code: z.string().nullable(),
+      digitsRead: z.string().nullable(),
+      productName: z.string().nullable(),
+      note: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: boolean;
+      error: string | null;
+      code: string | null;
+      digitsRead: string | null;
+      productName: string | null;
+      note: string | null;
+    }> => {
+      const fail = (error: string) => ({
+        ok: false,
+        error,
+        code: null,
+        digitsRead: null,
+        productName: null,
+        note: null,
+      });
+      const mime = args.image.mimeType.trim().toLowerCase();
+      if (mime !== "image/jpeg" && mime !== "image/png") {
+        return fail(
+          "That photo type isn't supported — use a JPEG or PNG photo of the barcode numbers.",
+        );
+      }
+      let read: z.infer<typeof hitBarcodePhotoExtraction>;
+      try {
+        read = await ctx.inference.complete(
+          [
+            "Look at the barcode in this photo and read ONLY the numbers printed under the bars — the human-readable digit strip. Do not try to decode the bars themselves.",
+            "Return digits — those printed digits exactly, in order, with no spaces or other characters; null when the digit strip isn't legible. Do not guess a digit you cannot read clearly.",
+            "Return productName — the product name printed on the label, exactly as written; null when no name is legible.",
+            "Return note — one short line: what the photo shows, or why the numbers couldn't be read.",
+          ].join("\n"),
+          {
+            images: [
+              {
+                dataBase64: args.image.dataBase64,
+                mimeType: mime,
+                caption:
+                  "A photo of a product barcode, framed on the numbers printed under the bars",
+              },
+            ],
+            schema: hitBarcodePhotoExtraction,
+            timeout_secs: 120,
+          },
+        );
+      } catch {
+        return fail(
+          "That photo couldn't be read. Try again with the numbers under the barcode large, straight-on and in focus.",
+        );
+      }
+      const digitsRead = read.digits?.replace(/\D/g, "") || null;
+      const productName = read.productName?.trim()
+        ? read.productName.trim()
+        : null;
+      const note = read.note?.trim()
+        ? read.note.trim().slice(0, 300)
+        : null;
+      if (!digitsRead) {
+        return {
+          ok: false,
+          error:
+            "No barcode numbers could be read off that photo. Get closer, so the digits printed under the barcode fill the frame and are in focus.",
+          code: null,
+          digitsRead: null,
+          productName,
+          note,
+        };
+      }
+      return {
+        ok: true,
+        error: null,
+        code: validatedBarcodeCode(digitsRead),
+        digitsRead,
+        productName,
+        note,
+      };
+    },
+  }),
+
   lookupBarcode: defineAction({
     description:
-      "Looks up a barcode / UPC for the Add Item form's scan-to-add. First checks the SKUs recorded on app-added HIT List items: a match returns the existing item (outcome 'existing') so the user can bump its stock instead of adding a duplicate. Otherwise starts a background lookup (product databases / web) whose result lands via saveBarcodeLookup — poll getBarcodeLookup, which also name-matches a resolved product against the whole HIT List so sheet items can surface as 'existing' too. The code itself is always returned so the form can fill the SKU field even when nothing resolves.",
+      "Looks up a barcode / UPC for the Add Item form's scan-to-add. First checks the SKUs recorded on app-added HIT List items: a match returns the existing item (outcome 'existing') so the user can bump its stock instead of adding a duplicate. Next checks the crowdsourced barcode library (Open Food Facts / Open Products Facts / Open Beauty Facts, Canadian products only) directly: a hit is saved as the lookup's result at once, so getBarcodeLookup resolves it on its first poll and the form populates with the product's name. Only when the library doesn't know the code does it start the older background lookup — restricted to Canadian websites, and a product it finds is suggested only when a Canadian source page confirms it is sold in Canada (enforced in saveBarcodeLookup) — whose result lands via saveBarcodeLookup. A stored result whose note carries no Canadian confirmation (e.g. saved before that rule) is not suggested again: the lookup re-runs under the current rules. A stored honest 'not found' stands for a day; a scan after that re-runs the library check and the background search, so a code the sources have since learned (or a better search) can still resolve. A code the user confirmed themselves (confirmBarcodeProduct) resolves from that stored confirmation, labelled as theirs. Poll getBarcodeLookup, which also name-matches a resolved product against the whole HIT List so sheet items can surface as 'existing' too. The code itself is always returned so the form can fill the SKU field even when nothing resolves.",
     request: z.object({ code: z.string().trim().min(4).max(40) }),
     response: z.object({
       outcome: z.enum(["existing", "pending"]),
@@ -8004,9 +17832,128 @@ export const Actions = {
         .select()
         .from(schema.barcodeLookups)
         .where(eq(schema.barcodeLookups.code, code));
-      if (!existing[0]) {
+      let row = existing[0];
+      // Canadian confirmation rule: a stored product name is only
+      // ever suggested when its note carries a Canadian
+      // confirmation — the crowdsourced library's "(Canadian
+      // product)" tag, a fallback result's "Canadian source:"
+      // citation, or the user's own confirmation ("Confirmed
+      // by you as a Canadian product", confirmBarcodeProduct).
+      // A name saved any other way (e.g. by the old
+      // unrestricted web fallback) is reset here and the lookup
+      // re-runs under the current rules. A stored honest
+      // "not found" (done, no name) stands for a day, then
+      // re-runs too (see the stale-not-found reset below).
+      if (
+        row &&
+        row.status === "done" &&
+        row.formalName != null &&
+        !(
+          typeof row.note === "string" &&
+          (row.note.includes("(Canadian product)") ||
+            row.note.includes("Canadian source:") ||
+            row.note.includes("Confirmed by you as a Canadian product"))
+        )
+      ) {
+        await db
+          .update(schema.barcodeLookups)
+          .set({
+            status: "pending",
+            formalName: null,
+            note: null,
+            createdAt: new Date(),
+            resolvedAt: null,
+          })
+          .where(eq(schema.barcodeLookups.code, code));
+        row = {
+          ...row,
+          status: "pending",
+          formalName: null,
+          note: null,
+          createdAt: new Date(),
+          resolvedAt: null,
+        };
+      }
+      // A stored honest "not found" stands for a day, then a
+      // fresh scan re-runs the lookup (Derek, 2026-11-19: his
+      // Purell hand sanitizer, code 073852043433, is a Canadian
+      // product the library doesn't carry and no Canadian page
+      // the fallback found listed by code — once the lookup
+      // improves, rescanning must be able to benefit instead of
+      // the first miss standing forever). The crowd check and
+      // the background search below both re-run; an immediate
+      // rescan within the day still answers at once from the
+      // stored row, so repeated scans never queue repeated
+      // searches.
+      if (
+        row &&
+        row.status === "done" &&
+        row.formalName == null &&
+        row.resolvedAt != null &&
+        Date.now() - new Date(row.resolvedAt).getTime() >
+          24 * 3600 * 1000
+      ) {
+        await db
+          .update(schema.barcodeLookups)
+          .set({
+            status: "pending",
+            note: null,
+            createdAt: new Date(),
+            resolvedAt: null,
+          })
+          .where(eq(schema.barcodeLookups.code, code));
+        row = {
+          ...row,
+          status: "pending",
+          note: null,
+          createdAt: new Date(),
+          resolvedAt: null,
+        };
+      }
+      // Crowdsourced barcode library, Canadian products only:
+      // when the library knows this code, the lookup is done
+      // right here — no background task, no wait. The result is
+      // stored on the lookup row exactly the way saveBarcodeLookup
+      // stores a background result, so getBarcodeLookup (and its
+      // name-match against the HIT List) works unchanged: the
+      // form populates with the identified product, or offers the
+      // existing-item stock bump when the name matches the list.
+      if (!row || row.status !== "done") {
+        const crowd = await lookupCrowdsourcedBarcode(code);
+        if (crowd) {
+          const note =
+            `Identified by ${crowd.source}, the crowdsourced barcode library (Canadian product).`;
+          if (!row) {
+            await db.insert(schema.barcodeLookups).values({
+              code,
+              status: "done",
+              formalName: crowd.formalName,
+              note,
+              resolvedAt: new Date(),
+            });
+          } else {
+            await db
+              .update(schema.barcodeLookups)
+              .set({
+                status: "done",
+                formalName: crowd.formalName,
+                note,
+                resolvedAt: new Date(),
+              })
+              .where(eq(schema.barcodeLookups.code, code));
+          }
+          ctx.invalidateQueries();
+          return {
+            outcome: "pending" as const,
+            code,
+            matchedItem: null,
+            matchedFormalName: null,
+          };
+        }
+      }
+      if (!row) {
         await db.insert(schema.barcodeLookups).values({ code });
-      } else if (existing[0].status === "failed") {
+      } else if (row.status === "failed") {
         // Restart the lookup; createdAt restarts too, so the
         // stuck-pending sweep in getBarcodeLookup measures the
         // new attempt, not the original one.
@@ -8021,8 +17968,8 @@ export const Actions = {
           })
           .where(eq(schema.barcodeLookups.code, code));
       } else if (
-        existing[0].status === "pending" &&
-        isStuckPending(existing[0].createdAt)
+        row.status === "pending" &&
+        isStuckPending(row.createdAt)
       ) {
         // The earlier attempt never reported back; the spawn
         // below is a fresh attempt, so restart its clock too.
@@ -8031,15 +17978,25 @@ export const Actions = {
           .set({ createdAt: new Date() })
           .where(eq(schema.barcodeLookups.code, code));
       }
-      if (!existing[0] || existing[0].status !== "done") {
+      if (!row || row.status !== "done") {
+        // The code's other spelling: a 12-digit UPC-A and the
+        // same code padded to a 13-digit EAN-13 with a leading
+        // 0 are the SAME barcode, and Canadian pages print
+        // either one — the fallback search must try both.
+        const altCode =
+          code.length === 12
+            ? `0${code}`
+            : code.length === 13 && code.startsWith("0")
+              ? code.slice(1)
+              : null;
         const result = await ctx.agent.spawnTask(
           [
-            `Look up the product for barcode / UPC "${code}" for a household inventory app.`,
+            `Look up the product for barcode / UPC "${code}"${altCode ? ` (same barcode, other spelling: "${altCode}")` : ""} for a household inventory app. CANADIAN PRODUCTS ONLY — read the rules below before searching.`,
             "",
-            "1. Search the web and product databases (e.g. Open Food Facts, UPC lookup sites, retailer listings) for this exact code.",
-            "2. If the code resolves to a specific product, note its full formal product name — brand, product, and size exactly as sold (e.g. \"Kirkland Signature Sea Salt, Fine Grain, 850 g\"). Use only what a page you opened actually shows; if sources disagree or the code doesn't resolve, treat it as unresolved.",
-            `3. Call the saveBarcodeLookup action exactly once with { code: "${code}", formalName: <the formal name, or null when unresolved>, note: <one short line about what you found, or why it couldn't be resolved> }.`,
-            "Do not invent a product for a code you could not resolve.",
+            `1. Search ONLY Canadian websites for this exact code — try BOTH spellings${altCode ? ` ("${code}" and "${altCode}")` : ""}: Canadian retailers' own sites (for example loblaws.ca, walmart.ca, sobeys.com, metro.ca, canadiantire.ca, costco.ca, amazon.ca, well.ca, shoppersdrugmart.ca, saveonfoods.com, staples.ca, uline.ca, grandandtoy.ca, londondrugs.com, rexall.ca), Canadian (.ca) manufacturer or brand pages, and Canadian product listings. Open the product page itself, not just a search-results page: retailers print the UPC in the page's specifications / details section, which is where the code usually appears. Do NOT search or rely on non-Canadian sites (no amazon.com, walmart.com, upcitemdb, or other US/international UPC databases) — a product found only there does not count.`,
+            "2. Suggest a product ONLY when a Canadian website you actually opened lists this exact barcode (either spelling) for it — that listing is the confirmation the product is sold in Canada. Note its full formal product name — brand, product, and size exactly as sold (e.g. \"Kirkland Signature Sea Salt, Fine Grain, 850 g\") — and keep that Canadian page's exact URL. If the code resolves only on non-Canadian sites, or doesn't resolve on a Canadian site, treat it as unresolved.",
+            `3. Call the saveBarcodeLookup action exactly once with { code: "${code}", formalName: <the formal name, or null when unresolved>, note: <one short line naming the Canadian site that lists this code, or why no Canadian site resolved it>, sourceUrl: <the exact URL of the Canadian page that lists this code for this product, or null when unresolved> }. The server re-checks sourceUrl by fetching the page itself: a name saved without a Canadian source page, with a page that doesn't back it, or with a page the server cannot open and re-check (bot-walled, erroring, unreachable) is discarded and never suggested — so prefer a Canadian page that loads plainly over one behind a bot wall when both list the code.`,
+            "Do not invent a product for a code you could not resolve on a Canadian website.",
           ].join("\n"),
           { expectsAction: "saveBarcodeLookup", dedupeKey: `hit-barcode-${code}` },
         );
@@ -8144,16 +18101,47 @@ export const Actions = {
 
   saveBarcodeLookup: defineAction({
     description:
-      "Saves the result of a barcode lookup: the formal product name the code resolves to, or null when it couldn't be resolved. Called by the barcode-lookup agent task; a null name is an honest 'not found', never a guess.",
+      "Saves the result of a barcode lookup: the formal product name the code resolves to, or null when it couldn't be resolved. Called by the barcode-lookup agent task; a null name is an honest 'not found', never a guess. Canadian confirmation is enforced here: a non-null formalName is stored only with a sourceUrl on a Canadian website (.ca, or a known Canadian retailer domain) that lists this code — the page is re-fetched from the server and must carry the barcode or the product's name. Anything else discards the name and stores an honest unresolved result whose note says the product couldn't be confirmed as a Canadian product: a missing/non-Canadian source, a 404 page, a fetched page that backs neither, or a page the server cannot re-open or re-check for any reason (retailer bot wall, timeout, unreachable) — a Canadian host alone never confirms a product.",
     request: z.object({
       code: z.string().min(4).max(40),
       formalName: z.string().max(200).nullable().default(null),
       note: z.string().max(300).nullable().default(null),
+      // The Canadian page that lists this code for this product —
+      // required whenever formalName is non-null (see description).
+      sourceUrl: z.string().max(600).nullable().default(null),
     }),
     response: z.object({ saved: z.boolean() }),
     handler: async (ctx, args): Promise<{ saved: boolean }> => {
       const db = ctx.db<typeof schema>();
       const code = args.code.replace(/\s/g, "");
+      // Canadian confirmation gate (see verifyCanadianBarcodeSource):
+      // an unconfirmed name is never stored as a suggestion — the
+      // lookup resolves as an honest not-found whose note explains
+      // that only Canadian-confirmed products are suggested.
+      let formalName = args.formalName;
+      let note = args.note;
+      if (formalName) {
+        const verdict = args.sourceUrl
+          ? await verifyCanadianBarcodeSource(args.sourceUrl, code, formalName)
+          : { confirmed: false, host: null, rechecked: false };
+        if (!verdict.confirmed || !verdict.host) {
+          // Not confirmed — including a cited Canadian page this
+          // server could not re-open or re-check (bot wall,
+          // timeout, unreachable): no suggestion is stored.
+          note = !args.sourceUrl
+            ? "That code resolved to a product, but no Canadian source was cited for it — only products confirmed on a Canadian website are suggested."
+            : verdict.host && !verdict.rechecked
+              ? "That code resolved to a product, but the Canadian page cited for it couldn't be re-opened to re-check it, so it couldn't be confirmed as a Canadian product — only products confirmed on a Canadian website are suggested."
+              : "That code resolved to a product, but it couldn't be confirmed as a Canadian product — only products confirmed on a Canadian website are suggested.";
+          formalName = null;
+        } else {
+          // Confirmed now always means the page was fetched and
+          // re-checked here (see verifyCanadianBarcodeSource).
+          const base = (args.note ?? "").trim();
+          const citation = `Canadian source: ${verdict.host} — re-checked: the page carries this product.`;
+          note = (base ? `${base} ${citation}` : citation).slice(0, 400);
+        }
+      }
       const rows = await db
         .select()
         .from(schema.barcodeLookups)
@@ -8162,8 +18150,83 @@ export const Actions = {
         await db.insert(schema.barcodeLookups).values({
           code,
           status: "done",
+          formalName,
+          note,
+          resolvedAt: new Date(),
+        });
+      } else {
+        await db
+          .update(schema.barcodeLookups)
+          .set({
+            status: "done",
+            formalName,
+            note,
+            resolvedAt: new Date(),
+          })
+          .where(eq(schema.barcodeLookups.code, code));
+      }
+      ctx.invalidateQueries();
+      return { saved: true };
+    },
+  }),
+
+  confirmBarcodeProduct: defineAction({
+    description:
+      "Records the user's own contribution for a barcode the crowdsourced library doesn't carry and no Canadian page could confirm — the 'contribute this barcode' flow offered on both sides whenever a scan comes back unrecognized: the user, holding the physical product, attests it is sold in Canada and supplies its formal name, plus optional brand, size / quantity and category details, which are stored in the row's note alongside the confirmation. The contribution is stored on the code's barcode_lookups row with the 'Confirmed by you as a Canadian product' note, so lookupBarcode / getBarcodeLookup resolve the code with that name from then on (labelled as the user's contribution, never as a library or retailer identification), and scanBitBarcode returns it as the scan's identification too — one contribution teaches both the HIT scan-to-add and the BIT Inventory Checks scanner. It never overwrites a name the library or a re-checked Canadian source already confirmed for the code — those stand and are returned as-is.",
+    request: z.object({
+      code: z.string().trim().min(4).max(40),
+      formalName: z.string().trim().min(1).max(200),
+      brand: z.string().trim().max(120).nullable().optional(),
+      quantity: z.string().trim().max(60).nullable().optional(),
+      categories: z.string().trim().max(200).nullable().optional(),
+    }),
+    response: z.object({
+      saved: z.boolean(),
+      formalName: z.string(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ saved: boolean; formalName: string }> => {
+      const db = ctx.db<typeof schema>();
+      const code = args.code.replace(/\s/g, "");
+      const rows = await db
+        .select()
+        .from(schema.barcodeLookups)
+        .where(eq(schema.barcodeLookups.code, code));
+      const row = rows[0];
+      // A library- or source-confirmed name already on file is
+      // stronger evidence than the user's say-so: keep it.
+      if (
+        row &&
+        row.status === "done" &&
+        row.formalName != null &&
+        typeof row.note === "string" &&
+        (row.note.includes("(Canadian product)") ||
+          row.note.includes("Canadian source:"))
+      ) {
+        return { saved: false, formalName: row.formalName };
+      }
+      // The contribution's extra details (brand, size, category)
+      // ride in the note after the confirmation marker, so the
+      // stored row carries everything the contributor gave and
+      // the marker checks above keep matching.
+      const detailBits: string[] = [];
+      if (args.brand?.trim()) detailBits.push(`Brand: ${args.brand.trim()}`);
+      if (args.quantity?.trim())
+        detailBits.push(`Size: ${args.quantity.trim()}`);
+      if (args.categories?.trim())
+        detailBits.push(`Category: ${args.categories.trim()}`);
+      const note =
+        detailBits.length > 0
+          ? `${USER_CONFIRMED_BARCODE_NOTE} ${detailBits.join(" · ")}`
+          : USER_CONFIRMED_BARCODE_NOTE;
+      if (!row) {
+        await db.insert(schema.barcodeLookups).values({
+          code,
+          status: "done",
           formalName: args.formalName,
-          note: args.note,
+          note,
           resolvedAt: new Date(),
         });
       } else {
@@ -8172,13 +18235,99 @@ export const Actions = {
           .set({
             status: "done",
             formalName: args.formalName,
-            note: args.note,
+            note,
             resolvedAt: new Date(),
           })
           .where(eq(schema.barcodeLookups.code, code));
       }
       ctx.invalidateQueries();
-      return { saved: true };
+      return { saved: true, formalName: args.formalName };
+    },
+  }),
+
+  lookupCrowdsourcedProduct: defineAction({
+    description:
+      "Asks the crowdsourced barcode library (Open Food Facts / Open Products Facts / Open Beauty Facts) about one barcode directly and returns what it knows: the product's formal name (brand + name + quantity), brand, quantity, categories and which library answered. Canadian products only — a product the library tags for other countries alone is reported as not found, exactly like a code the library doesn't know. Records nothing; the scan flows (lookupBarcode, scanBitBarcode) use the same library check internally.",
+    request: z.object({ code: z.string().trim().min(4).max(40) }),
+    response: z.object({
+      found: z.boolean(),
+      code: z.string(),
+      formalName: z.string().nullable(),
+      brand: z.string().nullable(),
+      quantity: z.string().nullable(),
+      categories: z.string().nullable(),
+      source: z.string().nullable(),
+    }),
+    handler: async (
+      _ctx,
+      args,
+    ): Promise<{
+      found: boolean;
+      code: string;
+      formalName: string | null;
+      brand: string | null;
+      quantity: string | null;
+      categories: string | null;
+      source: string | null;
+    }> => {
+      const code = args.code.replace(/\s/g, "");
+      const crowd = await lookupCrowdsourcedBarcode(code);
+      if (!crowd) {
+        return {
+          found: false,
+          code,
+          formalName: null,
+          brand: null,
+          quantity: null,
+          categories: null,
+          source: null,
+        };
+      }
+      return {
+        found: true,
+        code,
+        formalName: crowd.formalName,
+        brand: crowd.brand,
+        quantity: crowd.quantity,
+        categories: crowd.categories,
+        source: crowd.source,
+      };
+    },
+  }),
+
+  searchBarcodeLibraryByName: defineAction({
+    description:
+      "Searches the crowdsourced barcode libraries (Open Food Facts / Open Products Facts / Open Beauty Facts) BY PRODUCT NAME for the HIT List item Edit flow (Derek, 2026-11-28): an item with no SKU recorded can be looked up by name, and a candidate's barcode is the SKU the user can apply to their item. The search runs as a narrowing-then-broadening plan (Derek, 2026-11-28): when the caller passes the item's picked store, the first search is the name together with the store (\"Green Box Bags\" + \"Amazon\") to narrow a generic name; then the name alone; then the name's word groups longest-first (\"Green Box\", \"Box Bags\", single words) — the steps keep running until at least three candidates have accumulated, and searchedQueries reports the searches that actually ran, in order. Canadian products only, under the scanner's own rule — a candidate counts only when the library tags it as sold in Canada, so a product the library knows only for other countries is never offered. Returns up to 8 candidates: the barcode code, the formal name (brand + name + quantity), brand, quantity, categories, which library answered, and the product's front photo copied into the app's own storage, so the user can confirm the match from the picture and details before applying. Records nothing — applying a chosen code happens through the item's normal edit save (updateHitItem).",
+    request: z.object({
+      query: z.string().trim().min(2).max(120),
+      store: z.string().trim().max(120).optional(),
+    }),
+    response: z.object({
+      candidates: z.array(
+        z.object({
+          code: z.string(),
+          formalName: z.string(),
+          brand: z.string().nullable(),
+          quantity: z.string().nullable(),
+          categories: z.string().nullable(),
+          source: z.string(),
+          imageUrl: z.string().nullable(),
+        }),
+      ),
+      searchedQueries: z.array(z.string()),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      candidates: BarcodeNameCandidate[];
+      searchedQueries: string[];
+    }> => {
+      return await searchBarcodeLibraryPlanned(
+        ctx,
+        args.query,
+        args.store?.trim() ? args.store.trim() : null,
+      );
     },
   }),
 
@@ -8852,7 +19001,7 @@ export const Actions = {
 
   addMealWithIngredients: defineAction({
     description:
-      "Adds a new meal idea with its ingredient list in one step and no protein option groups — the save path for a recipe brought in through Scan recipe, whose ingredients are known but whose proteins aren't structured picks. The meal joins the Meal List under its meal type exactly like an Add Meal meal; coverage and recipe needs pick it up from its ingredients. (Meals added via addMeal carry protein groups and get their ingredients through setMealIngredients instead.)",
+      "Adds a new meal idea with its ingredient list in one step and no protein option groups — the save path for a recipe brought in through Scan recipe, whose ingredients are known but whose proteins aren't structured picks. The meal joins the Meal List under its meal type exactly like an Add Meal meal; coverage and recipe needs pick it up from its ingredients. (Meals added via addMeal carry protein groups and get their ingredients through setMealIngredients instead.) Refused with an 'already on your Meal List' error when a meal with the same name (case-insensitive) already exists under the SAME meal type — the same name under a different meal type is allowed.",
     request: z.object({
       name: z.string().trim().min(1).max(120),
       mealType: mealTypeEnum,
@@ -8871,6 +19020,9 @@ export const Actions = {
     handler: async (ctx, args) => {
       const db = ctx.db<typeof schema>();
       const existing = await db.select().from(schema.meals);
+      if (findMealDouble(existing, args.name, args.mealType)) {
+        throw new Error(duplicateMealMessage(args.name, args.mealType));
+      }
       const inserted = await db
         .insert(schema.meals)
         .values({
@@ -9210,7 +19362,7 @@ export const Actions = {
 
   generateRecipe: defineAction({
     description:
-      "Generates one recipe from the live inventory: built around the chosen protein (a HIT List item name) and the chosen meal type, with supporting ingredients drawn only from items currently in stock — close-to-expiry items (expiry within 3 days or already past, the app's one use-first window) are weighed first for every ingredient slot — quantities written for 2 people, and short numbered steps. variant rotates the template and ingredient picks so asking again gives a different combination. When the protein is out of stock the recipe still generates but proteinInStock is false so the app can flag it clearly. For proteins in the curated web recipe table (WEB_RECIPES — RecipeTin Eats / BBC Good Food / Allrecipes), the response also carries the chosen web recipe as `source` and the state of its page load: the parsed page (webRecipe) when already read, 'pending' with a webLoadId to poll via getWebRecipeLoad while a background task reads the page, or 'failed' when the page couldn't be read — the inventory-built body above is the fallback in the pending/failed cases and is replaced by the web recipe in the app once the load lands.",
+      "Generates one recipe from the live inventory: built around the chosen protein (a HIT List item name) and the chosen meal type, with supporting ingredients drawn only from items currently in stock — close-to-expiry items (expiry within 3 days or already past, the app's one use-first window) are weighed first for every ingredient slot — quantities written for 2 people, and short numbered steps. variant rotates the template and ingredient picks so asking again gives a different combination. When the protein is out of stock the recipe still generates but proteinInStock is false so the app can flag it clearly. For proteins in the curated web recipe table (WEB_RECIPES — RecipeTin Eats / BBC Good Food / Allrecipes), the response also carries the chosen web recipe as `source` and the state of its page load: the parsed page (webRecipe) when already read, 'pending' with a webLoadId to poll via getWebRecipeLoad while a background task reads the page, or 'failed' when the page couldn't be read — the app never displays the inventory-built body for a web protein: while the load is pending it shows only a reading progress bar, once the load lands the web recipe is displayed, and on failure it shows a couldn't-read note with the source link; the inventory-built body is displayed only when the protein has no web recipe ('none'), and otherwise serves as the base the parsed page is applied onto.",
     request: z.object({
       protein: z.string().min(1).max(120),
       mealType: mealTypeEnum,
@@ -9269,7 +19421,15 @@ export const Actions = {
         const loadRows = await db
           .select()
           .from(schema.webRecipeLoads)
-          .where(eq(schema.webRecipeLoads.url, webEntry.url));
+          .where(
+            and(
+              eq(schema.webRecipeLoads.url, webEntry.url),
+              // Only this flow's own whole-page loads — never a
+              // per-dish load the reserve serve started for the
+              // same URL.
+              isNull(schema.webRecipeLoads.dishName),
+            ),
+          );
         let load = loadRows[0];
         // A failed load is retried once it's more than a day old —
         // a site block today shouldn't retire the recipe forever.
@@ -9296,18 +19456,20 @@ export const Actions = {
             .returning({ id: schema.webRecipeLoads.id });
           const newLoad = insertedLoad[0];
           if (newLoad) {
-            load = {
+            const freshLoad = {
               id: newLoad.id,
               url: webEntry.url,
+              dishName: null,
               status: "pending",
               title: null,
               servings: null,
               ingredientsJson: null,
               stepsJson: null,
-              note: null,
+              note: null as string | null,
               createdAt: new Date(),
               resolvedAt: null,
             };
+            load = freshLoad;
             const task = await ctx.agent.spawnTask(
               [
                 `Read a recipe page and extract the full recipe for a meal-planning app: ${webEntry.url}`,
@@ -9333,8 +19495,8 @@ export const Actions = {
                   resolvedAt: new Date(),
                 })
                 .where(eq(schema.webRecipeLoads.id, newLoad.id));
-              load.status = "failed";
-              load.note = task.error;
+              freshLoad.status = "failed";
+              freshLoad.note = task.error;
             }
           }
         }
@@ -9417,7 +19579,7 @@ export const Actions = {
 
   getWebRecipeLoad: defineAction({
     description:
-      "Returns the state of a web recipe page load started by generateRecipe: pending while the background read is in flight, failed (the page couldn't be read — the generator's inventory-built recipe is the fallback), or done with the parsed recipe (dish title, the servings the page states, ingredients at those servings, and the method as ordered steps).",
+      "Returns the state of a web recipe page load started by generateRecipe: pending while the background read is in flight (the generator shows only a reading progress bar meanwhile), failed (the page couldn't be read — the generator shows its couldn't-read note with the source link, no recipe body), or done with the parsed recipe (dish title, the servings the page states, ingredients at those servings, and the method as ordered steps).",
     request: z.object({ loadId: z.number().int().positive() }),
     response: z.object({
       status: z.enum(["pending", "done", "failed", "none"]),
@@ -9447,10 +19609,11 @@ export const Actions = {
       const row = rows[0];
       if (!row) return { status: "none", recipe: null, note: null };
       // A load task that never reported back leaves the row
-      // pending forever and the generator card polling it. Past
-      // the stuck threshold, fail it in place: the card keeps its
-      // inventory-built fallback, and generateRecipe retries the
-      // load once the failed row is a day old, like any failure.
+      // pending forever and the generator polling it (progress
+      // bar showing). Past the stuck threshold, fail it in
+      // place: the generator switches to its couldn't-read
+      // state, and generateRecipe retries the load once the
+      // failed row is a day old, like any failure.
       if (row.status === "pending" && isStuckPending(row.createdAt)) {
         const note =
           "The recipe page read didn't come back — it may have been interrupted.";
@@ -9526,6 +19689,1486 @@ export const Actions = {
     },
   }),
 
+  ensureRecipeReserves: defineAction({
+    description:
+      "Builds and tops up the Recipe Generator's reserve library (Derek, 2026-11-25): for every protein option in the user's inventory (the food proteins on the HIT List / the meals' protein options) and for the vegetarian pool, one reserve of 5 TheMealDB recipes per meal type (breakfast, lunch, dinner, snack) is held in library_recipe_reserve. Candidates come from the library's by-ingredient index for the protein (its own name, or the protein keyword inside it when the name lists nothing) and from the Vegetarian category for the vegetarian pools; a protein's meal-type pools draw distinct recipes wherever the library lists enough. Saved recipes (by TheMealDB id recorded on the meal, or by normalised name match) and recipes removed for good (picked, or denied twice) are never held. Idempotent: pools already at 5 cost no library calls beyond the candidate fetch for pools below target. Ground Bison additionally seeds its fixed web-sourced reserve (Derek, 2026-11-26): 10 recipes from The Kitchen Community held across its dinner pool (all 10) and lunch pool (burgers, tacos, picadillo), never refilled from TheMealDB, with their source-page reads started so a first serve is quick. Called by the Meal Planner tab when it opens; returns the full reserve snapshot plus a note when the library couldn't be reached or lists too few recipes for some pool.",
+    request: z.object({}),
+    response: reservesResponse,
+    handler: async (ctx): Promise<ReservesResponse> => {
+      const exclusions = await loadLibraryExclusions(ctx);
+      const targets = await proteinReserveTargets(ctx);
+      let unreachable = false;
+      let short = false;
+      for (const t of targets) {
+        const { reachable, term, stubs } = await fetchStubsForProtein(
+          t.proteinName,
+        );
+        if (!reachable) {
+          unreachable = true;
+          continue;
+        }
+        const db = ctx.db<typeof schema>();
+        const heldRows = await db
+          .select({ recipeId: schema.libraryRecipeReserve.recipeId })
+          .from(schema.libraryRecipeReserve)
+          .where(
+            eq(schema.libraryRecipeReserve.proteinKey, t.proteinKey),
+          );
+        const takenIds = new Set(heldRows.map((r) => r.recipeId));
+        for (const mealType of MEAL_TYPE_IDS) {
+          const rows = await topUpReservePool(
+            ctx,
+            {
+              mealType,
+              proteinKey: t.proteinKey,
+              proteinName: t.proteinName,
+              term,
+            },
+            stubs,
+            exclusions,
+            takenIds,
+          );
+          if (rows.length < RESERVE_TARGET) short = true;
+        }
+        // Web-sourced reserve (Ground Bison — TheMealDB lists
+        // nothing for it): seed the fixed web recipes into this
+        // protein's pools and start their page reads, so a
+        // first serve doesn't have to wait on a read. The
+        // library top-up above adds nothing for this protein,
+        // and nothing ever refills these pools beyond the
+        // fixed list.
+        if (webReserveEntriesFor(t.proteinKey).length > 0) {
+          for (const mealType of MEAL_TYPE_IDS) {
+            await seedWebReservePool(
+              ctx,
+              {
+                mealType,
+                proteinKey: t.proteinKey,
+                proteinName: t.proteinName,
+                term: "web",
+              },
+              exclusions,
+            );
+          }
+          for (const e of webReserveEntriesFor(t.proteinKey)) {
+            await getOrStartDishLoad(ctx, e.url, e.name);
+          }
+        }
+      }
+      // Vegetarian pools: one per meal type, from the library's
+      // Vegetarian category.
+      const veg = await fetchMealDbCategoryStubs("Vegetarian");
+      if (!veg.reachable) {
+        unreachable = true;
+      } else {
+        const db = ctx.db<typeof schema>();
+        const heldRows = await db
+          .select({ recipeId: schema.libraryRecipeReserve.recipeId })
+          .from(schema.libraryRecipeReserve)
+          .where(
+            eq(schema.libraryRecipeReserve.proteinKey, VEGETARIAN_POOL_KEY),
+          );
+        const takenIds = new Set(heldRows.map((r) => r.recipeId));
+        for (const mealType of MEAL_TYPE_IDS) {
+          const rows = await topUpReservePool(
+            ctx,
+            {
+              mealType,
+              proteinKey: VEGETARIAN_POOL_KEY,
+              proteinName: VEGETARIAN_POOL_NAME,
+              term: "Vegetarian",
+            },
+            veg.stubs,
+            exclusions,
+            takenIds,
+          );
+          if (rows.length < RESERVE_TARGET) short = true;
+        }
+      }
+      const pools = await loadReservesSnapshot(ctx);
+      return {
+        pools,
+        note: unreachable
+          ? "The recipe library (TheMealDB) couldn't be reached just now, so some reserves couldn't be topped up. What's already held is still served."
+          : short
+            ? "The recipe library lists fewer than 5 new recipes for some proteins, so those reserves hold what there is."
+            : null,
+      };
+    },
+  }),
+
+  getRecipeReserves: defineAction({
+    description:
+      "Returns the Recipe Generator's reserve library as held right now (Derek, 2026-11-25): one pool per (meal type × protein option) plus the vegetarian pool per meal type, each listing its held recipes (TheMealDB id, name, and how many times each has been served and passed over). Read-only — building and topping up is ensureRecipeReserves' job. The Meal Planner tab shows the pool for the chosen meal type and protein from this snapshot.",
+    request: z.object({}),
+    response: reservesResponse,
+    handler: async (ctx): Promise<ReservesResponse> => {
+      return { pools: await loadReservesSnapshot(ctx), note: null };
+    },
+  }),
+
+  serveReserveRecipe: defineAction({
+    description:
+      "Serves ONE recipe from the Recipe Generator's reserve (Derek, 2026-11-25): the pool for the chosen meal type and protein option (or the vegetarian pool when the household's food restriction is vegetarian / vegan), topped back up to 5 first. Multi-protein combinations (Derek, 2026-11-27): when `items` names two or more distinct proteins, the serve is for the combination — its own pool (keyed by the sorted picked names), topped up from the intersection of the library's by-ingredient lists for every pick, and a recipe is only served when its ingredient list uses EVERY picked protein, so the generated recipe is based on the whole combination (bacon + chicken breast + eggs serves a recipe that uses all three). Serving is round-robin — never-served first, then longest since served. When `pass` names the recipe currently on screen that the user is generating past, it first records the pass in that recipe's own pool: a first pass sends it to the back of the rotation for one more round; a second pass removes it from the reserve for good (recorded in library_recipe_exclusions, never held or served again) and the pool tops up with a fresh recipe. The household's food restriction and allergies are honoured against each recipe's ingredient list: reserve recipes that violate them are skipped (never served, not counted as passes), and when nothing held fits, the generator searches the library WITH the same limitations (by-ingredient for the protein, the Vegetarian / Vegan category for a vegetarian / vegan restriction) and serves a fitting recipe from there, holding it in the pool so a later pick or pass resolves against it. A recipe already on the Meal List (by TheMealDB id on the meal, or by normalised name match) is never served or held. The served recipe comes back in full — photo (the app's own copy), ingredients with measures, method, and the app's ingredient coverage against the food-only inventory. Web-sourced reserve recipes (the Ground Bison reserve, Derek 2026-11-26) serve from the same pools under the same rules, except their ingredients and method are read off their source page through the web-recipe read and they carry their source link: while that read is in flight the serve returns status 'reading' with the webLoadId to poll (the recipe is not marked served), a page that can't be read is skipped without counting as a pass, and the restrictions / allergies check runs against the ingredient list read from the page.",
+    request: z.object({
+      mealType: mealTypeEnum,
+      item: z.string().trim().min(1).max(80),
+      // Multi-protein combinations (Derek, 2026-11-27): every
+      // protein picked in the generator, when more than one is
+      // picked. `item` stays the first pick (older callers send
+      // only it); with two or more distinct names the serve is
+      // for the combination — a recipe that uses them all.
+      items: z
+        .array(z.string().trim().min(1).max(80))
+        .min(1)
+        .max(8)
+        .optional(),
+      pass: z
+        .object({
+          mealType: mealTypeEnum,
+          item: z.string().trim().min(1).max(80),
+          items: z
+            .array(z.string().trim().min(1).max(80))
+            .min(1)
+            .max(8)
+            .optional(),
+          recipeId: z.string().trim().min(1).max(40),
+        })
+        .nullable()
+        .default(null),
+    }),
+    response: libraryServeResponse,
+    handler: async (ctx, args): Promise<LibraryServeResponse> => {
+      const db = ctx.db<typeof schema>();
+      const settings = await loadAccountSettings(ctx);
+      const prefs = {
+        foodRestriction: settings.foodRestriction,
+        allergies: settings.allergies,
+      };
+      const exclusions = await loadLibraryExclusions(ctx);
+
+      // The picked proteins, deduped by normalised name (the
+      // first-seen display form wins). `item` alone is the
+      // one-protein serve this action has always done; `items`
+      // with two or more distinct names is a combination serve.
+      const selectionOf = (list: string[] | undefined, fallback: string) => {
+        const seen = new Set<string>();
+        const out: string[] = [];
+        for (const raw of list ?? [fallback]) {
+          const k = poolKeyForName(raw);
+          if (k && !seen.has(k)) {
+            seen.add(k);
+            out.push(raw.trim());
+          }
+        }
+        return out.length > 0 ? out : [fallback.trim()];
+      };
+      const selectedNames = selectionOf(args.items, args.item);
+      const vegRestriction =
+        prefs.foodRestriction === "vegetarian" ||
+        prefs.foodRestriction === "vegan";
+      const isCombo = !vegRestriction && selectedNames.length >= 2;
+      const combo = isCombo ? comboPoolFor(selectedNames) : null;
+
+      // ---- Record a pass on the recipe being generated past ----
+      if (args.pass) {
+        const passNames = selectionOf(args.pass.items, args.pass.item);
+        const passPoolKey =
+          args.pass.item.trim().toLowerCase() === "vegetarian"
+            ? VEGETARIAN_POOL_KEY
+            : passNames.length >= 2
+              ? comboPoolFor(passNames).proteinKey
+              : poolKeyForName(args.pass.item);
+        const passRows = await db
+          .select()
+          .from(schema.libraryRecipeReserve)
+          .where(
+            and(
+              eq(schema.libraryRecipeReserve.mealType, args.pass.mealType),
+              eq(schema.libraryRecipeReserve.proteinKey, passPoolKey),
+              eq(schema.libraryRecipeReserve.recipeId, args.pass.recipeId),
+            ),
+          );
+        const passRow = passRows[0];
+        if (passRow) {
+          const denies = passRow.denies + 1;
+          if (denies >= 2) {
+            // Denied twice: out of the reserve for good.
+            await db
+              .delete(schema.libraryRecipeReserve)
+              .where(eq(schema.libraryRecipeReserve.id, passRow.id));
+            await db
+              .insert(schema.libraryRecipeExclusions)
+              .values({
+                recipeId: passRow.recipeId,
+                recipeName: passRow.recipeName,
+                reason: "denied",
+              })
+              .onConflictDoNothing();
+            exclusions.ids.add(passRow.recipeId);
+            exclusions.savedNames.push(passRow.recipeName);
+          } else {
+            await db
+              .update(schema.libraryRecipeReserve)
+              .set({ denies })
+              .where(eq(schema.libraryRecipeReserve.id, passRow.id));
+          }
+        }
+      }
+
+      // ---- Which pool serves ------------------------------------
+      const itemName = args.item.trim();
+      const pool: ReservePoolRef = vegRestriction
+        ? {
+            mealType: args.mealType,
+            proteinKey: VEGETARIAN_POOL_KEY,
+            proteinName: VEGETARIAN_POOL_NAME,
+            term: "Vegetarian",
+          }
+        : combo
+          ? {
+              mealType: args.mealType,
+              proteinKey: combo.proteinKey,
+              proteinName: combo.proteinName,
+              term: combo.proteinName,
+            }
+          : {
+              mealType: args.mealType,
+              proteinKey: poolKeyForName(itemName),
+              proteinName: itemName,
+              term: itemName,
+            };
+
+      // ---- Top the pool up to 5 ----------------------------------
+      // Web-sourced reserves (Ground Bison) seed from their
+      // fixed table first — never from TheMealDB — so a serve
+      // works even before an ensure pass has run.
+      await seedWebReservePool(ctx, pool, exclusions);
+      let reachable = true;
+      {
+        const current = await loadReservePool(
+          ctx,
+          pool.mealType,
+          pool.proteinKey,
+        );
+        const heldCount = current.filter(
+          (r) => !exclusions.isExcluded(r.recipeId, r.recipeName),
+        ).length;
+        if (heldCount < RESERVE_TARGET) {
+          const fetched =
+            pool.proteinKey === VEGETARIAN_POOL_KEY
+              ? {
+                  ...(await fetchMealDbCategoryStubs("Vegetarian")),
+                  term: "Vegetarian",
+                }
+              : combo
+                ? {
+                    ...(await fetchComboStubs(selectedNames)),
+                    term: pool.term,
+                  }
+                : await fetchStubsForProtein(pool.proteinName);
+          reachable = fetched.reachable;
+          pool.term = fetched.term;
+          const heldRows = await db
+            .select({ recipeId: schema.libraryRecipeReserve.recipeId })
+            .from(schema.libraryRecipeReserve)
+            .where(
+              eq(schema.libraryRecipeReserve.proteinKey, pool.proteinKey),
+            );
+          await topUpReservePool(
+            ctx,
+            pool,
+            fetched.stubs,
+            exclusions,
+            new Set(heldRows.map((r) => r.recipeId)),
+          );
+        } else if (current[0]) {
+          pool.term = current[0].term;
+          pool.proteinName = current[0].proteinName;
+        }
+      }
+
+      const inventory = await loadInventoryEntries(ctx);
+      const matchedItems =
+        pool.proteinKey === VEGETARIAN_POOL_KEY
+          ? []
+          : combo
+            ? selectedNames
+            : [pool.proteinName];
+      const serveRow = async (
+        row: typeof schema.libraryRecipeReserve.$inferSelect,
+        full: LibraryRecipeOut,
+        fromReserve: boolean,
+        reserveCount: number,
+      ): Promise<LibraryServeResponse> => {
+        await db
+          .update(schema.libraryRecipeReserve)
+          .set({ lastServedAt: new Date() })
+          .where(eq(schema.libraryRecipeReserve.id, row.id));
+        return {
+          status: "ok",
+          note: null,
+          mealType: args.mealType,
+          protein: pool.proteinName,
+          reserveCount,
+          fromReserve,
+          webLoadId: null,
+          recipe: full,
+        };
+      };
+
+      // ---- Serve from the pool, round-robin ----------------------
+      const rows = reserveServeOrder(
+        await loadReservePool(ctx, pool.mealType, pool.proteinKey),
+      );
+      const active = preferencesActive(prefs);
+      let anyLoaded = false;
+      let anyWebFailed = false;
+      for (const row of rows) {
+        if (exclusions.isExcluded(row.recipeId, row.recipeName)) {
+          await db
+            .delete(schema.libraryRecipeReserve)
+            .where(eq(schema.libraryRecipeReserve.id, row.id));
+          continue;
+        }
+        // Web-sourced reserve rows carry no library record:
+        // their ingredients and method are read off the source
+        // page. While that read is in flight the serve reports
+        // "reading" (the row is NOT marked served and no pass
+        // is implied — the client re-serves when the read
+        // lands, and the round-robin reaches this same row
+        // again); a page that couldn't be read is skipped
+        // without counting as a pass.
+        if (row.sourceUrl) {
+          const web = await loadWebReserveRecipeFull(
+            ctx,
+            row,
+            inventory,
+            matchedItems,
+          );
+          if (web.state === "pending") {
+            return {
+              status: "reading",
+              note: `Reading “${row.recipeName}” from its page…`,
+              mealType: args.mealType,
+              protein: pool.proteinName,
+              reserveCount: rows.length,
+              fromReserve: true,
+              webLoadId: web.loadId,
+              recipe: null,
+            };
+          }
+          if (web.state === "failed") {
+            anyWebFailed = true;
+            continue;
+          }
+          anyLoaded = true;
+          if (active && recipePreferenceViolation(web.recipe, prefs)) {
+            continue;
+          }
+          return await serveRow(row, web.recipe, true, rows.length);
+        }
+        const full = await loadLibraryRecipeFull(
+          ctx,
+          { id: row.recipeId, name: row.recipeName, thumb: row.thumb },
+          inventory,
+          matchedItems,
+        );
+        if (!full) continue;
+        anyLoaded = true;
+        if (active && recipePreferenceViolation(full, prefs)) continue;
+        // A combination serve must use EVERY picked protein —
+        // a held recipe that drops one is skipped (not a pass).
+        if (
+          combo &&
+          !selectedNames.every((n) => recipeUsesProtein(full, n))
+        )
+          continue;
+        return await serveRow(row, full, true, rows.length);
+      }
+
+      // ---- Fallback: search the library WITH the limitations -----
+      if (active) {
+        const fetched =
+          pool.proteinKey === VEGETARIAN_POOL_KEY
+            ? prefs.foodRestriction === "vegan"
+              ? await fetchMealDbCategoryStubs("Vegan")
+              : await fetchMealDbCategoryStubs("Vegetarian")
+            : combo
+              ? await fetchComboStubs(selectedNames)
+              : await fetchStubsForProtein(pool.proteinName);
+        if (!fetched.reachable) {
+          return {
+            status: "unreachable",
+            note: "The recipe library (TheMealDB) couldn't be reached just now. Check the connection and try again.",
+            mealType: args.mealType,
+            protein: pool.proteinName,
+            reserveCount: rows.length,
+            fromReserve: false,
+            webLoadId: null,
+            recipe: null,
+          };
+        }
+        const inPoolIds = new Set(rows.map((r) => r.recipeId));
+        const candidates = fetched.stubs.filter(
+          (s) =>
+            !inPoolIds.has(s.id) && !exclusions.isExcluded(s.id, s.name),
+        );
+        let tried = 0;
+        for (const stub of candidates) {
+          if (tried >= 8) break;
+          tried++;
+          const full = await loadLibraryRecipeFull(
+            ctx,
+            stub,
+            inventory,
+            matchedItems,
+          );
+          if (!full) continue;
+          if (recipePreferenceViolation(full, prefs)) continue;
+          if (
+            combo &&
+            !selectedNames.every((n) => recipeUsesProtein(full, n))
+          )
+            continue;
+          // Hold the found recipe in the pool so a pick or a
+          // pass on it resolves like any reserve recipe's.
+          const inserted = await db
+            .insert(schema.libraryRecipeReserve)
+            .values({
+              mealType: pool.mealType,
+              proteinKey: pool.proteinKey,
+              proteinName: pool.proteinName,
+              term: pool.term,
+              recipeId: stub.id,
+              recipeName: stub.name,
+              thumb: stub.thumb,
+            })
+            .returning();
+          const row = inserted[0];
+          if (!row) continue;
+          return await serveRow(row, full, false, rows.length + 1);
+        }
+        return {
+          status: "empty",
+          note: `Nothing in the reserve fits your food restrictions and allergies right now, and the library search with those limitations found nothing new for ${pool.proteinName}. Try another protein, or loosen the restrictions in the generator.`,
+          mealType: args.mealType,
+          protein: pool.proteinName,
+          reserveCount: rows.length,
+          fromReserve: false,
+          webLoadId: null,
+          recipe: null,
+        };
+      }
+
+      // ---- Nothing servable, no limitations in play --------------
+      if (rows.length === 0) {
+        return {
+          status: reachable ? "empty" : "unreachable",
+          note: !reachable
+            ? "The recipe library (TheMealDB) couldn't be reached just now. Check the connection and try again."
+            : webReserveEntriesFor(pool.proteinKey).length > 0
+              ? `The web reserve for ${pool.proteinName} is used up — every one of its recipes is on your Meal List or has been passed over twice, and it isn't refilled. Try another protein.`
+              : `The recipe library has no new recipes listed for ${pool.proteinName} — everything it lists is already on your Meal List or has been passed over twice. Try another protein.`,
+          mealType: args.mealType,
+          protein: pool.proteinName,
+          reserveCount: 0,
+          fromReserve: false,
+          webLoadId: null,
+          recipe: null,
+        };
+      }
+      return {
+        status: "unreachable",
+        note: anyLoaded
+          ? "The recipe library listed recipes for that protein, but their details couldn't be loaded just now. Try again."
+          : anyWebFailed
+            ? `The held ${pool.proteinName} recipes' pages couldn't be read just now. Try again in a bit.`
+            : "The recipe library couldn't be reached just now. Check the connection and try again.",
+        mealType: args.mealType,
+        protein: pool.proteinName,
+        reserveCount: rows.length,
+        fromReserve: false,
+        webLoadId: null,
+        recipe: null,
+      };
+    },
+  }),
+
+  pickReserveRecipe: defineAction({
+    description:
+      "Resolves a PICK of a served library recipe (Derek, 2026-11-25): the recipe is removed from every reserve pool that holds it, recorded in library_recipe_exclusions (reason 'saved') so it can never be held or served again — on top of the TheMealDB id the save itself records on the meal — and each affected pool is topped back up to 5 with fresh recipes. Called by the Meal Planner tab right after the recipe's save to the Meal List lands. Returns the pools the recipe was removed from.",
+    request: z.object({
+      recipeId: z.string().trim().min(1).max(40),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      removedFrom: z.array(z.string()),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: true; removedFrom: string[] }> => {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.libraryRecipeReserve)
+        .where(eq(schema.libraryRecipeReserve.recipeId, args.recipeId));
+      const first = rows[0];
+      if (first) {
+        await db
+          .insert(schema.libraryRecipeExclusions)
+          .values({
+            recipeId: first.recipeId,
+            recipeName: first.recipeName,
+            reason: "saved",
+          })
+          .onConflictDoNothing();
+      }
+      await db
+        .delete(schema.libraryRecipeReserve)
+        .where(eq(schema.libraryRecipeReserve.recipeId, args.recipeId));
+      const removedFrom: string[] = [];
+      const exclusions = await loadLibraryExclusions(ctx);
+      const poolsSeen = new Set<string>();
+      for (const row of rows) {
+        const label = `${row.proteinName} · ${row.mealType}`;
+        if (!removedFrom.includes(label)) removedFrom.push(label);
+        const poolId = `${row.mealType}${row.proteinKey}`;
+        if (poolsSeen.has(poolId)) continue;
+        poolsSeen.add(poolId);
+        const fetched =
+          row.proteinKey === VEGETARIAN_POOL_KEY
+            ? {
+                ...(await fetchMealDbCategoryStubs("Vegetarian")),
+                term: "Vegetarian",
+              }
+            : await fetchStubsForProtein(row.proteinName);
+        if (!fetched.reachable) continue;
+        const heldRows = await db
+          .select({ recipeId: schema.libraryRecipeReserve.recipeId })
+          .from(schema.libraryRecipeReserve)
+          .where(
+            eq(schema.libraryRecipeReserve.proteinKey, row.proteinKey),
+          );
+        await topUpReservePool(
+          ctx,
+          {
+            mealType: row.mealType,
+            proteinKey: row.proteinKey,
+            proteinName: row.proteinName,
+            term: fetched.term,
+          },
+          fetched.stubs,
+          exclusions,
+          new Set(heldRows.map((r) => r.recipeId)),
+        );
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const, removedFrom };
+    },
+  }),
+
+  // ---- Recipe Swipe --------------------------------------------------
+  // The Meal Planner's "Suggest a meal" swipe flow (Derek,
+  // 2026-11-27). getSwipeOptions feeds the questionnaire;
+  // buildSwipeDeck populates (and tops up) the standing float
+  // of 30; recordSwipePass carries a left swipe's verdict into
+  // the reserve rotation; the web-search trio is the third
+  // search tier for when the first two come up empty. A right
+  // swipe needs no action of its own — the client saves the
+  // recipe through the generator's own save path (addMeal +
+  // setMealIngredients + setMealSource + pickReserveRecipe), so
+  // a kept recipe leaves the generator pool completely, with
+  // refill, exactly like a generator pick.
+
+  getSwipeSettings: defineAction({
+    description:
+      "Returns the Recipe Swipe settings (Derek, 2026-11-27) — the adjustments that live on the HIT Settings 'Recipe Swipe' page: includeSaved (whether recipes already on the Meal List may appear in the swipe deck for fun; off by default, which keeps the deck all fresh under the generator's usual saved-recipe exclusion) and customProteins (the protein names the user has added in the swipe questionnaire, which join its choice list alongside the defaults and the inventory's own proteins).",
+    request: z.object({}),
+    response: z.object({
+      includeSaved: z.boolean(),
+      customProteins: z.array(z.string()),
+    }),
+    handler: async (ctx): Promise<SwipeSettings> => {
+      return await loadSwipeSettings(ctx);
+    },
+  }),
+
+  setSwipeSettings: defineAction({
+    description:
+      "Saves Recipe Swipe settings (Derek, 2026-11-27) from the HIT Settings 'Recipe Swipe' page or the swipe questionnaire: includeSaved (recipes already on the Meal List may join the swipe deck) and/or the full customProteins list (the user-added protein choices; deduped by normalised name, capped at 24). Either field may be omitted to leave it unchanged. Stored on the one account-settings row alongside the generator preferences.",
+    request: z.object({
+      includeSaved: z.boolean().optional(),
+      customProteins: z
+        .array(z.string().trim().min(1).max(40))
+        .max(24)
+        .optional(),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      includeSaved: z.boolean(),
+      customProteins: z.array(z.string()),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: true;
+      includeSaved: boolean;
+      customProteins: string[];
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const current = await loadSwipeSettings(ctx);
+      const next: SwipeSettings = {
+        includeSaved: args.includeSaved ?? current.includeSaved,
+        customProteins:
+          args.customProteins != null
+            ? parseSwipeCustomProteins(JSON.stringify(args.customProteins))
+            : current.customProteins,
+      };
+      const existing = await db.select().from(schema.accountSettings);
+      if (existing.length > 0) {
+        await db
+          .update(schema.accountSettings)
+          .set({
+            swipeIncludeSaved: next.includeSaved ? 1 : 0,
+            swipeCustomProteins: JSON.stringify(next.customProteins),
+          })
+          .where(eq(schema.accountSettings.id, 1));
+      } else {
+        const base = await loadAccountSettings(ctx);
+        await db.insert(schema.accountSettings).values({
+          id: 1,
+          actingRole: base.role,
+          policyJson: JSON.stringify(base.policy),
+          timeZone: base.timeZone,
+          foodRestriction: base.foodRestriction,
+          allergies: base.allergies,
+          swipeIncludeSaved: next.includeSaved ? 1 : 0,
+          swipeCustomProteins: JSON.stringify(next.customProteins),
+        });
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const, ...next };
+    },
+  }),
+
+  getSwipeOptions: defineAction({
+    description:
+      "Returns the Recipe Swipe questionnaire's starting state (Derek, 2026-11-27): the protein choices — the defaults (Chicken, Beef, Pork, Eggs, Seafood, Vegetarian, Vegan) first, then the inventory's own proteins (the food proteins on the HIT List / the meals' protein options the reserves are built for), then the user's added proteins from the swipe settings — deduped by normalised name so each protein appears once, each flagged inInventory (picking one that isn't shows the 'you still need to buy this item' pop-up; the pick still counts). Also the household's saved food restriction and allergies, which the questionnaire starts from.",
+    request: z.object({}),
+    response: z.object({
+      proteins: z.array(
+        z.object({ name: z.string(), inInventory: z.boolean() }),
+      ),
+      foodRestriction: z.enum(["none", "dairy-free", "vegetarian", "vegan"]),
+      allergies: z.string(),
+    }),
+    handler: async (
+      ctx,
+    ): Promise<{
+      proteins: { name: string; inInventory: boolean }[];
+      foodRestriction: FoodRestriction;
+      allergies: string;
+    }> => {
+      const settings = await loadAccountSettings(ctx);
+      const swipe = await loadSwipeSettings(ctx);
+      const inventory = await loadInventoryEntries(ctx);
+      const targets = await proteinReserveTargets(ctx);
+      const byKey = new Map<string, string>();
+      for (const d of SWIPE_DEFAULT_PROTEINS) {
+        byKey.set(poolKeyForName(d), d);
+      }
+      for (const t of targets) {
+        const k = poolKeyForName(t.proteinName);
+        if (!byKey.has(k)) byKey.set(k, t.proteinName);
+      }
+      for (const c of swipe.customProteins) {
+        const k = poolKeyForName(c);
+        if (k && !byKey.has(k)) byKey.set(k, c);
+      }
+      return {
+        proteins: [...byKey.values()].map((name) => ({
+          name,
+          inInventory: swipeProteinInInventory(name, inventory),
+        })),
+        foodRestriction: settings.foodRestriction,
+        allergies: settings.allergies,
+      };
+    },
+  }),
+
+  buildSwipeDeck: defineAction({
+    description:
+      "Builds (or tops up) the Recipe Swipe deck for one set of questionnaire answers (Derek, 2026-11-27): a strict word-scan — a recipe qualifies only when EVERY picked protein's words appear in its title, ingredients, or description, and it honours the questionnaire's food restriction and allergies against its ingredient list exactly as the generator does. Layers: (1) the ready pool — the reserve recipes held for the meal type (the single-protein pools for each pick, the combination pool, and the vegetarian pool when a vegetarian/vegan pick or restriction applies); (2) the wider recipe database (TheMealDB), always searched until `limit` matches are found or the source is exhausted. Saved recipes are excluded under the generator's usual guards unless includeSaved says otherwise; denied-twice recipes are always excluded. excludeIds carries every recipe already shown this session, so a top-up call continues the scan where the last one stopped and the standing float of 30 is restored. Since the separate Recipe Generator panel was retired (Derek, 2026-11-28), the deck itself carries the generator's rotation and on-hand behaviour: the deck's pools are topped back up to the reserve target before tier 1 is read (the top-up the generator's serve used to do), every reserve recipe dealt into the deck is marked served so the round-robin rotation advances instead of leading with the same few recipes every session, and a wider-search recipe dealt into the deck is held in the deck's pool (the combination pool for several picks, the vegetarian pool for a vegetarian/vegan pick or restriction, else the single pick's pool) and marked served, exactly as the generator's library-search fallback held its finds — so a later pick or pass on it resolves against the reserve like any held recipe's. The finished deck is ordered by on-hand coverage — how much of each recipe the food-only inventory (the shared food classifier) actually covers, most-covered first, ties keeping the tiers' own order — and with expiringFirst, recipes using an inventory item that expires within a week (or has expired) sort ahead of the rest. `exhausted` reports that no more matches are coming from the reachable sources; how many were found is never returned. Loading is kept quick (Derek, 2026-11-27): full library recipes are cached in-process after their first load, the ready pool loads in parallel batches, and each pick's wider-search index fetches run in parallel — so a repeat build or a top-up is mostly cache hits, and only the first build for a brand-new pick set pays full price.",
+    request: z.object({
+      mealType: mealTypeEnum,
+      proteins: z
+        .array(z.string().trim().min(1).max(80))
+        .min(1)
+        .max(8),
+      foodRestriction: z.enum(["none", "dairy-free", "vegetarian", "vegan"]),
+      allergies: z.string().trim().max(300),
+      expiringFirst: z.boolean().default(false),
+      includeSaved: z.boolean().default(false),
+      excludeIds: z.array(z.string().min(1).max(60)).max(300).default([]),
+      limit: z.number().int().min(1).max(30).default(30),
+    }),
+    response: swipeDeckResponse,
+    handler: async (ctx, args): Promise<SwipeDeckResponse> => {
+      const db = ctx.db<typeof schema>();
+      const prefs = {
+        foodRestriction: args.foodRestriction as FoodRestriction,
+        allergies: args.allergies,
+      };
+      const active = preferencesActive(prefs);
+      const exclusions = await loadLibraryExclusions(ctx, {
+        includeSaved: args.includeSaved,
+      });
+      const inventory = await loadInventoryEntries(ctx);
+      // The picked proteins, deduped by normalised name.
+      const picks: string[] = [];
+      const pickKeys = new Set<string>();
+      for (const raw of args.proteins) {
+        const k = poolKeyForName(raw);
+        if (k && !pickKeys.has(k)) {
+          pickKeys.add(k);
+          picks.push(raw.trim());
+        }
+      }
+      const seen = new Set<string>(args.excludeIds);
+      const results: SwipeRecipeOut[] = [];
+      const consider = (full: LibraryRecipeOut, fromReserve: boolean) => {
+        if (results.length >= args.limit) return;
+        if (seen.has(full.id)) return;
+        seen.add(full.id);
+        if (exclusions.isExcluded(full.id, full.name)) return;
+        if (active && recipePreferenceViolation(full, prefs)) return;
+        if (!swipeRecipeMatches(full, picks)) return;
+        results.push({ ...full, fromReserve });
+      };
+
+      // ---- Tier 1: the ready pool (held reserves) -------------
+      // The deck's pools, as refs: each pick's own pool, the
+      // combination pool for several picks, and the vegetarian
+      // pool when a vegetarian/vegan pick or restriction
+      // applies.
+      const poolRefs: ReservePoolRef[] = [];
+      const poolKeys = new Set<string>();
+      const addPoolRef = (ref: ReservePoolRef) => {
+        if (poolKeys.has(ref.proteinKey)) return;
+        poolKeys.add(ref.proteinKey);
+        poolRefs.push(ref);
+      };
+      for (const p of picks) {
+        const k = poolKeyForName(p);
+        if (k === "vegetarian" || k === "vegan") {
+          addPoolRef({
+            mealType: args.mealType,
+            proteinKey: VEGETARIAN_POOL_KEY,
+            proteinName: VEGETARIAN_POOL_NAME,
+            term: "Vegetarian",
+          });
+        } else {
+          addPoolRef({
+            mealType: args.mealType,
+            proteinKey: k,
+            proteinName: p,
+            term: p,
+          });
+        }
+      }
+      if (picks.length >= 2) {
+        const combo = comboPoolFor(picks);
+        addPoolRef({
+          mealType: args.mealType,
+          proteinKey: combo.proteinKey,
+          proteinName: combo.proteinName,
+          term: combo.proteinName,
+        });
+      }
+      if (
+        prefs.foodRestriction === "vegetarian" ||
+        prefs.foodRestriction === "vegan"
+      ) {
+        addPoolRef({
+          mealType: args.mealType,
+          proteinKey: VEGETARIAN_POOL_KEY,
+          proteinName: VEGETARIAN_POOL_NAME,
+          term: "Vegetarian",
+        });
+      }
+      // Top the deck's pools back up before reading them
+      // (Derek, 2026-11-28): the generator panel that used to
+      // keep the reserves topped up is retired, and its serve
+      // topped its own pool up the same way — without this the
+      // ready pool would only ever drain as picks and passes
+      // remove recipes from it. Web-sourced reserves seed from
+      // their fixed table first, exactly as a serve does.
+      for (const pool of poolRefs) {
+        await seedWebReservePool(ctx, pool, exclusions);
+        const current = await loadReservePool(
+          ctx,
+          pool.mealType,
+          pool.proteinKey,
+        );
+        const heldCount = current.filter(
+          (r) => !exclusions.isExcluded(r.recipeId, r.recipeName),
+        ).length;
+        if (heldCount >= RESERVE_TARGET) continue;
+        const fetched =
+          pool.proteinKey === VEGETARIAN_POOL_KEY
+            ? {
+                ...(await fetchMealDbCategoryStubs("Vegetarian")),
+                term: "Vegetarian",
+              }
+            : pool.proteinKey.startsWith("__combo__:")
+              ? { ...(await fetchComboStubs(picks)), term: pool.term }
+              : await fetchStubsForProtein(pool.proteinName);
+        if (!fetched.reachable) continue;
+        pool.term = fetched.term;
+        const proteinHeld = await db
+          .select({ recipeId: schema.libraryRecipeReserve.recipeId })
+          .from(schema.libraryRecipeReserve)
+          .where(
+            eq(schema.libraryRecipeReserve.proteinKey, pool.proteinKey),
+          );
+        await topUpReservePool(
+          ctx,
+          pool,
+          fetched.stubs,
+          exclusions,
+          new Set(proteinHeld.map((r) => r.recipeId)),
+        );
+      }
+      const heldRows = await db
+        .select()
+        .from(schema.libraryRecipeReserve)
+        .where(eq(schema.libraryRecipeReserve.mealType, args.mealType));
+      const tier1Rows = reserveServeOrder(
+        heldRows.filter((r) => poolKeys.has(r.proteinKey)),
+      );
+      // Loaded in small parallel batches, considered in serve
+      // order, stopping once the deck is full: loading the held
+      // recipes one at a time made the first build wait on a
+      // network round-trip per recipe.
+      for (
+        let i = 0;
+        i < tier1Rows.length && results.length < args.limit;
+        i += 6
+      ) {
+        const batch = tier1Rows.slice(i, i + 6);
+        const loaded = await Promise.all(
+          batch.map(async (row) => {
+            if (seen.has(row.recipeId)) return null;
+            if (exclusions.isExcluded(row.recipeId, row.recipeName)) {
+              return null;
+            }
+            if (row.sourceUrl) {
+              const web = await loadWebReserveRecipeFull(
+                ctx,
+                row,
+                inventory,
+                picks,
+              );
+              return web.state === "done" ? web.recipe : null;
+            }
+            return loadLibraryRecipeFull(
+              ctx,
+              { id: row.recipeId, name: row.recipeName, thumb: row.thumb },
+              inventory,
+              picks,
+            );
+          }),
+        );
+        for (const full of loaded) {
+          if (full) consider(full, true);
+        }
+      }
+
+      // ---- Tier 2: the wider recipe database ------------------
+      // Not exhausted until the wider source has actually been
+      // scanned to its end (below): a float filled from the
+      // ready pool alone leaves the wider search unexplored, so
+      // a later top-up can still draw from it.
+      // The stubs of the wider-search recipes actually loaded,
+      // kept so a dealt one can be held in the deck's pool
+      // afterwards (the rotation bookkeeping below).
+      const tier2Stubs = new Map<string, MealDbStub>();
+      let exhausted = false;
+      if (results.length < args.limit) {
+        const fetched = await fetchSwipeCandidates(picks);
+        if (!fetched.reachable) {
+          exhausted = false;
+        } else {
+          const candidates = fetched.stubs.filter(
+            (s) => !seen.has(s.id) && !exclusions.isExcluded(s.id, s.name),
+          );
+          let loads = 0;
+          let idx = 0;
+          while (
+            idx < candidates.length &&
+            results.length < args.limit &&
+            loads < SWIPE_SCAN_LOAD_CAP
+          ) {
+            const batch = candidates.slice(idx, idx + 6);
+            idx += batch.length;
+            loads += batch.length;
+            const loaded = await Promise.all(
+              batch.map((stub) =>
+                loadLibraryRecipeFull(ctx, stub, inventory, picks),
+              ),
+            );
+            for (let i = 0; i < loaded.length; i++) {
+              const full = loaded[i];
+              const stub = batch[i];
+              if (full && stub) tier2Stubs.set(full.id, stub);
+              if (full) consider(full, false);
+            }
+          }
+          // Exhausted only when the scan reached the END of
+          // the candidate list — nothing more can be found by
+          // searching again. Filling the float, or stopping at
+          // the per-call load cap, with candidates left over is
+          // NOT exhaustion: the next top-up call continues the
+          // scan from excludeIds (already-shown recipes are
+          // filtered out of its candidate list before scanning).
+          exhausted = idx >= candidates.length;
+        }
+      }
+
+      // ---- Rotation bookkeeping (the generator's rules) --------
+      // Dealt into the deck counts as served, exactly as a
+      // generator serve did (Derek, 2026-11-28 — the generator
+      // panel is retired and the deck carries its rotation):
+      // reserve recipes dealt here are marked served, so the
+      // round-robin order (never-served first, then longest
+      // since served) leads with different recipes next time
+      // instead of the same few; wider-search recipes dealt
+      // here are held in the deck's pool — the vegetarian pool
+      // when a vegetarian/vegan pick or restriction is in
+      // play, the combination pool for several picks, else the
+      // single pick's pool — and marked served, the way the
+      // generator's own library-search fallback held its finds,
+      // so a later pick (pickReserveRecipe) or pass
+      // (recordSwipePass) on them resolves against the reserve
+      // like any held recipe's.
+      if (results.length > 0) {
+        const now = new Date();
+        const dealtReserveIds = results
+          .filter((r) => r.fromReserve)
+          .map((r) => r.id);
+        if (dealtReserveIds.length > 0) {
+          await db
+            .update(schema.libraryRecipeReserve)
+            .set({ lastServedAt: now })
+            .where(
+              and(
+                eq(schema.libraryRecipeReserve.mealType, args.mealType),
+                inArray(
+                  schema.libraryRecipeReserve.recipeId,
+                  dealtReserveIds,
+                ),
+              ),
+            );
+        }
+        const dealtSearch = results.filter((r) => !r.fromReserve);
+        if (dealtSearch.length > 0) {
+          const vegInPlay =
+            prefs.foodRestriction === "vegetarian" ||
+            prefs.foodRestriction === "vegan" ||
+            picks.some((p) => {
+              const k = poolKeyForName(p);
+              return k === "vegetarian" || k === "vegan";
+            });
+          const primaryPool = vegInPlay
+            ? poolRefs.find(
+                (r) => r.proteinKey === VEGETARIAN_POOL_KEY,
+              )
+            : picks.length >= 2
+              ? poolRefs.find((r) =>
+                  r.proteinKey.startsWith("__combo__:"),
+                )
+              : poolRefs[0];
+          if (primaryPool) {
+            const heldInPrimary = new Set(
+              (
+                await loadReservePool(
+                  ctx,
+                  primaryPool.mealType,
+                  primaryPool.proteinKey,
+                )
+              ).map((r) => r.recipeId),
+            );
+            for (const r of dealtSearch) {
+              if (heldInPrimary.has(r.id)) {
+                await db
+                  .update(schema.libraryRecipeReserve)
+                  .set({ lastServedAt: now })
+                  .where(
+                    and(
+                      eq(
+                        schema.libraryRecipeReserve.mealType,
+                        args.mealType,
+                      ),
+                      eq(
+                        schema.libraryRecipeReserve.proteinKey,
+                        primaryPool.proteinKey,
+                      ),
+                      eq(schema.libraryRecipeReserve.recipeId, r.id),
+                    ),
+                  );
+                continue;
+              }
+              const stub = tier2Stubs.get(r.id);
+              if (!stub) continue;
+              await db
+                .insert(schema.libraryRecipeReserve)
+                .values({
+                  mealType: primaryPool.mealType,
+                  proteinKey: primaryPool.proteinKey,
+                  proteinName: primaryPool.proteinName,
+                  term: primaryPool.term,
+                  recipeId: stub.id,
+                  recipeName: stub.name,
+                  thumb: stub.thumb,
+                  lastServedAt: now,
+                })
+                .onConflictDoNothing();
+              heldInPrimary.add(r.id);
+            }
+          }
+        }
+      }
+
+      // ---- On-hand first ---------------------------------------
+      // The generator matched from what the household actually
+      // has; the deck orders by it (Derek, 2026-11-28): each
+      // recipe's coverage is already computed against the
+      // food-only inventory (loadInventoryEntries — the shared
+      // food classifier — with stock on hand), so the recipes
+      // the user can cook most of from what's in stock lead the
+      // deck. The sort is stable: within equal coverage the
+      // tiers' own order (reserve rotation, then the wider
+      // scan) stands, and the expiring-first sort below still
+      // lifts its recipes above this order when it's on.
+      if (results.length > 1) {
+        const share = (r: SwipeRecipeOut) =>
+          r.coverage.totalCount > 0
+            ? r.coverage.coveredCount / r.coverage.totalCount
+            : 0;
+        results.sort(
+          (a, b) =>
+            share(b) - share(a) ||
+            b.coverage.coveredCount - a.coverage.coveredCount,
+        );
+      }
+
+      // ---- Expiring first --------------------------------------
+      if (args.expiringFirst && results.length > 1) {
+        const expiryRows = await db.select().from(schema.itemExpiries);
+        const soon = new Set<string>();
+        for (const r of expiryRows) {
+          if (daysUntilExpiryUtc(r.expiryDate) <= 7) {
+            soon.add(r.item.trim().toLowerCase());
+          }
+        }
+        if (soon.size > 0) {
+          const usesExpiring = (r: SwipeRecipeOut) =>
+            r.coverage.entries.some(
+              (e) =>
+                e.matchedItem != null &&
+                soon.has(e.matchedItem.trim().toLowerCase()),
+            );
+          results.sort(
+            (a, b) =>
+              Number(usesExpiring(b)) - Number(usesExpiring(a)),
+          );
+        }
+      }
+
+      return { recipes: results, exhausted };
+    },
+  }),
+
+  recordSwipePass: defineAction({
+    description:
+      "Records a Recipe Swipe LEFT swipe (a pass) on a recipe in the reserve rotation (Derek, 2026-11-27): every reserve row holding that recipe for the meal type records the pass — a first pass sends it to the back of the rotation for one more round; a second removes it from the reserve for good (recorded in library_recipe_exclusions as denied, never held or served again), mirroring serveReserveRecipe's pass rule. Recipes that came from the wider search and are held in no pool simply have nothing recorded — the swipe session itself keeps them out for the rest of the session after a second pass.",
+    request: z.object({
+      mealType: mealTypeEnum,
+      recipeId: z.string().trim().min(1).max(60),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      removedForGood: z.boolean(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: true; removedForGood: boolean }> => {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.libraryRecipeReserve)
+        .where(
+          and(
+            eq(schema.libraryRecipeReserve.mealType, args.mealType),
+            eq(schema.libraryRecipeReserve.recipeId, args.recipeId),
+          ),
+        );
+      let removedForGood = false;
+      for (const row of rows) {
+        const denies = row.denies + 1;
+        if (denies >= 2) {
+          await db
+            .delete(schema.libraryRecipeReserve)
+            .where(eq(schema.libraryRecipeReserve.id, row.id));
+          await db
+            .insert(schema.libraryRecipeExclusions)
+            .values({
+              recipeId: row.recipeId,
+              recipeName: row.recipeName,
+              reason: "denied",
+            })
+            .onConflictDoNothing();
+          removedForGood = true;
+        } else {
+          await db
+            .update(schema.libraryRecipeReserve)
+            .set({ denies })
+            .where(eq(schema.libraryRecipeReserve.id, row.id));
+        }
+      }
+      if (rows.length > 0) ctx.invalidateQueries();
+      return { ok: true as const, removedForGood };
+    },
+  }),
+
+  startSwipeWebSearch: defineAction({
+    description:
+      "Starts the Recipe Swipe's third search tier (Derek, 2026-11-27): the wider web. Called only when the reserve pool and the wider database search both came up empty for the picked proteins. Opens a swipe_web_searches row and spawns a background reader that searches the web for 'recipe' plus the protein names and hands back whatever real recipes it finds — however unusual — through saveSwipeWebResults, each verified to use every picked protein. An identical protein set with a search still pending, or one that finished within the last hour, is reused instead of searching twice. The client polls getSwipeWebSearch for the outcome.",
+    request: z.object({
+      proteins: z
+        .array(z.string().trim().min(1).max(80))
+        .min(1)
+        .max(8),
+      foodRestriction: z.enum(["none", "dairy-free", "vegetarian", "vegan"]),
+      allergies: z.string().trim().max(300),
+    }),
+    response: z.object({ searchId: z.number() }),
+    handler: async (ctx, args): Promise<{ searchId: number }> => {
+      const db = ctx.db<typeof schema>();
+      const keyOf = (list: string[]) =>
+        list.map((p) => poolKeyForName(p)).sort().join("+");
+      const wanted = keyOf(args.proteins);
+      const existing = await db.select().from(schema.swipeWebSearches);
+      for (const row of existing) {
+        let rowProteins: string[] = [];
+        try {
+          const parsed: unknown = JSON.parse(row.proteinsJson);
+          if (Array.isArray(parsed)) {
+            rowProteins = parsed.filter(
+              (v): v is string => typeof v === "string",
+            );
+          }
+        } catch {
+          rowProteins = [];
+        }
+        if (keyOf(rowProteins) !== wanted) continue;
+        if (row.status === "pending" && !isStuckPending(row.createdAt)) {
+          return { searchId: row.id };
+        }
+        if (
+          row.status === "done" &&
+          row.resolvedAt != null &&
+          Date.now() - row.resolvedAt.getTime() < 60 * 60 * 1000
+        ) {
+          return { searchId: row.id };
+        }
+      }
+      const inserted = await db
+        .insert(schema.swipeWebSearches)
+        .values({
+          proteinsJson: JSON.stringify(args.proteins),
+          prefsJson: JSON.stringify({
+            foodRestriction: args.foodRestriction,
+            allergies: args.allergies,
+          }),
+        })
+        .returning({ id: schema.swipeWebSearches.id });
+      const row = inserted[0];
+      if (!row) throw new Error("startSwipeWebSearch: insert returned no rows");
+      const scanList = args.proteins
+        .map((p) => {
+          const words = swipeScanWords(p);
+          return words
+            ? `${p} (any of: ${words.slice(0, 8).join(", ")})`
+            : `${p} (the recipe's ingredient list must be ${poolKeyForName(p)})`;
+        })
+        .join("; ");
+      const task = await ctx.agent.spawnTask(
+        [
+          `Search the wider web for recipes for a meal-planning app's swipe deck. The search: "recipe" plus these proteins: ${args.proteins.join(", ")}.`,
+          "",
+          `1. Search the web with queries like "recipe ${args.proteins.join(" ")}" (and, if that finds little, one query per protein paired with the others). Follow the results to actual recipe pages — pages that carry a full ingredient list and method, not roundup lists or videos.`,
+          `2. From the pages you open, collect up to 8 recipes. A recipe counts only when it uses EVERY picked protein: for each of ${scanList} — the protein's words must appear in the recipe's title, its ingredient list, or its method text. Skip any recipe that drops one of the picks. Odd or unusual recipes are fine — offer whatever genuinely matches.`,
+          "3. For each recipe collect: its exact title as the page gives it; the page's own URL (the exact URL you read it at); the site's name (e.g. the blog or magazine name); the URL of the dish's main photo on the page, or null; every ingredient as { name, quantity (number, or null when the page gives no amount), unit (string or null) } with quantities EXACTLY as stated; and the method as an ordered list of step strings, complete enough to cook from.",
+          `4. Call the saveSwipeWebResults action exactly once with { searchId: ${row.id}, ok: <true when you collected at least one matching recipe>, note: <one short line saying what you found, or why nothing matched>, recipes: [ ...the recipes... ] }. If no page yields a recipe using every picked protein, call it with ok: false and an empty recipes list — never invent a recipe, an ingredient, or a step.`,
+          "Do not edit anything else.",
+        ].join("\n"),
+        {
+          expectsAction: "saveSwipeWebResults",
+          dedupeKey: `swipe-web-search-${row.id}`,
+        },
+      );
+      if (!task.ok) {
+        await db
+          .update(schema.swipeWebSearches)
+          .set({ status: "failed", note: task.error, resolvedAt: new Date() })
+          .where(eq(schema.swipeWebSearches.id, row.id));
+      }
+      return { searchId: row.id };
+    },
+  }),
+
+  saveSwipeWebResults: defineAction({
+    description:
+      "The hand-back for a Recipe Swipe web search (startSwipeWebSearch's reader task calls this exactly once): stores the recipes the reader found on the wider web — each with its source page URL and site name, its ingredients and method exactly as extracted — copying each dish photo into the app's own blob storage when one can be fetched, and marks the search done (or failed when ok is false / nothing was handed back). Nothing is invented here: an empty hand-back is an honest empty result.",
+    request: z.object({
+      searchId: z.number().int().positive(),
+      ok: z.boolean(),
+      note: z.string().max(500).nullable().default(null),
+      recipes: z
+        .array(
+          z.object({
+            name: z.string().trim().min(1).max(200),
+            sourceUrl: z.string().trim().min(1).max(2000),
+            sourceSite: z.string().trim().min(1).max(120),
+            imageUrl: z.string().trim().max(2000).nullable().default(null),
+            ingredients: z
+              .array(
+                z.object({
+                  name: z.string().trim().min(1).max(200),
+                  quantity: z.number().nullable().default(null),
+                  unit: z.string().trim().max(60).nullable().default(null),
+                }),
+              )
+              .max(40)
+              .default([]),
+            steps: z.array(z.string().trim().min(1).max(4000)).max(40).default([]),
+          }),
+        )
+        .max(10)
+        .default([]),
+    }),
+    response: z.object({ ok: z.literal(true), stored: z.number() }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: true; stored: number }> => {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.swipeWebSearches)
+        .where(eq(schema.swipeWebSearches.id, args.searchId));
+      const search = rows[0];
+      if (!search) throw new Error("That web search no longer exists.");
+      let stored = 0;
+      if (args.ok) {
+        let idx = 0;
+        for (const r of args.recipes) {
+          idx++;
+          if (r.ingredients.length === 0 || r.steps.length === 0) continue;
+          const imageBlobKey = r.imageUrl
+            ? await swipeWebImageKey(
+                ctx,
+                `swipe-web/${args.searchId}-${idx}.jpg`,
+                r.imageUrl,
+              )
+            : null;
+          await db.insert(schema.swipeWebRecipes).values({
+            searchId: args.searchId,
+            name: r.name,
+            sourceUrl: r.sourceUrl,
+            sourceSite: r.sourceSite,
+            imageBlobKey,
+            ingredientsJson: JSON.stringify(r.ingredients),
+            stepsJson: JSON.stringify(r.steps),
+          });
+          stored++;
+        }
+      }
+      await db
+        .update(schema.swipeWebSearches)
+        .set({
+          status: args.ok && stored > 0 ? "done" : "failed",
+          note: args.note,
+          resolvedAt: new Date(),
+        })
+        .where(eq(schema.swipeWebSearches.id, args.searchId));
+      ctx.invalidateQueries();
+      return { ok: true as const, stored };
+    },
+  }),
+
+  getSwipeWebSearch: defineAction({
+    description:
+      "Returns one Recipe Swipe web search's state for polling: 'pending' while the reader is still searching, 'failed' when it found nothing usable, and 'done' with the recipes it found — each in the same full shape the swipe deck serves (photo from the app's own storage, ingredients with measures, method, and the app's ingredient coverage against the food-only inventory). Results are re-checked at read time: recipes the household has since saved or denied for good drop out, and the search's own restriction / allergy choices and the strict protein word-scan are applied, so what comes back is exactly what may be swiped on.",
+    request: z.object({ searchId: z.number().int().positive() }),
+    response: z.object({
+      status: z.enum(["pending", "done", "failed"]),
+      note: z.string().nullable(),
+      recipes: z.array(swipeRecipeOut),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      status: "pending" | "done" | "failed";
+      note: string | null;
+      recipes: SwipeRecipeOut[];
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.swipeWebSearches)
+        .where(eq(schema.swipeWebSearches.id, args.searchId));
+      const search = rows[0];
+      if (!search) {
+        return { status: "failed", note: "That web search no longer exists.", recipes: [] };
+      }
+      if (search.status === "pending") {
+        if (isStuckPending(search.createdAt)) {
+          return {
+            status: "failed",
+            note: "The web search didn't report back — try again from the questionnaire.",
+            recipes: [],
+          };
+        }
+        return { status: "pending", note: null, recipes: [] };
+      }
+      if (search.status !== "done") {
+        return { status: "failed", note: search.note, recipes: [] };
+      }
+      let proteins: string[] = [];
+      let prefs: { foodRestriction: FoodRestriction; allergies: string } = {
+        foodRestriction: "none",
+        allergies: "",
+      };
+      try {
+        const parsed: unknown = JSON.parse(search.proteinsJson);
+        if (Array.isArray(parsed)) {
+          proteins = parsed.filter(
+            (v): v is string => typeof v === "string",
+          );
+        }
+      } catch {
+        proteins = [];
+      }
+      try {
+        const parsed: unknown = JSON.parse(search.prefsJson);
+        if (typeof parsed === "object" && parsed !== null) {
+          const rec = parsed as Record<string, unknown>;
+          prefs = {
+            foodRestriction: parseFoodRestriction(
+              typeof rec.foodRestriction === "string"
+                ? rec.foodRestriction
+                : null,
+            ),
+            allergies:
+              typeof rec.allergies === "string" ? rec.allergies : "",
+          };
+        }
+      } catch {
+        // Keep the no-limitations defaults.
+      }
+      const swipe = await loadSwipeSettings(ctx);
+      const exclusions = await loadLibraryExclusions(ctx, {
+        includeSaved: swipe.includeSaved,
+      });
+      const inventory = await loadInventoryEntries(ctx);
+      const recipeRows = await db
+        .select()
+        .from(schema.swipeWebRecipes)
+        .where(eq(schema.swipeWebRecipes.searchId, args.searchId));
+      const out: SwipeRecipeOut[] = [];
+      for (const r of recipeRows) {
+        const id = `web-swipe-${r.id}`;
+        if (exclusions.isExcluded(id, r.name)) continue;
+        let parsedIngredients: { name: string; quantity: number | null; unit: string | null }[] = [];
+        let parsedSteps: string[] = [];
+        try {
+          const pi: unknown = JSON.parse(r.ingredientsJson);
+          if (Array.isArray(pi)) {
+            parsedIngredients = pi.filter(
+              (v): v is { name: string; quantity: number | null; unit: string | null } =>
+                typeof v === "object" &&
+                v !== null &&
+                typeof (v as { name?: unknown }).name === "string",
+            );
+          }
+          const ps: unknown = JSON.parse(r.stepsJson);
+          if (Array.isArray(ps)) {
+            parsedSteps = ps.filter(
+              (v): v is string => typeof v === "string",
+            );
+          }
+        } catch {
+          continue;
+        }
+        if (parsedIngredients.length === 0 || parsedSteps.length === 0) {
+          continue;
+        }
+        const ingredients: LibraryRecipeOut["ingredients"] =
+          parsedIngredients.map((i) => ({
+            name: i.name,
+            measure: [i.quantity != null ? String(i.quantity) : null, i.unit]
+              .filter((p): p is string => p != null && p !== "")
+              .join(" "),
+            quantity: i.quantity,
+            unit: i.unit,
+          }));
+        const entries = ingredients.map((ing) =>
+          coverageForIngredient(
+            { name: ing.name, quantity: ing.quantity, unit: ing.unit },
+            inventory,
+          ),
+        );
+        const full: LibraryRecipeOut = {
+          id,
+          name: r.name,
+          category: null,
+          area: null,
+          imageUrl: r.imageBlobKey
+            ? await ctx.blobs.getUrl(r.imageBlobKey)
+            : null,
+          sourceUrl: r.sourceUrl,
+          sourceSite: r.sourceSite,
+          ingredients,
+          steps: parsedSteps,
+          matchedItems: proteins,
+          coverage: {
+            coveredCount: entries.filter((e) => e.status === "covered").length,
+            totalCount: entries.length,
+            entries,
+          },
+        };
+        if (
+          preferencesActive(prefs) &&
+          recipePreferenceViolation(full, prefs)
+        ) {
+          continue;
+        }
+        if (proteins.length > 0 && !swipeRecipeMatches(full, proteins)) {
+          continue;
+        }
+        out.push({ ...full, fromReserve: false });
+      }
+      return { status: "done", note: search.note, recipes: out };
+    },
+  }),
+
   // ---- Meal Planner tab ----------------------------------------------
   // Ported from the standalone Meal Planner app: same actions and
   // semantics, except protein stock is looked up from this app's HIT
@@ -9533,7 +21176,7 @@ export const Actions = {
 
   getPlanner: defineAction({
     description:
-      "Returns the meal ideas (each tagged breakfast, lunch, dinner, or snack) with per-protein stock status (from the HIT List cache), all picks by date (up to 5 per day, each with its meal type), tracked protein inventory, shopping flags, and undismissed same-meal matches.",
+      "Returns the meal ideas (each tagged breakfast, lunch, dinner, or snack) with per-protein stock status (from the HIT List cache), all picks by date (up to 5 per day, each with its meal type; a pick on the built-in Leftovers option is flagged leftovers and its backing system meal is not listed among the meal ideas), tracked protein inventory, shopping flags, and undismissed same-meal matches.",
     request: z.object({}),
     response: plannerResponse,
     handler: async (ctx): Promise<PlannerResponse> => loadPlanner(ctx),
@@ -9558,7 +21201,10 @@ export const Actions = {
         .select()
         .from(schema.meals)
         .where(eq(schema.meals.id, args.mealId));
-      if (!meal[0]) throw new Error("That meal idea no longer exists.");
+      // The built-in "Leftovers" system meals are not pickable
+      // through here — Leftovers picks go through setLeftoversPick.
+      if (!meal[0] || meal[0].isSystem === 1)
+        throw new Error("That meal idea no longer exists.");
       if (meal[0].mealType !== args.mealType) {
         throw new Error("That meal idea belongs to a different meal type.");
       }
@@ -9657,6 +21303,142 @@ export const Actions = {
           servings: args.servings ?? 2,
           variant: args.variant ?? null,
         });
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  setLeftoversPick: defineAction({
+    description:
+      "Adds or updates a 'Leftovers' pick for a calendar date: the user plans to eat leftovers for that meal of the day. Leftovers picks are backed by a built-in system meal (one per meal type, created on first use, never listed as a meal idea) with no proteins and no ingredients, so a Leftovers pick never affects inventory counts — marking it eaten logs only the zero-deduction marker. Addressed by pickId when changing an existing pick. Without a pickId, Leftovers is a change of plan for that meal of the day, not an extra choice alongside it: when the meal type already has exactly one pick that day, that pick is converted in place (never doubled); when a Leftovers pick of that type already stands, the call changes nothing; only when the type has no pick — or several, where which one Leftovers would replace is ambiguous — is a new pick added, as long as the day still has fewer than 5 picks. No same-meal match is ever recorded for a Leftovers pick.",
+    request: z.object({
+      date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      mealType: mealTypeEnum,
+      pickId: z.number().int().positive().nullable().default(null),
+    }),
+    response: okResponse,
+    handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
+      const db = ctx.db<typeof schema>();
+      // Find-or-create this meal type's built-in Leftovers meal.
+      const systemRows = await db
+        .select()
+        .from(schema.meals)
+        .where(
+          and(
+            eq(schema.meals.isSystem, 1),
+            eq(schema.meals.mealType, args.mealType),
+          ),
+        );
+      let leftoversMeal = systemRows[0];
+      if (!leftoversMeal) {
+        const inserted = await db
+          .insert(schema.meals)
+          .values({
+            name: "Leftovers",
+            mealType: args.mealType,
+            isSystem: 1,
+            sortOrder: 0,
+          })
+          .returning();
+        leftoversMeal = inserted[0];
+        if (!leftoversMeal)
+          throw new Error("The Leftovers option couldn't be set up.");
+      }
+      const dayPicks = await db
+        .select()
+        .from(schema.picks)
+        .where(eq(schema.picks.date, args.date));
+      const prev =
+        args.pickId != null
+          ? dayPicks.find((p) => p.id === args.pickId)
+          : undefined;
+      if (args.pickId != null && !prev) {
+        throw new Error("That pick no longer exists.");
+      }
+      if (prev) {
+        if (prev.mealId !== leftoversMeal.id || prev.mealType !== args.mealType) {
+          // The slot's meal changed: any match recorded for the old
+          // meal/slot no longer stands (same rule as setPick).
+          await db
+            .delete(schema.mealMatches)
+            .where(
+              and(
+                eq(schema.mealMatches.date, args.date),
+                eq(schema.mealMatches.mealType, prev.mealType),
+              ),
+            );
+        }
+        await db
+          .update(schema.picks)
+          .set({
+            mealType: args.mealType,
+            mealId: leftoversMeal.id,
+            proteinId: null,
+            variant: null,
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.picks.id, prev.id));
+      } else {
+        // No specific pick was addressed: a fresh Leftovers choice
+        // from the meal type's picker. Leftovers is a change of
+        // plan for that meal of the day, not an extra choice
+        // alongside the meal already picked (Derek's report:
+        // changing his chosen dinner to Leftovers added it as a
+        // second dinner pick instead of replacing the meal he had
+        // chosen — the picker's add path always sent no pickId).
+        // So when the type already has exactly one pick that day,
+        // convert that pick in place — the same update the pickId
+        // branch above performs. When a Leftovers pick of this
+        // type already stands, the tap changes nothing (a day
+        // never holds two Leftovers picks for one meal). With
+        // several picks of the type, which one Leftovers would
+        // replace is ambiguous, so a new pick is added as before —
+        // each pick's own Change meal converts a specific one.
+        const typePicks = dayPicks.filter(
+          (p) => p.mealType === args.mealType,
+        );
+        const alreadyLeftovers = typePicks.some(
+          (p) => p.mealId === leftoversMeal.id,
+        );
+        const onlyPick =
+          typePicks.length === 1 ? typePicks[0] : undefined;
+        if (alreadyLeftovers) {
+          // Already eating leftovers for this meal — nothing to do.
+        } else if (onlyPick) {
+          await db
+            .delete(schema.mealMatches)
+            .where(
+              and(
+                eq(schema.mealMatches.date, args.date),
+                eq(schema.mealMatches.mealType, onlyPick.mealType),
+              ),
+            );
+          await db
+            .update(schema.picks)
+            .set({
+              mealType: args.mealType,
+              mealId: leftoversMeal.id,
+              proteinId: null,
+              variant: null,
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.picks.id, onlyPick.id));
+        } else {
+          if (dayPicks.length >= MAX_PICKS_PER_DAY) {
+            throw new Error(
+              `That day already has ${MAX_PICKS_PER_DAY} meals picked — clear one first.`,
+            );
+          }
+          await db.insert(schema.picks).values({
+            date: args.date,
+            mealType: args.mealType,
+            mealId: leftoversMeal.id,
+            proteinId: null,
+            servings: 2,
+            variant: null,
+          });
+        }
       }
       ctx.invalidateQueries();
       return { ok: true as const };
@@ -9781,7 +21563,7 @@ export const Actions = {
 
   flagForShopping: defineAction({
     description:
-      "Flags a protein (by its HIT List item name) as needed for shopping, e.g. because a meal that needs it is out of stock.",
+      "Flags a protein (by its HIT List item name) as needed for shopping, e.g. because a meal that needs it is out of stock. The flag is what puts the item on the Shopping List: getList appends any flagged item that isn't on the sheet's list in the Out of Stock section (with its HIT stock and store) for as long as the flag stands.",
     request: z.object({ sheetName: z.string().min(1).max(120) }),
     response: okResponse,
     handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
@@ -9814,12 +21596,131 @@ export const Actions = {
     },
   }),
 
+  upgradeLowStockItem: defineAction({
+    description:
+      "Upgrades one Low Stock on Sale Now item onto the main Shopping List (Derek, 2026-11-22): records the item's name in low_stock_upgrades, and getList then shows it in the Out of Stock (Shopping List) section as a copy of its low-stock row — sale price, buy-at store, end of sale and recorded source carried over — for as long as the upgrade stands. The low-stock row itself stays where the sheet puts it. Idempotent: upgrading an already-upgraded item changes nothing, and an item the sheet itself lists in Out of Stock is never duplicated (getList skips the copy).",
+    request: z.object({ item: z.string().min(1).max(200) }),
+    response: okResponse,
+    handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
+      const db = ctx.db<typeof schema>();
+      const existing = await db
+        .select()
+        .from(schema.lowStockUpgrades)
+        .where(eq(schema.lowStockUpgrades.item, args.item));
+      if (!existing[0]) {
+        await db
+          .insert(schema.lowStockUpgrades)
+          .values({ item: args.item });
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  upgradeAllLowStockItems: defineAction({
+    description:
+      "Upgrades several Low Stock on Sale Now items onto the main Shopping List in one call (the section's Add all control): records each name in low_stock_upgrades exactly as upgradeLowStockItem does for one. Names already upgraded are skipped. Returns how many were newly recorded.",
+    request: z.object({
+      items: z.array(z.string().min(1).max(200)).max(500),
+    }),
+    response: z.object({ added: z.number() }),
+    handler: async (ctx, args): Promise<{ added: number }> => {
+      const db = ctx.db<typeof schema>();
+      const existing = await db.select().from(schema.lowStockUpgrades);
+      const have = new Set(
+        existing.map((r) => r.item.trim().toLowerCase()),
+      );
+      let added = 0;
+      for (const item of args.items) {
+        const key = item.trim().toLowerCase();
+        if (!key || have.has(key)) continue;
+        have.add(key);
+        await db.insert(schema.lowStockUpgrades).values({ item });
+        added += 1;
+      }
+      if (added > 0) ctx.invalidateQueries();
+      return { added };
+    },
+  }),
+
+  removeLowStockUpgrade: defineAction({
+    description:
+      "Reverses one Low Stock on Sale Now upgrade (Derek, 2026-11-22): deletes the item's low_stock_upgrades record, so getList stops copying it onto the main Shopping List and the item simply remains in Low Stock on Sale Now. Nothing else is touched — no inventory change, no check-off change for any item, and the item's low-stock row itself is the sheet's, not this table's. Removing an item that isn't upgraded changes nothing.",
+    request: z.object({ item: z.string().min(1).max(200) }),
+    response: okResponse,
+    handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
+      const db = ctx.db<typeof schema>();
+      const nameKey = args.item.trim().toLowerCase();
+      const rows = await db.select().from(schema.lowStockUpgrades);
+      for (const row of rows) {
+        if (row.item.trim().toLowerCase() === nameKey) {
+          await db
+            .delete(schema.lowStockUpgrades)
+            .where(eq(schema.lowStockUpgrades.id, row.id));
+        }
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  removeLowStockUpgrades: defineAction({
+    description:
+      "Reverses several Low Stock on Sale Now upgrades at once (Derek, 2026-11-22): deletes the low_stock_upgrades records for exactly the named items — the Undo for an Add all tap, which removes only the items that tap added. Each named item drops off the main Shopping List and remains in Low Stock on Sale Now; upgrades not named stand. Returns how many records were deleted.",
+    request: z.object({
+      items: z.array(z.string().min(1).max(200)).max(500),
+    }),
+    response: z.object({ removed: z.number() }),
+    handler: async (ctx, args): Promise<{ removed: number }> => {
+      const db = ctx.db<typeof schema>();
+      const wanted = new Set(
+        args.items.map((i) => i.trim().toLowerCase()).filter(Boolean),
+      );
+      if (wanted.size === 0) return { removed: 0 };
+      const rows = await db.select().from(schema.lowStockUpgrades);
+      let removed = 0;
+      for (const row of rows) {
+        if (wanted.has(row.item.trim().toLowerCase())) {
+          await db
+            .delete(schema.lowStockUpgrades)
+            .where(eq(schema.lowStockUpgrades.id, row.id));
+          removed += 1;
+        }
+      }
+      if (removed > 0) ctx.invalidateQueries();
+      return { removed };
+    },
+  }),
+
+  removeAllLowStockUpgrades: defineAction({
+    description:
+      "Clears EVERY Low Stock on Sale Now upgrade at once (Derek, 2026-11-22) — the Shopping List's 'Remove all added from Low stock on sale' escape hatch for an accidental Add all: all low_stock_upgrades records are deleted, so every upgraded item drops off the main Shopping List and remains in Low Stock on Sale Now. Inventory, check-off state and the low-stock rows themselves are untouched. Returns how many records were deleted.",
+    request: z.object({}),
+    response: z.object({ removed: z.number() }),
+    handler: async (ctx): Promise<{ removed: number }> => {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.lowStockUpgrades);
+      if (rows.length > 0) {
+        await db.delete(schema.lowStockUpgrades);
+        ctx.invalidateQueries();
+      }
+      return { removed: rows.length };
+    },
+  }),
+
   addMeal: defineAction({
     description:
-      "Adds a new meal idea for one meal type (breakfast, lunch, dinner, or snack) with its protein option groups (options within a group are interchangeable; each group must have an in-stock option for the meal to be available).",
+      "Adds a new meal idea for one meal type (breakfast, lunch, dinner, or snack) with its protein option groups (options within a group are interchangeable; each group must have an in-stock option for the meal to be available). An empty groups list is allowed and means a No protein recipe — a meal with no protein at all (like a soup) — which is always available and deducts nothing tracked when eaten. Refused with an 'already on your Meal List' error when a meal with the same name (case-insensitive) already exists under the SAME meal type — the same name under a different meal type is allowed. When the meal is a TheMealDB library recipe saved from the Recipe Generator, libraryRecipeId carries the library's own meal id, recorded on the meal so the generator excludes that recipe completely from then on (never served, never held in a reserve).",
     request: z.object({
       name: z.string().min(1).max(120),
       mealType: mealTypeEnum,
+      libraryRecipeId: z
+        .string()
+        .trim()
+        .min(1)
+        .max(40)
+        .nullable()
+        .default(null),
       groups: z
         .array(
           z
@@ -9832,18 +21733,22 @@ export const Actions = {
             .min(1)
             .max(6),
         )
-        .min(1)
+        .min(0)
         .max(3),
     }),
     response: z.object({ id: z.number() }),
     handler: async (ctx, args) => {
       const db = ctx.db<typeof schema>();
       const existing = await db.select().from(schema.meals);
+      if (findMealDouble(existing, args.name, args.mealType)) {
+        throw new Error(duplicateMealMessage(args.name, args.mealType));
+      }
       const inserted = await db
         .insert(schema.meals)
         .values({
           name: args.name.trim(),
           mealType: args.mealType,
+          libraryRecipeId: args.libraryRecipeId ?? null,
           sortOrder: existing.length,
         })
         .returning({ id: schema.meals.id });
@@ -9865,6 +21770,111 @@ export const Actions = {
     },
   }),
 
+  addRecipeToMealTypes: defineAction({
+    description:
+      "Adds the same recipe / meal idea to several meal types at once (e.g. one soup filed under both lunch and dinner): creates one meal per requested meal type, each carrying the same protein option groups and the same ingredient list. An empty groups list means a No protein recipe. A meal type where a meal with the same name already exists is skipped (never duplicated) and reported in skippedMealTypes, so re-running the same add is safe.",
+    request: z.object({
+      name: z.string().trim().min(1).max(120),
+      mealTypes: z.array(mealTypeEnum).min(1).max(4),
+      groups: z
+        .array(
+          z
+            .array(
+              z.object({
+                label: z.string().min(1).max(80),
+                sheetName: z.string().min(1).max(120),
+              }),
+            )
+            .min(1)
+            .max(6),
+        )
+        .min(0)
+        .max(3)
+        .default([]),
+      ingredients: z
+        .array(
+          z.object({
+            name: z.string().min(1).max(120),
+            quantity: z.number().positive().max(100000).nullable(),
+            unit: z.string().max(40).nullable(),
+          }),
+        )
+        .max(60)
+        .default([]),
+    }),
+    response: z.object({
+      ids: z.array(z.number()),
+      createdMealTypes: z.array(mealTypeEnum),
+      skippedMealTypes: z.array(mealTypeEnum),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ids: number[];
+      createdMealTypes: z.infer<typeof mealTypeEnum>[];
+      skippedMealTypes: z.infer<typeof mealTypeEnum>[];
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const cleanName = args.name.trim();
+      const wanted = [...new Set(args.mealTypes)];
+      const existing = await db.select().from(schema.meals);
+      const taken = new Set(
+        existing
+          .filter((m) => m.isSystem !== 1)
+          .map(
+            (m) =>
+              `${m.name.trim().toLowerCase()}::${m.mealType}`,
+          ),
+      );
+      const ids: number[] = [];
+      const createdMealTypes: z.infer<typeof mealTypeEnum>[] = [];
+      const skippedMealTypes: z.infer<typeof mealTypeEnum>[] = [];
+      let sortBase = existing.length;
+      for (const mealType of wanted) {
+        if (taken.has(`${cleanName.toLowerCase()}::${mealType}`)) {
+          skippedMealTypes.push(mealType);
+          continue;
+        }
+        const inserted = await db
+          .insert(schema.meals)
+          .values({
+            name: cleanName,
+            mealType,
+            sortOrder: sortBase,
+          })
+          .returning({ id: schema.meals.id });
+        sortBase += 1;
+        const meal = inserted[0];
+        if (!meal) throw new Error("addRecipeToMealTypes: insert returned no rows");
+        ids.push(meal.id);
+        createdMealTypes.push(mealType);
+        for (const [groupIndex, group] of args.groups.entries()) {
+          for (const [sortOrder, option] of group.entries()) {
+            await db.insert(schema.mealProteins).values({
+              mealId: meal.id,
+              label: option.label.trim(),
+              sheetName: option.sheetName.trim(),
+              groupIndex,
+              sortOrder,
+            });
+          }
+        }
+        for (const [sortOrder, ing] of args.ingredients.entries()) {
+          await db.insert(schema.mealIngredients).values({
+            mealId: meal.id,
+            name: ing.name.trim(),
+            quantity: ing.quantity,
+            unit: ing.unit?.trim() ? ing.unit.trim() : null,
+            sortOrder,
+          });
+        }
+      }
+      if (ids.length > 0) ctx.invalidateQueries();
+      return { ids, createdMealTypes, skippedMealTypes };
+    },
+  }),
+
   deleteMeal: defineAction({
     description:
       "Deletes a meal idea, its protein options, ingredients, any picks that chose it, and its same-meal match records and stored web-recipe source, so no orphaned rows are left behind.",
@@ -9872,6 +21882,14 @@ export const Actions = {
     response: okResponse,
     handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
       const db = ctx.db<typeof schema>();
+      const mealRows = await db
+        .select()
+        .from(schema.meals)
+        .where(eq(schema.meals.id, args.mealId));
+      // The built-in "Leftovers" system meals are not user meal
+      // ideas and can't be deleted.
+      if (mealRows[0]?.isSystem === 1)
+        throw new Error("That meal can't be deleted.");
       await db.delete(schema.picks).where(eq(schema.picks.mealId, args.mealId));
       await db
         .delete(schema.mealIngredients)
@@ -10171,9 +22189,236 @@ export const Actions = {
     },
   }),
 
+  getHitAnalyticsArchive: defineAction({
+    description:
+      "The HIT Analytics tab's archive: every stored monthly report (newest first, with the month's total spent and receipt count for its list row), the current Toronto month (shown live as 'month so far'), and the household's budget settings (monthly budget + last pay date, both null until set from the tab). Stored reports are the frozen snapshots written by generateHitMonthlyReport on the 1st of each month.",
+    request: z.object({}),
+    response: z.object({
+      currentMonth: z.string(),
+      reports: z.array(
+        z.object({
+          month: z.string(),
+          monthLabel: z.string(),
+          generatedAt: z.string(),
+          spentCents: z.number(),
+          receiptCount: z.number(),
+        }),
+      ),
+      budget: z.object({
+        monthlyBudgetCents: z.number().nullable(),
+        lastPayDate: z.string().nullable(),
+      }),
+    }),
+    handler: async (
+      ctx,
+    ): Promise<{
+      currentMonth: string;
+      reports: {
+        month: string;
+        monthLabel: string;
+        generatedAt: string;
+        spentCents: number;
+        receiptCount: number;
+      }[];
+      budget: {
+        monthlyBudgetCents: number | null;
+        lastPayDate: string | null;
+      };
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const { timeZone } = await loadAccountSettings(ctx);
+      const [rows, budgetRows] = await Promise.all([
+        db
+          .select()
+          .from(schema.hitAnalyticsReports)
+          .orderBy(desc(schema.hitAnalyticsReports.month)),
+        db.select().from(schema.hitBudgetSettings),
+      ]);
+      const reports = rows.map((r) => {
+        let spentCents = 0;
+        let receiptCount = 0;
+        try {
+          const p = JSON.parse(r.payloadJson) as {
+            spentCents?: unknown;
+            receiptCount?: unknown;
+          };
+          if (typeof p.spentCents === "number") spentCents = p.spentCents;
+          if (typeof p.receiptCount === "number") {
+            receiptCount = p.receiptCount;
+          }
+        } catch {
+          // A report whose payload can't be read still lists,
+          // with zeroed headline figures.
+        }
+        return {
+          month: r.month,
+          monthLabel: analyticsMonthLabel(r.month),
+          generatedAt: r.generatedAt.toISOString(),
+          spentCents,
+          receiptCount,
+        };
+      });
+      const budgetRow = budgetRows[0];
+      return {
+        currentMonth: todayKeyToronto(timeZone).slice(0, 7),
+        reports,
+        budget: {
+          monthlyBudgetCents: budgetRow?.monthlyBudgetCents ?? null,
+          lastPayDate: budgetRow?.lastPayDate ?? null,
+        },
+      };
+    },
+  }),
+
+  getHitAnalyticsMonth: defineAction({
+    description:
+      "One month's HIT Analytics report. The current month is computed live from the household's records and flagged live (partial, 'so far'). A past month returns its stored snapshot; if the snapshot is missing (the monthly job hasn't run yet), it is generated and stored on the spot — a stored report is never rewritten afterwards. A future month, or a past month with no report, returns report: null.",
+    request: z.object({
+      month: z
+        .string()
+        .regex(/^\d{4}-\d{2}$/, "Month must be YYYY-MM"),
+    }),
+    response: z.object({
+      month: z.string(),
+      live: z.boolean(),
+      generatedAt: z.string().nullable(),
+      report: hitAnalyticsPayload.nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      month: string;
+      live: boolean;
+      generatedAt: string | null;
+      report: HitAnalyticsPayload | null;
+    }> => {
+      const { timeZone } = await loadAccountSettings(ctx);
+      const today = todayKeyToronto(timeZone);
+      const currentMonth = today.slice(0, 7);
+      if (args.month === currentMonth) {
+        const payload = await computeHitAnalytics(
+          ctx,
+          args.month,
+          true,
+          today,
+        );
+        return {
+          month: args.month,
+          live: true,
+          generatedAt: null,
+          report: payload,
+        };
+      }
+      if (args.month > currentMonth) {
+        return { month: args.month, live: false, generatedAt: null, report: null };
+      }
+      const stored = await storedHitReport(ctx, args.month);
+      if (stored) {
+        return {
+          month: args.month,
+          live: false,
+          generatedAt: stored.generatedAt.toISOString(),
+          report: stored.payload,
+        };
+      }
+      await ensureHitMonthlyReport(ctx, args.month);
+      const after = await storedHitReport(ctx, args.month);
+      return {
+        month: args.month,
+        live: false,
+        generatedAt: after?.generatedAt.toISOString() ?? null,
+        report: after?.payload ?? null,
+      };
+    },
+  }),
+
+  generateHitMonthlyReport: defineAction({
+    description:
+      "Generates the HIT Analytics report for the month that just ended (Toronto) and stores it as a frozen snapshot — the target of the artifact's monthly refresh trigger, which fires on the 1st of each month. Idempotent: a month that already has a stored report is left exactly as written. The first report covers November 2026 and is stored on December 1, 2026.",
+    request: z.object({}),
+    response: z.object({
+      ok: z.literal(true),
+      month: z.string(),
+      created: z.boolean(),
+    }),
+    handler: async (
+      ctx,
+    ): Promise<{ ok: true; month: string; created: boolean }> => {
+      const { timeZone } = await loadAccountSettings(ctx);
+      const currentMonth = todayKeyToronto(timeZone).slice(0, 7);
+      const month = shiftMonthKey(currentMonth, -1);
+      const { created } = await ensureHitMonthlyReport(ctx, month);
+      if (created) ctx.invalidateQueries();
+      return { ok: true as const, month, created };
+    },
+  }),
+
+  setHitBudget: defineAction({
+    description:
+      "Saves the HIT Analytics budget settings from the Analytics tab: the household's monthly grocery budget (cents, null to clear) and last pay date (YYYY-MM-DD, null to clear). Paydays repeat every 14 days (a fortnight) from the last pay date; the cycle drives the pacing and pay-period sections of the monthly reports and the payday markers on the Meal Planner calendar. Saving also retires the old payday day-of-month value, which nothing reads any more.",
+    request: z.object({
+      monthlyBudgetCents: z.number().int().min(0).max(100_000_000).nullable(),
+      lastPayDate: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Last pay date must be YYYY-MM-DD")
+        .refine(
+          (v) => dateKeyOfDayNumber(dayNumberOf(v)) === v,
+          "Last pay date must be a real date",
+        )
+        .nullable(),
+    }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      await db
+        .insert(schema.hitBudgetSettings)
+        .values({
+          id: 1,
+          monthlyBudgetCents: args.monthlyBudgetCents,
+          paydayDay: null,
+          lastPayDate: args.lastPayDate,
+        })
+        .onConflictDoUpdate({
+          target: schema.hitBudgetSettings.id,
+          set: {
+            monthlyBudgetCents: args.monthlyBudgetCents,
+            paydayDay: null,
+            lastPayDate: args.lastPayDate,
+          },
+        });
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  getHitBudgetSettings: defineAction({
+    description:
+      "The household's HIT Analytics budget settings (monthly grocery budget in cents and last pay date, both null until set in the Analytics tab's Budget & payday card). Read by the Meal Planner, which marks the fortnightly paydays — every 14 days from the last pay date — on its calendar; the settings themselves are edited only in Analytics.",
+    request: z.object({}),
+    response: z.object({
+      monthlyBudgetCents: z.number().nullable(),
+      lastPayDate: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+    ): Promise<{
+      monthlyBudgetCents: number | null;
+      lastPayDate: string | null;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.hitBudgetSettings);
+      const row = rows[0];
+      return {
+        monthlyBudgetCents: row?.monthlyBudgetCents ?? null,
+        lastPayDate: row?.lastPayDate ?? null,
+      };
+    },
+  }),
+
   getReceiptScans: defineAction({
     description:
-      "Lists receipt-scan requests for the Shopping List tab's 'Receipt scans' area, newest first: each scan's status ('pending' while its automatic read runs, 'proposed' awaiting the user's review, 'confirmed', 'dismissed'), when it was sent, its proposed lines (the line as printed on the receipt, matched HIT List item or null when unmatched, quantity purchased, and the line's price in dollars when the read captured one), the receipt's grand total in dollars when the read captured one (null otherwise — scans read before totals were captured have none until re-read), a URL for the scan's stored receipt photo (so the tab can send the photo back for a re-read), any note from the reader, and the QR code value decoded from the photo (null when none was found). Confirmed scans also report how many lines / units were recorded into the inventory.",
+      "Lists receipt-scan requests for the Shopping List tab's 'Receipt scans' area, newest first: each scan's status ('pending' while its automatic read runs, 'proposed' awaiting the user's review, 'confirmed', 'dismissed'), when it was sent, its proposed lines (the line as printed on the receipt, matched HIT List item or null when unmatched, quantity purchased, and the line's price in dollars when the read captured one), the receipt's grand total in dollars when the read captured one (null otherwise — scans read before totals were captured have none until re-read), a URL for the scan's stored receipt photo (so the tab can send the photo back for a re-read), any note from the reader, and the QR code value decoded from the photo (null when none was found). Confirmed scans also report how many lines / units were recorded into the inventory. Each matched line also carries lastUpdatedAt (Beta 0.25): when that HIT List item's inventory last changed in the app — the newest stock adjustment, purchase or usage entry for the item that hasn't been undone — or null when the app has no update on record for it, so the scan pop-up and the review card can show when each scanned item was last updated (an item already updated today was likely marked Purchased by hand, and confirming would be a second update). Each line also carries alreadyCounted: on a scan awaiting review it is the LIVE check — the line's item and quantity were already recorded by the Shopping List's own Purchased confirmation, so Confirm will skip it; on a confirmed scan it is the flag the confirmation stored for lines it skipped, and those lines' units are excluded from confirmedUnits. Each line also carries addedAsCount: the line's quantity was already put into the inventory by one of the receipt's own per-line adds, so the scan pop-up shows it as added rather than offering it again.",
     request: z.object({}),
     response: z.object({
       scans: z.array(
@@ -10188,6 +22433,9 @@ export const Actions = {
               item: z.string().nullable(),
               quantity: z.number(),
               price: z.number().nullable(),
+              lastUpdatedAt: z.string().nullable(),
+              alreadyCounted: z.boolean(),
+              addedAsCount: z.boolean(),
             }),
           ),
           total: z.number().nullable(),
@@ -10211,6 +22459,36 @@ export const Actions = {
         .from(schema.receiptScans)
         .orderBy(desc(schema.receiptScans.id))
         .limit(12);
+      // Last-updated per inventory item (Beta 0.25): the newest
+      // stock-affecting record the app holds for the item —
+      // stock adjustments, purchases and usage, undone ones
+      // excluded — keyed by lowercased item name.
+      const [adjRows, purchaseRows, usageRows] = await Promise.all([
+        db.select().from(schema.stockAdjustments),
+        db.select().from(schema.purchaseLog),
+        db.select().from(schema.usageLog),
+      ]);
+      // The already-counted keys (same check confirmReceiptScan
+      // runs): item+quantity pairs the Shopping List's own
+      // Purchased confirmation already recorded.
+      const countedKeys = await loadFinishShopCountedKeys(ctx);
+      const lastUpdatedMs = new Map<string, number>();
+      const bumpUpdated = (item: string, at: Date) => {
+        const key = item.trim().toLowerCase();
+        const ms = at.getTime();
+        if ((lastUpdatedMs.get(key) ?? 0) < ms) {
+          lastUpdatedMs.set(key, ms);
+        }
+      };
+      for (const a of adjRows) {
+        if (a.undone === 0) bumpUpdated(a.item, a.createdAt);
+      }
+      for (const p of purchaseRows) {
+        if (p.undone === 0) bumpUpdated(p.item, p.createdAt);
+      }
+      for (const u of usageRows) {
+        if (u.undone === 0) bumpUpdated(u.item, u.createdAt);
+      }
       const parseLines = (
         json: string | null,
       ): {
@@ -10218,6 +22496,8 @@ export const Actions = {
         item: string | null;
         quantity: number;
         price: number | null;
+        alreadyCounted: boolean;
+        addedAsCount: boolean;
       }[] => {
         if (!json) return [];
         try {
@@ -10243,6 +22523,18 @@ export const Actions = {
                 l.price >= 0
                   ? Math.round(l.price * 100) / 100
                   : null,
+              // Stored on confirmed lines by confirmReceiptScan
+              // (Beta 0.25): the line was skipped at Confirm
+              // because the Shopping List's own Purchased
+              // confirmation had already recorded it.
+              alreadyCounted: l.alreadyCounted === true,
+              // Stored by the per-line adds (addReceiptItemAsCount
+              // / addReceiptMatchedItem): the line's quantity was
+              // already put into the inventory from this receipt,
+              // so the scan pop-up's Last Updated boxes can show
+              // it as added instead of offering it for a second
+              // add (Derek, 2026-11-25).
+              addedAsCount: l.addedAsCount === true,
             }));
         } catch {
           return [];
@@ -10253,7 +22545,9 @@ export const Actions = {
         status: "pending" | "proposed" | "confirmed" | "dismissed";
         createdAt: string;
         qrValue: string | null;
-        lines: ReturnType<typeof parseLines>;
+        lines: (ReturnType<typeof parseLines>[number] & {
+          lastUpdatedAt: string | null;
+        })[];
         total: number | null;
         imageUrl: string | null;
         note: string | null;
@@ -10264,7 +22558,29 @@ export const Actions = {
         canUndo: boolean;
       }[] = [];
       for (const r of rows) {
-        const lines = parseLines(r.linesJson);
+        const lines = parseLines(r.linesJson).map((l) => ({
+          ...l,
+          // A scan still awaiting review gets the LIVE
+          // already-counted check (the same one Confirm runs),
+          // so the pop-up and review card can show it before
+          // Confirm is pressed; a confirmed scan keeps the flag
+          // its confirmation stored.
+          alreadyCounted:
+            l.item != null && r.status === "proposed"
+              ? countedKeys.has(
+                  `${l.item.trim().toLowerCase()}|${l.quantity}`,
+                )
+              : l.alreadyCounted,
+          lastUpdatedAt:
+            l.item != null
+              ? (() => {
+                  const ms = lastUpdatedMs.get(
+                    l.item.trim().toLowerCase(),
+                  );
+                  return ms != null ? new Date(ms).toISOString() : null;
+                })()
+              : null,
+        }));
         const matched = lines.filter((l) => l.item != null);
         scans.push({
           id: r.id,
@@ -10279,7 +22595,9 @@ export const Actions = {
           note: r.note,
           confirmedUnits:
             r.status === "confirmed"
-              ? matched.reduce((sum, l) => sum + l.quantity, 0)
+              ? matched
+                  .filter((l) => !l.alreadyCounted)
+                  .reduce((sum, l) => sum + l.quantity, 0)
               : null,
           undone: r.undoneAt != null,
           ...undoMeta(
@@ -10291,6 +22609,202 @@ export const Actions = {
         });
       }
       return { scans };
+    },
+  }),
+
+  getReceiptFiles: defineAction({
+    description:
+      "Lists EVERY receipt scan's saved photo for the Shopping List tab's 'Receipt log' (Beta 0.25, records added Beta 0.27), newest first — unlike getReceiptScans, which caps at the 12 most recent for the review area. Each file: when the photo was sent, the scan's status, the receipt's grand total when one was read (null otherwise), the reader's note (which names the store and receipt date when legible), how many lines the read stored on the scan, and a URL for the stored photo (null only for a scan whose photo was never saved). Beta 0.27 adds the receipt's RECORD: the store and the receipt's own date (yyyy-mm-dd) — the scan's structured fields when the read captured them, else parsed from its note, else null — whether the receipt has been saved to the Receipt log (recorded: a receipt_records row exists for the scan, written automatically at Confirm), whether it was completed by logging its amount only (amountOnly — total saved, no items added), how many units the confirmation recorded into the inventory (confirmedUnits, confirmed scans only, already-counted lines excluded — the count in the log entry's confirmed block), and the record's lines (each line's display name — the matched HIT List item, or the printed text when it matched nothing — the text as printed, the matched HIT List item or null when the line matched nothing (Beta 0.28: a null item marks a leftover line, which the log shows only inside that receipt's own opened detail, with its plus/minus inventory counter for adding it as a count), the quantity and the price in dollars when one was read, whether the line was already added to the inventory as a count from its New items row (addedAsCount), and whether it was already counted from the Shopping List before the receipt was logged (alreadyCounted)). The tab files these by month — the receipt's own month when its date is known, else the month it was sent; each month labelled with its full span, the 1st through the 28th, 29th, 30th or 31st as the month falls — and rolls a year up into a single year group once it holds files in all 12 months, the same month/year filing as the Receipt Logs. Read-only: filing is presentation over the saved scans and their records; nothing is moved or copied.",
+    request: z.object({}),
+    response: z.object({
+      files: z.array(
+        z.object({
+          id: z.number(),
+          createdAt: z.string(),
+          status: z.enum(["pending", "proposed", "confirmed", "dismissed"]),
+          total: z.number().nullable(),
+          note: z.string().nullable(),
+          itemCount: z.number(),
+          imageUrl: z.string().nullable(),
+          store: z.string().nullable(),
+          receiptDate: z.string().nullable(),
+          recorded: z.boolean(),
+          amountOnly: z.boolean(),
+          confirmedUnits: z.number().nullable(),
+          lines: z.array(
+            z.object({
+              name: z.string(),
+              receiptText: z.string(),
+              item: z.string().nullable(),
+              quantity: z.number(),
+              price: z.number().nullable(),
+              addedAsCount: z.boolean(),
+              alreadyCounted: z.boolean(),
+            }),
+          ),
+        }),
+      ),
+    }),
+    handler: async (ctx) => {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.receiptScans)
+        .orderBy(desc(schema.receiptScans.id))
+        .limit(1000);
+      const recordRows = await db
+        .select({
+          receiptScanId: schema.receiptRecords.receiptScanId,
+          receiptDate: schema.receiptRecords.receiptDate,
+          store: schema.receiptRecords.store,
+          total: schema.receiptRecords.total,
+          linesJson: schema.receiptRecords.linesJson,
+        })
+        .from(schema.receiptRecords);
+      const recordByScan = new Map(recordRows.map((r) => [r.receiptScanId, r]));
+      const files: {
+        id: number;
+        createdAt: string;
+        status: "pending" | "proposed" | "confirmed" | "dismissed";
+        total: number | null;
+        note: string | null;
+        itemCount: number;
+        imageUrl: string | null;
+        store: string | null;
+        receiptDate: string | null;
+        recorded: boolean;
+        amountOnly: boolean;
+        confirmedUnits: number | null;
+        lines: {
+          name: string;
+          receiptText: string;
+          item: string | null;
+          quantity: number;
+          price: number | null;
+          addedAsCount: boolean;
+          alreadyCounted: boolean;
+        }[];
+      }[] = [];
+      for (const r of rows) {
+        const record = recordByScan.get(r.id);
+        type RawLine = {
+          receiptText: string;
+          item?: string | null;
+          name?: string;
+          quantity: number;
+          price?: number | null;
+          alreadyCounted?: boolean;
+          addedAsCount?: boolean;
+        };
+        const parseLines = (json: string | null): RawLine[] => {
+          if (!json) return [];
+          try {
+            const parsed: unknown = JSON.parse(json);
+            return Array.isArray(parsed) ? (parsed as RawLine[]) : [];
+          } catch {
+            return [];
+          }
+        };
+        // A recorded receipt shows its saved record (the
+        // confirmed snapshot); any other scan shows the lines
+        // its read stored, so a receipt waiting for review
+        // already shows what will be logged for it.
+        const scanLines = parseLines(r.linesJson);
+        const rawLines = parseLines(record ? record.linesJson : r.linesJson);
+        const lines = rawLines.map((l, i) => ({
+          name: l.name ?? l.item ?? l.receiptText,
+          receiptText: l.receiptText,
+          // Which HIT List item the line matched, or null for a
+          // leftover. Records written before Beta 0.28 stored
+          // no item marker; their lines were mapped from the
+          // scan's own lines in the same order, so the scan's
+          // line at the same position supplies it.
+          item: l.item ?? scanLines[i]?.item ?? null,
+          quantity: l.quantity,
+          price: receiptMoney(l.price),
+          // Whether the line was already added to the inventory
+          // as a count from its New items row
+          // (addReceiptItemAsCount) — the record carries the
+          // flag; for an unrecorded scan the scan's own line at
+          // the same position supplies it.
+          addedAsCount:
+            l.addedAsCount === true ||
+            scanLines[i]?.addedAsCount === true,
+          // Whether the line was already counted from the
+          // Shopping List before the receipt was logged (the
+          // confirmation stored the flag on the scan's line and
+          // the record carries it through; for an unrecorded
+          // scan the scan's own line at the same position
+          // supplies it) — such a line's quantity is already in
+          // the inventory, so the log entry shows it as counted
+          // instead of offering it for another add.
+          alreadyCounted:
+            l.alreadyCounted === true ||
+            scanLines[i]?.alreadyCounted === true,
+        }));
+        const fromNote = parseReceiptNote(r.note);
+        files.push({
+          id: r.id,
+          createdAt: r.createdAt.toISOString(),
+          status: r.status,
+          total: record ? (record.total ?? null) : (r.total ?? null),
+          note: r.note,
+          itemCount: lines.length,
+          imageUrl: r.imageBlobKey
+            ? await ctx.blobs.getUrl(r.imageBlobKey)
+            : null,
+          store:
+            record?.store ??
+            receiptStoreName(r.store) ??
+            fromNote.store,
+          receiptDate:
+            record?.receiptDate ??
+            receiptDateOrNull(r.receiptDate) ??
+            fromNote.receiptDate,
+          recorded: record != null,
+          amountOnly: r.amountOnly === 1,
+          // How many units the confirmation recorded into
+          // the inventory, for the log entry's confirmed
+          // block — the same count getReceiptScans reports:
+          // the scan's matched lines, excluding the ones the
+          // confirmation stored as already counted.
+          confirmedUnits:
+            r.status === "confirmed"
+              ? scanLines
+                  .filter((l) => l.item != null && !l.alreadyCounted)
+                  .reduce((sum, l) => sum + l.quantity, 0)
+              : null,
+          lines,
+        });
+      }
+      return { files };
+    },
+  }),
+
+  backfillReceiptRecords: defineAction({
+    description:
+      "Saves a Receipt log record for every CONFIRMED receipt scan that doesn't have one yet (Beta 0.27) — the receipts confirmed before records were written automatically at Confirm, so their date, store, items, quantities, prices and total join the log without anyone re-doing them by hand. Idempotent: a scan that already has a record is left exactly as it is, and scans that were never confirmed get nothing. Returns how many records this call wrote.",
+    request: z.object({}),
+    response: z.object({
+      recorded: z.number(),
+    }),
+    handler: async (ctx): Promise<{ recorded: number }> => {
+      const db = ctx.db<typeof schema>();
+      const scans = await db
+        .select({ id: schema.receiptScans.id })
+        .from(schema.receiptScans)
+        .where(eq(schema.receiptScans.status, "confirmed"));
+      const existing = await db
+        .select({ receiptScanId: schema.receiptRecords.receiptScanId })
+        .from(schema.receiptRecords);
+      const have = new Set(existing.map((r) => r.receiptScanId));
+      let recorded = 0;
+      for (const s of scans) {
+        if (have.has(s.id)) continue;
+        if (await recordReceiptLog(ctx, s.id)) recorded += 1;
+      }
+      if (recorded > 0) ctx.invalidateQueries();
+      return { recorded };
     },
   }),
 
@@ -10340,7 +22854,7 @@ export const Actions = {
 
   setReceiptScanResult: defineAction({
     description:
-      "Writes the proposed restock list for a pending receipt scan (called by Muse after reading the receipt photo, or the digital receipt a QR code in the photo links to): one line per item PURCHASED on the receipt — the line's text as printed on the receipt, the matched HIT List item name (exact spelling from getHitList) or null when the purchased item matched nothing, the quantity purchased, and the line's price in dollars when one was read — plus the receipt's grand total in dollars when legible, and an optional note. Matched names that aren't on the HIT List are dropped to unmatched rather than trusted. Moves the scan to status 'proposed' for the user to review in the app; records NO stock — only the user's in-app Confirm does that.",
+      "Writes the proposed restock list for a pending receipt scan (called by Muse after reading the receipt photo, or the digital receipt a QR code in the photo links to): one line per item PURCHASED on the receipt — the line's text as printed on the receipt, the matched HIT List item name (exact spelling from getHitList) or null when the purchased item matched nothing, the quantity purchased, and the line's price in dollars when one was read — plus the receipt's grand total in dollars when legible, the store and the receipt's own date (yyyy-mm-dd) when legible (Beta 0.27, for the Receipt log record written at Confirm), and an optional note. Matched names that aren't on the HIT List are dropped to unmatched rather than trusted. Moves the scan to status 'proposed' for the user to review in the app; records NO stock — only the user's in-app Confirm does that.",
     request: z.object({
       id: z.number().int().positive(),
       lines: z
@@ -10354,6 +22868,11 @@ export const Actions = {
         )
         .max(80),
       total: z.number().min(0).max(1_000_000).nullable().default(null),
+      // The store the receipt is from and the receipt's own
+      // date (yyyy-mm-dd), when the reader could read them
+      // (Beta 0.27); both optional so older readers still land.
+      store: z.string().max(300).nullable().default(null),
+      receiptDate: z.string().max(40).nullable().default(null),
       note: z.string().max(300).nullable().default(null),
     }),
     response: z.object({
@@ -10379,7 +22898,7 @@ export const Actions = {
           error: "That receipt scan already has a result.",
         };
       }
-      // Canonical HIT List names (sheet rows + app-added items) —
+      // Canonical HIT List names (inventory rows + app-added items) —
       // a proposed match is only kept when it names a real item.
       const [hitRows, addedRows] = await Promise.all([
         db.select().from(schema.hitItems),
@@ -10408,6 +22927,8 @@ export const Actions = {
           status: "proposed",
           linesJson: JSON.stringify(lines),
           total: receiptMoney(args.total),
+          store: receiptStoreName(args.store),
+          receiptDate: receiptDateOrNull(args.receiptDate),
           note: args.note,
           updatedAt: new Date(),
         })
@@ -10419,7 +22940,7 @@ export const Actions = {
 
   confirmReceiptScan: defineAction({
     description:
-      "Confirms a reviewed receipt-scan proposal (the in-app Confirm — the two-factor step): records ONE pending stock adjustment per confirmed line for its HIT List item (source 'receipt', applied to the sheet later by the auto-scan) and marks the scan 'confirmed', storing the confirmed lines on it — plus the proposal's unmatched lines (item null), kept as leftovers so they stay listed beside the confirmed scan with their Add button. Only a scan in status 'proposed' can be confirmed, every line's item must be on the HIT List and its quantity 1–999 — if any line fails, nothing is recorded. Lines the user removed in review are simply not sent, so they record nothing.",
+      "Confirms a reviewed receipt-scan proposal (the in-app Confirm — the two-factor step): adds each confirmed line's quantity to its HIT List item's stock (recorded in the audit trail with source 'receipt', linked to this scan) and marks the scan 'confirmed', storing the confirmed lines on it — plus the proposal's unmatched lines (item null), kept as leftovers so they stay listed beside the confirmed scan with their Add button. Only a scan in status 'proposed' can be confirmed, every line's item must be on the HIT List and its quantity 1–999 — if any line fails, nothing is recorded. Lines the user removed in review are simply not sent, so they record nothing. Lines already added to the inventory as a count from their New items row (addReceiptItemAsCount, flagged addedAsCount on the proposal) are never recorded again either — sent or not, they are carried onto the confirmed scan with their flag so the record still shows them. SINGLE WRITE PATH (Beta 0.25): the receipt writes to the INVENTORY only — the Shopping List is never written by the scan itself. Each inventory increase settles the item's Shopping List entry as Purchased through the same inventory→list propagation the HIT steppers and stocktakes use (settleShoppingPurchaseFromRestock, which records no stock of its own), so logging a receipt after marking the same items Purchased by hand can't record them twice — the settle sees an already-settled entry and adds nothing. The response's shoppingListItems names the confirmed items that sit on the Shopping List (their entries are settled as Purchased by the inventory update). ALREADY-COUNTED GUARD (Beta 0.25, from a live double count — Food Basics scan, Coconut Milk +7 recorded once by the Shopping List's Purchased confirmation and again by the receipt): a line whose item AND quantity were already recorded by the Shopping List's own Purchased confirmation (a live purchase-log entry linked to a 'finish-shop' adjustment) is skipped — no adjustment, no settle — reported in the response's alreadyCounted, and stored on the confirmed scan flagged alreadyCounted so its history doesn't claim units it didn't add. RECEIPT LOG (Beta 0.27): the same confirmation also saves the receipt's record automatically — date, store, items, quantities, prices and total, filed by the receipt's month in the Receipt log (receipt_records, via recordReceiptLog) — bookkeeping only, no stock and no Shopping List write.",
     request: z.object({
       id: z.number().int().positive(),
       lines: z
@@ -10435,12 +22956,20 @@ export const Actions = {
     response: z.object({
       ok: z.boolean(),
       recorded: z.number(),
+      shoppingListItems: z.array(z.string()),
+      alreadyCounted: z.array(z.string()),
       error: z.string().nullable(),
     }),
     handler: async (
       ctx,
       args,
-    ): Promise<{ ok: boolean; recorded: number; error: string | null }> => {
+    ): Promise<{
+      ok: boolean;
+      recorded: number;
+      shoppingListItems: string[];
+      alreadyCounted: string[];
+      error: string | null;
+    }> => {
       const db = ctx.db<typeof schema>();
       const rows = await db
         .select()
@@ -10451,6 +22980,8 @@ export const Actions = {
         return {
           ok: false,
           recorded: 0,
+          shoppingListItems: [],
+          alreadyCounted: [],
           error: "That receipt scan no longer exists.",
         };
       }
@@ -10458,6 +22989,8 @@ export const Actions = {
         return {
           ok: false,
           recorded: 0,
+          shoppingListItems: [],
+          alreadyCounted: [],
           error: "That receipt scan isn't waiting for review.",
         };
       }
@@ -10482,11 +23015,22 @@ export const Actions = {
           return {
             ok: false,
             recorded: 0,
+            shoppingListItems: [],
+            alreadyCounted: [],
             error: `“${l.item}” isn't on the HIT List, so nothing was recorded.`,
           };
         }
         resolved.push({ item: name, quantity: l.quantity });
       }
+      // Already-counted lines (Beta 0.25, from a live double
+      // count): a line whose item AND quantity the Shopping
+      // List's own Purchased confirmation already recorded
+      // (source 'finish-shop') is NOT recorded again — the
+      // purchase is already in the inventory, and adding the
+      // receipt's copy would count the same shopping trip
+      // twice. The line still lands on the confirmed scan,
+      // flagged alreadyCounted, so the history shows it was on
+      // the receipt and why nothing was added for it.
       // Keep the confirmed lines alongside their receipt text where
       // the proposal had one, so the scan's history stays readable.
       let proposedLines: {
@@ -10494,6 +23038,7 @@ export const Actions = {
         item: string | null;
         quantity: number;
         price?: number | null;
+        addedAsCount?: boolean;
       }[] = [];
       if (row.linesJson) {
         try {
@@ -10505,7 +23050,37 @@ export const Actions = {
           proposedLines = [];
         }
       }
-      const confirmedLines = resolved.map((l) => {
+      const countedKeys = await loadFinishShopCountedKeys(ctx);
+      // Lines already added to the inventory as a count from
+      // their New items row (addReceiptItemAsCount) BEFORE this
+      // confirmation: their stock is already in, so Confirm
+      // must never record them a second time. The client leaves
+      // them out of the lines it sends; if one is sent anyway it
+      // is skipped here and carried into the stored lines below
+      // with its flag, exactly like an unsent one.
+      const preAddedKeys = new Set(
+        proposedLines
+          .filter((p) => p.item != null && p.addedAsCount === true)
+          .map((p) => (p.item as string).trim().toLowerCase()),
+      );
+      const alreadyCountedNames: string[] = [];
+      const annotated = resolved.map((l) => {
+        const already = countedKeys.has(
+          `${l.item.trim().toLowerCase()}|${l.quantity}`,
+        );
+        if (already && !alreadyCountedNames.includes(l.item)) {
+          alreadyCountedNames.push(l.item);
+        }
+        return {
+          ...l,
+          alreadyCounted: already,
+          preAdded: preAddedKeys.has(l.item.trim().toLowerCase()),
+        };
+      });
+      const toRecord = annotated.filter(
+        (l) => !l.alreadyCounted && !l.preAdded,
+      );
+      const confirmedLines = annotated.map((l) => {
         const proposed = proposedLines.find(
           (p) =>
             p.item != null &&
@@ -10516,8 +23091,33 @@ export const Actions = {
           item: l.item,
           quantity: l.quantity,
           price: receiptMoney(proposed?.price),
+          alreadyCounted: l.alreadyCounted,
+          addedAsCount: l.preAdded,
         };
       });
+      // Pre-added lines the client left out of this confirmation
+      // (the normal case) still belong on the confirmed scan —
+      // they were bought on this receipt and their stock is in
+      // the inventory — carried over with their stored quantity
+      // and flag.
+      const confirmedKeys = new Set(
+        confirmedLines.map((l) => l.item.trim().toLowerCase()),
+      );
+      const preAddedLines = proposedLines
+        .filter(
+          (p) =>
+            p.item != null &&
+            p.addedAsCount === true &&
+            !confirmedKeys.has((p.item as string).trim().toLowerCase()),
+        )
+        .map((p) => ({
+          receiptText: p.receiptText,
+          item: p.item as string,
+          quantity: p.quantity,
+          price: receiptMoney(p.price),
+          alreadyCounted: false,
+          addedAsCount: true,
+        }));
       // The proposal's unmatched lines ride along as leftovers:
       // the recognized items are now logged into the inventory,
       // and the lines that matched nothing stay on the confirmed
@@ -10532,43 +23132,667 @@ export const Actions = {
           item: null,
           quantity: p.quantity,
           price: receiptMoney(p.price),
+          alreadyCounted: false,
+          addedAsCount: false,
         }));
-      const storedLines = [...confirmedLines, ...leftoverLines];
+      const storedLines = [
+        ...confirmedLines,
+        ...preAddedLines,
+        ...leftoverLines,
+      ];
       const { role } = await loadAccountSettings(ctx);
-      const statements: BatchItem<"sqlite">[] = resolved.map((l) =>
-        db.insert(schema.stockAdjustments).values({
+      // Which RECORDED items sit on the Shopping List — reported
+      // back so the app can say their entries were settled.
+      // (Already-counted lines aren't listed: their entries were
+      // settled by the Shopping List's own confirmation, not by
+      // this one.)
+      const listRows = await db.select().from(schema.listItems);
+      const onListKeys = new Set(
+        listRows.map((r) => r.item.trim().toLowerCase()),
+      );
+      const shoppingListItems: string[] = [];
+      for (const l of toRecord) {
+        if (
+          onListKeys.has(l.item.trim().toLowerCase()) &&
+          !shoppingListItems.includes(l.item)
+        ) {
+          shoppingListItems.push(l.item);
+        }
+      }
+      // The inventory write, one adjustment per recorded line,
+      // inserted one by one (the stocktake pattern) because the
+      // settle below needs each adjustment's own id to link its
+      // purchase entry to. Link each adjustment to this scan so
+      // the scan's own Undo (undoReceiptScan) reverses exactly
+      // these rows. Already-counted lines record nothing — no
+      // adjustment, no settle.
+      for (const l of toRecord) {
+        const adj = await recordStockChange(ctx, {
           item: l.item,
           delta: l.quantity,
           source: "receipt",
-          // Link each adjustment to this scan so the scan's own
-          // Undo (undoReceiptScan) reverses exactly these rows.
           receiptScanId: args.id,
           actor: role,
-        }),
-      );
-      statements.push(
-        db
-          .update(schema.receiptScans)
-          .set({
-            status: "confirmed",
-            linesJson: JSON.stringify(storedLines),
-            updatedAt: new Date(),
-            // Attribution (audit #5): the confirming role is the
-            // scan's actor — its Undo follows it.
-            actor: role,
-          })
-          .where(eq(schema.receiptScans.id, args.id)),
-      );
-      const [first, ...rest] = statements;
-      if (first) await db.batch([first, ...rest]);
+        });
+        // The inventory→Shopping List propagation (Beta 0.25):
+        // the increase just recorded settles the item's Shopping
+        // List entry as Purchased. The scan never writes the
+        // list itself, and the settle records no stock of its
+        // own — so an item already settled (marked Purchased by
+        // hand before the receipt was logged) gains nothing
+        // twice.
+        await settleShoppingPurchaseFromRestock(
+          ctx,
+          l.item,
+          l.quantity,
+          adj.id,
+        );
+      }
+      await db
+        .update(schema.receiptScans)
+        .set({
+          status: "confirmed",
+          linesJson: JSON.stringify(storedLines),
+          updatedAt: new Date(),
+          // Attribution (audit #5): the confirming role is the
+          // scan's actor — its Undo follows it.
+          actor: role,
+        })
+        .where(eq(schema.receiptScans.id, args.id));
+      // AUTOMATIC RECEIPT LOG RECORD (Beta 0.27): confirming a
+      // scan saves its record — date, store, items, quantities,
+      // prices and total, filed by the receipt's month — in the
+      // same step, so a new receipt never needs adding to the
+      // log by hand. The record is bookkeeping only: it writes
+      // no stock and never touches the Shopping List, so the
+      // single-write rule above is untouched.
+      await recordReceiptLog(ctx, args.id);
       ctx.invalidateQueries();
-      return { ok: true, recorded: resolved.length, error: null };
+      return {
+        ok: true,
+        recorded: toRecord.length,
+        shoppingListItems,
+        alreadyCounted: alreadyCountedNames,
+        error: null,
+      };
+    },
+  }),
+
+  addReceiptItemAsCount: defineAction({
+    description:
+      "Adds ONE still-unmatched line of a receipt scan to the HIT inventory AS A COUNT (Derek, 2026-11-22) — the plus/minus counter on a New items row in the receipt's Item List, auto-filled with the quantity bought on the receipt and adjusted by the user before they tap its Add button. This replaces the old detour through the HIT List's Add item form: no form, no category/store picking. When an inventory item already carries the line's name (the printed receipt text, compared case-insensitively — including an item the user previously deleted from the app, whose deletion marker is cleared so it comes back), the quantity is added to that item's stock (recorded with source 'receipt', linked to this scan, so a later undo of a confirmed scan reverses it with the rest). Otherwise the line becomes a new app-added inventory item whose starting stock IS the chosen quantity — category 'Misc.', the receipt's own store when it was read ('Grocery Store' when it wasn't), and the same automatic price check a form add starts. Either way the write goes to the INVENTORY only, and an increase settles the item's Shopping List entry as Purchased through the same inventory→list propagation a receipt confirmation uses — the receipt single-write rule is unchanged. The scan's stored line is converted in place to a matched line flagged addedAsCount at the chosen quantity (duplicate printed lines of the same text fold into it, prices totalled), so the Receipt log lists it under 'Already in your inventory', Confirm never records it a second time, and the row can't be added twice; a confirmed scan's Receipt log record is refreshed from the updated lines. A scan still waiting to be read or already dismissed is refused, as is a line that is no longer unmatched on the scan.",
+    request: z.object({
+      scanId: z.number().int().positive(),
+      receiptText: z.string().trim().min(1).max(200),
+      quantity: z.number().int().min(1).max(999),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      mode: z.enum(["new", "existing"]).nullable(),
+      item: z.string().nullable(),
+      stock: z.number().nullable(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: boolean;
+      mode: "new" | "existing" | null;
+      item: string | null;
+      stock: number | null;
+      error: string | null;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const fail = (error: string) => ({
+        ok: false,
+        mode: null,
+        item: null,
+        stock: null,
+        error,
+      });
+      const rows = await db
+        .select()
+        .from(schema.receiptScans)
+        .where(eq(schema.receiptScans.id, args.scanId));
+      const row = rows[0];
+      if (!row) return fail("That receipt scan no longer exists.");
+      if (row.status === "pending") {
+        return fail("That receipt is still being read — its items aren't ready yet.");
+      }
+      if (row.status === "dismissed") {
+        return fail("That receipt was dismissed, so its items can't be added.");
+      }
+      type StoredLine = {
+        receiptText: string;
+        item: string | null;
+        quantity: number;
+        price?: number | null;
+        alreadyCounted?: boolean;
+        addedAsCount?: boolean;
+      };
+      let lines: StoredLine[] = [];
+      if (row.linesJson) {
+        try {
+          const parsed: unknown = JSON.parse(row.linesJson);
+          if (Array.isArray(parsed)) lines = parsed as StoredLine[];
+        } catch {
+          lines = [];
+        }
+      }
+      const textKey = args.receiptText.trim().toLowerCase();
+      const matchIdxs = lines
+        .map((l, i) => ({ l, i }))
+        .filter(
+          ({ l }) =>
+            l.item == null &&
+            l.receiptText.trim().toLowerCase() === textKey,
+        )
+        .map(({ i }) => i);
+      const firstIdx = matchIdxs[0];
+      if (firstIdx == null) {
+        return fail(
+          "That item is no longer waiting to be added from this receipt.",
+        );
+      }
+      const firstLine = lines[firstIdx] as StoredLine;
+      // Duplicate printed lines of the same item fold into the
+      // one converted line (the review's grouping rule), their
+      // prices totalled.
+      const foldedPrice = matchIdxs.reduce<number | null>(
+        (sum, i) => {
+          const p = (lines[i] as StoredLine).price;
+          return p == null && sum == null
+            ? null
+            : Math.round(((sum ?? 0) + (p ?? 0)) * 100) / 100;
+        },
+        null,
+      );
+      const name = args.receiptText.trim().replace(/\s+/g, " ");
+      const nameKey = name.toLowerCase();
+      const { role } = await loadAccountSettings(ctx);
+      // An item the user previously deleted from the app is
+      // simply absent, so its name lands on the "new item" path
+      // below and comes back as a fresh item (the addHitItem
+      // rule).
+      const [hitRows, addedRows] = await Promise.all([
+        db.select().from(schema.hitItems),
+        db.select().from(schema.hitAddedItems),
+      ]);
+      const canonical =
+        hitRows.find((r) => r.item.trim().toLowerCase() === nameKey)
+          ?.item ??
+        addedRows.find((r) => r.item.trim().toLowerCase() === nameKey)
+          ?.item ??
+        null;
+      let mode: "new" | "existing";
+      let itemName: string;
+      if (canonical) {
+        // Already in the inventory: the chosen quantity is
+        // added to its stock — one stock change, exactly as a
+        // receipt confirmation records it — and the increase
+        // settles the item's Shopping List entry as Purchased
+        // (the settle records no stock of its own).
+        mode = "existing";
+        itemName = canonical;
+        const adj = await recordStockChange(ctx, {
+          item: canonical,
+          delta: args.quantity,
+          source: "receipt",
+          receiptScanId: args.scanId,
+          actor: role,
+        });
+        await settleShoppingPurchaseFromRestock(
+          ctx,
+          canonical,
+          args.quantity,
+          adj.id,
+        );
+      } else {
+        // Not in the inventory yet: it becomes an inventory
+        // item with the chosen quantity as its starting stock.
+        mode = "new";
+        itemName = name;
+        const fromNote = parseReceiptNote(row.note);
+        const store =
+          receiptStoreName(row.store) ?? fromNote.store ?? "Grocery Store";
+        await db.insert(schema.hitAddedItems).values({
+          category: "Misc.",
+          item: name,
+          stock: args.quantity,
+          store,
+          formalName: null,
+          sku: null,
+          priceStatus: "pending",
+          priceCheckStartedAt: new Date(),
+        });
+        const check = await spawnPriceCheck(ctx, {
+          item: name,
+          category: "Misc.",
+          stock: args.quantity,
+          store,
+          formalName: null,
+          sku: null,
+        });
+        if (!check.started) {
+          await db
+            .update(schema.hitAddedItems)
+            .set({ priceStatus: "failed" })
+            .where(eq(schema.hitAddedItems.item, name));
+        }
+      }
+      // Convert the stored line(s) in place: the folded lines
+      // become ONE matched line at the chosen quantity, flagged
+      // addedAsCount so neither Confirm nor a second tap can
+      // record the same purchase twice.
+      const converted: StoredLine = {
+        receiptText: firstLine.receiptText,
+        item: itemName,
+        quantity: args.quantity,
+        price: foldedPrice,
+        alreadyCounted: false,
+        addedAsCount: true,
+      };
+      const matchSet = new Set(matchIdxs);
+      const nextLines: StoredLine[] = [];
+      lines.forEach((l, i) => {
+        if (i === firstIdx) nextLines.push(converted);
+        else if (!matchSet.has(i)) nextLines.push(l);
+      });
+      await db
+        .update(schema.receiptScans)
+        .set({
+          linesJson: JSON.stringify(nextLines),
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.receiptScans.id, args.scanId));
+      // A confirmed scan already has its Receipt log record;
+      // refresh it from the updated lines so the entry lists
+      // the item under 'Already in your inventory' (recordReceiptLog rebuilds
+      // the record from the scan and carries the flag through).
+      if (row.status === "confirmed") {
+        await recordReceiptLog(ctx, args.scanId);
+      }
+      const { effective } = await loadStockMaps(ctx);
+      const stock = effective.get(itemName.toLowerCase()) ?? args.quantity;
+      ctx.invalidateQueries();
+      return { ok: true, mode, item: itemName, stock, error: null };
+    },
+  }),
+
+  addReceiptMatchedItem: defineAction({
+    description:
+      "Tops up ONE matched line of a receipt scan from its Item List (Derek, 2026-11-25): every line on a receipt is eligible for Add — a line that matched an inventory item sits in its own 'Already in your inventory' group, and its Add UPDATES that item, adding the chosen quantity (the receipt quantity, adjusted on the row's plus/minus counter) to its stock instead of creating a duplicate. Works on a receipt still waiting for review ('proposed') and on a finished one ('confirmed') alike — a finished receipt's matched lines used to be display-only, with no way to add them. The write is the same one a receipt confirmation records: one stock change with source 'receipt', linked to this scan (so the scan's Undo reverses it with the rest), and the increase settles the item's Shopping List entry as Purchased through the same inventory→list propagation — the receipt single-write rule is unchanged. The scan's stored lines for the item fold into one line at the chosen quantity flagged addedAsCount, exactly as addReceiptItemAsCount converts a New items line, so neither a second tap nor the receipt's Confirm can record the same purchase twice, and the row stays marked as added; any quantity beyond the chosen amount stays on the receipt as a still-addable remainder line, so a partial top-up never strands the rest of the line without an add path; a confirmed scan's Receipt log record is refreshed from the updated lines. On a receipt still waiting for review, the already-counted guard applies as it does at Confirm: when the item AND quantity were already recorded by the Shopping List's own Purchased confirmation, nothing is recorded — the line is stored flagged alreadyCounted and the response reports alreadyCounted, so the same shopping trip is never counted twice. A scan still waiting to be read or already dismissed is refused, as is an item that isn't a matched line on the scan, one already added from this receipt, or one no longer in the inventory.",
+    request: z.object({
+      scanId: z.number().int().positive(),
+      item: z.string().trim().min(1).max(120),
+      quantity: z.number().int().min(1).max(999),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      item: z.string().nullable(),
+      stock: z.number().nullable(),
+      alreadyCounted: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: boolean;
+      item: string | null;
+      stock: number | null;
+      alreadyCounted: boolean;
+      error: string | null;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const fail = (error: string) => ({
+        ok: false,
+        item: null,
+        stock: null,
+        alreadyCounted: false,
+        error,
+      });
+      const rows = await db
+        .select()
+        .from(schema.receiptScans)
+        .where(eq(schema.receiptScans.id, args.scanId));
+      const row = rows[0];
+      if (!row) return fail("That receipt scan no longer exists.");
+      if (row.status === "pending") {
+        return fail("That receipt is still being read — its items aren't ready yet.");
+      }
+      if (row.status === "dismissed") {
+        return fail("That receipt was dismissed, so its items can't be added.");
+      }
+      type StoredLine = {
+        receiptText: string;
+        item: string | null;
+        quantity: number;
+        price?: number | null;
+        alreadyCounted?: boolean;
+        addedAsCount?: boolean;
+      };
+      let lines: StoredLine[] = [];
+      if (row.linesJson) {
+        try {
+          const parsed: unknown = JSON.parse(row.linesJson);
+          if (Array.isArray(parsed)) lines = parsed as StoredLine[];
+        } catch {
+          lines = [];
+        }
+      }
+      const itemKey = args.item.trim().toLowerCase();
+      const itemIdxs = lines
+        .map((l, i) => ({ l, i }))
+        .filter(
+          ({ l }) =>
+            l.item != null &&
+            l.item.trim().toLowerCase() === itemKey,
+        )
+        .map(({ i }) => i);
+      if (itemIdxs.length === 0) {
+        return fail("That item isn't one of this receipt's matched items.");
+      }
+      const addableIdxs = itemIdxs.filter((i) => {
+        const l = lines[i] as StoredLine;
+        return l.addedAsCount !== true && l.alreadyCounted !== true;
+      });
+      if (addableIdxs.length === 0) {
+        const anyAdded = itemIdxs.some(
+          (i) => (lines[i] as StoredLine).addedAsCount === true,
+        );
+        if (anyAdded) {
+          return fail(
+            "That item was already added from this receipt — it can't be added twice.",
+          );
+        }
+        // Every stored line for the item is flagged already
+        // counted: its purchase is in the inventory already.
+        const { effective } = await loadStockMaps(ctx);
+        return {
+          ok: true,
+          item: (lines[itemIdxs[0] as number] as StoredLine).item,
+          stock: effective.get(itemKey) ?? null,
+          alreadyCounted: true,
+          error: null,
+        };
+      }
+      // The matched item must still be in the inventory under
+      // its canonical name; a match whose item has since been
+      // removed can't be topped up.
+      const [hitRows, addedRows] = await Promise.all([
+        db.select().from(schema.hitItems),
+        db.select().from(schema.hitAddedItems),
+      ]);
+      const canonical =
+        hitRows.find((r) => r.item.trim().toLowerCase() === itemKey)
+          ?.item ??
+        addedRows.find((r) => r.item.trim().toLowerCase() === itemKey)
+          ?.item ??
+        null;
+      if (!canonical) {
+        return fail(
+          `“${args.item}” isn't in your inventory anymore, so it can't be updated from this receipt.`,
+        );
+      }
+      const { role } = await loadAccountSettings(ctx);
+      // Already-counted guard (the same one Confirm applies,
+      // and only while the receipt is still waiting for
+      // review — on a finished receipt an Add is a deliberate
+      // update): the item AND the chosen quantity were already
+      // recorded by the Shopping List's own Purchased
+      // confirmation, so recording them again would count the
+      // same shopping trip twice. Nothing is recorded; the
+      // lines are stored flagged alreadyCounted so the row
+      // shows why.
+      if (row.status === "proposed") {
+        const countedKeys = await loadFinishShopCountedKeys(ctx);
+        if (countedKeys.has(`${itemKey}|${args.quantity}`)) {
+          const addableSet = new Set(addableIdxs);
+          const nextLines = lines.map((l, i) =>
+            addableSet.has(i)
+              ? { ...l, alreadyCounted: true }
+              : l,
+          );
+          await db
+            .update(schema.receiptScans)
+            .set({
+              linesJson: JSON.stringify(nextLines),
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.receiptScans.id, args.scanId));
+          const { effective } = await loadStockMaps(ctx);
+          ctx.invalidateQueries();
+          return {
+            ok: true,
+            item: canonical,
+            stock: effective.get(itemKey) ?? null,
+            alreadyCounted: true,
+            error: null,
+          };
+        }
+      }
+      // The top-up itself: one stock change, exactly as a
+      // receipt confirmation records it, and the increase
+      // settles the item's Shopping List entry as Purchased
+      // (the settle records no stock of its own).
+      const adj = await recordStockChange(ctx, {
+        item: canonical,
+        delta: args.quantity,
+        source: "receipt",
+        receiptScanId: args.scanId,
+        actor: role,
+      });
+      await settleShoppingPurchaseFromRestock(
+        ctx,
+        canonical,
+        args.quantity,
+        adj.id,
+      );
+      // Fold the item's still-addable stored lines into ONE
+      // matched line at the chosen quantity, flagged
+      // addedAsCount (duplicate printed lines fold in, prices
+      // totalled) — the same conversion addReceiptItemAsCount
+      // makes, so the row stays marked as added and neither a
+      // second tap nor Confirm records this purchase again.
+      // When the chosen quantity is LESS than what the receipt
+      // holds for the item (the counter was turned down), the
+      // un-added remainder stays on the receipt as its own
+      // still-addable line, at its share of the price: a
+      // partial top-up never strands the rest of the line
+      // without an add path. Lines already flagged (added
+      // earlier, or already counted) keep their own place and
+      // price untouched.
+      const firstIdx = addableIdxs[0] as number;
+      const firstLine = lines[firstIdx] as StoredLine;
+      const addableTotal = addableIdxs.reduce(
+        (sum, i) => sum + (lines[i] as StoredLine).quantity,
+        0,
+      );
+      const foldedPrice = addableIdxs.reduce<number | null>(
+        (sum, i) => {
+          const p = (lines[i] as StoredLine).price;
+          return p == null && sum == null
+            ? null
+            : Math.round(((sum ?? 0) + (p ?? 0)) * 100) / 100;
+        },
+        null,
+      );
+      const convertedPrice =
+        foldedPrice == null || addableTotal <= 0
+          ? foldedPrice
+          : Math.round(
+              ((foldedPrice *
+                Math.min(args.quantity, addableTotal)) /
+                addableTotal) *
+                100,
+            ) / 100;
+      const converted: StoredLine = {
+        receiptText: firstLine.receiptText,
+        item: canonical,
+        quantity: args.quantity,
+        price: convertedPrice,
+        alreadyCounted: false,
+        addedAsCount: true,
+      };
+      const remainderQty = addableTotal - args.quantity;
+      const remainder: StoredLine | null =
+        remainderQty > 0
+          ? {
+              receiptText: firstLine.receiptText,
+              item: canonical,
+              quantity: remainderQty,
+              price:
+                foldedPrice == null
+                  ? null
+                  : Math.round(
+                      (foldedPrice - (convertedPrice ?? 0)) * 100,
+                    ) / 100,
+              alreadyCounted: false,
+              addedAsCount: false,
+            }
+          : null;
+      const addableSet = new Set(addableIdxs);
+      const nextLines: StoredLine[] = [];
+      lines.forEach((l, i) => {
+        if (i === firstIdx) {
+          nextLines.push(converted);
+          if (remainder) nextLines.push(remainder);
+        } else if (addableSet.has(i)) return;
+        else nextLines.push(l);
+      });
+      await db
+        .update(schema.receiptScans)
+        .set({
+          linesJson: JSON.stringify(nextLines),
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.receiptScans.id, args.scanId));
+      // A confirmed scan already has its Receipt log record;
+      // refresh it from the updated lines so the entry shows
+      // the item as added from this receipt.
+      if (row.status === "confirmed") {
+        await recordReceiptLog(ctx, args.scanId);
+      }
+      const { effective } = await loadStockMaps(ctx);
+      const stock = effective.get(itemKey) ?? null;
+      ctx.invalidateQueries();
+      return { ok: true, item: canonical, stock, alreadyCounted: false, error: null };
+    },
+  }),
+
+  logReceiptAmountOnly: defineAction({
+    description:
+      "Completes a read receipt scan (status 'proposed') by logging its amount only (Derek, 2026-11-19): the receipt's total is saved to the Receipt log through the same recordReceiptLog write an item confirmation uses — so the total counts toward that month's spending exactly once — and NO items are added to the inventory: no stock adjustments, no Shopping List settle. The scan completes as 'confirmed' with the amountOnly flag set, keeping only the proposal's unmatched lines (the leftovers stay listed in its Receipt log entry with their inventory counters, as after any confirmation) and any line already added to the inventory as a count from its New items row — that stock WAS added, so the line keeps its place in the record. A scan that isn't waiting for review, or that already has a Receipt log record, is refused — a receipt's spend is never counted twice.",
+    request: z.object({
+      id: z.number().int().positive(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      total: z.number().nullable(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: boolean;
+      total: number | null;
+      error: string | null;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.receiptScans)
+        .where(eq(schema.receiptScans.id, args.id));
+      const row = rows[0];
+      if (!row) {
+        return {
+          ok: false,
+          total: null,
+          error: "That receipt scan no longer exists.",
+        };
+      }
+      if (row.status !== "proposed") {
+        return {
+          ok: false,
+          total: row.total ?? null,
+          error: "That receipt isn't waiting for review — it has already been logged.",
+        };
+      }
+      // Exactly-once guard: a scan that already carries a
+      // Receipt log record has had its spend counted; never
+      // count it again.
+      const existing = await db
+        .select({ id: schema.receiptRecords.id })
+        .from(schema.receiptRecords)
+        .where(eq(schema.receiptRecords.receiptScanId, args.id));
+      if (existing.length > 0) {
+        return {
+          ok: false,
+          total: row.total ?? null,
+          error: "That receipt is already in the Receipt log.",
+        };
+      }
+      // Only the proposal's unmatched lines ride along, exactly
+      // as an item confirmation stores its leftovers — the
+      // matched lines were NOT added, so they don't stay on the
+      // scan claiming a place in its record. The exception: a
+      // line already added to the inventory as a count from its
+      // New items row (addReceiptItemAsCount) WAS added, so it
+      // stays on the scan and in its record with its flag.
+      let proposedLines: {
+        receiptText: string;
+        item: string | null;
+        quantity: number;
+        price?: number | null;
+        addedAsCount?: boolean;
+      }[] = [];
+      if (row.linesJson) {
+        try {
+          const parsed: unknown = JSON.parse(row.linesJson);
+          if (Array.isArray(parsed)) {
+            proposedLines = parsed as typeof proposedLines;
+          }
+        } catch {
+          proposedLines = [];
+        }
+      }
+      const leftoverLines = proposedLines
+        .filter((p) => p.item == null || p.addedAsCount === true)
+        .map((p) => ({
+          receiptText: p.receiptText,
+          item: p.item ?? null,
+          quantity: p.quantity,
+          price: receiptMoney(p.price),
+          alreadyCounted: false,
+          addedAsCount: p.addedAsCount === true,
+        }));
+      const { role } = await loadAccountSettings(ctx);
+      await db
+        .update(schema.receiptScans)
+        .set({
+          status: "confirmed",
+          linesJson: JSON.stringify(leftoverLines),
+          amountOnly: 1,
+          updatedAt: new Date(),
+          actor: role,
+        })
+        .where(eq(schema.receiptScans.id, args.id));
+      // The one Receipt log write (the same helper an item
+      // confirmation uses): the record carries the receipt's
+      // date, store, total and leftover lines, so the month's
+      // spending counts this total — once.
+      await recordReceiptLog(ctx, args.id);
+      ctx.invalidateQueries();
+      return { ok: true, total: row.total ?? null, error: null };
     },
   }),
 
   undoReceiptScan: defineAction({
     description:
-      "Undoes a confirmed receipt scan from the scan's own record (Beta 0.01 batch, audit #5): reverses exactly the stock additions its confirmation recorded and stamps the scan undone (its status stays 'confirmed' — the scan was confirmed; its effect is what is reversed). Adjustments linked to the scan are marked undone — a still-pending one simply stops counting, one already applied to the sheet gets a compensating pending adjustment (source 'receipt-undo'). Scans confirmed before adjustments carried the link fall back to their confirmed lines: a matching still-pending receipt adjustment is retired per line, otherwise a compensating adjustment is recorded. Only a confirmed, not-yet-undone scan can be undone.",
+      "Undoes a confirmed receipt scan from the scan's own record (Beta 0.01 batch, audit #5): reverses exactly the stock additions its confirmation recorded and stamps the scan undone (its status stays 'confirmed' — the scan was confirmed; its effect is what is reversed). Adjustments linked to the scan are marked undone — a still-pending one simply stops counting, one already applied to the sheet gets a compensating pending adjustment (source 'receipt-undo'). Scans confirmed before adjustments carried the link fall back to their confirmed lines: a matching still-pending receipt adjustment is retired per line, otherwise a compensating adjustment is recorded. The Shopping List settle its confirmation caused is reversed with it (Beta 0.25): purchase entries linked to the scan's adjustments are marked undone and their Purchased stamps cleared, so the list no longer shows those items as Purchased. Only a confirmed, not-yet-undone scan can be undone.",
     request: z.object({ id: z.number().int().positive() }),
     response: z.object({
       ok: z.boolean(),
@@ -10617,9 +23841,52 @@ export const Actions = {
     },
   }),
 
+  deleteReceiptScan: defineAction({
+    description:
+      "Deletes a receipt scan from the Receipt log for good — the swipe-to-delete on a log entry (Derek, 2026-11-22), for clearing a receipt that was scanned twice. Removes the scan row, its saved Receipt log record (receipt_records) and its stored photo. Because the log's month totals are computed from the records on file, deleting a recorded receipt takes its total out of that month's spent total in the same step. Inventory is NOT touched: stock the receipt's confirmation added stays exactly as it stands, and the scan's stock adjustments are left alone — only the log entry goes.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.receiptScans)
+        .where(eq(schema.receiptScans.id, args.id));
+      const row = rows[0];
+      if (!row) {
+        return { ok: false, error: "That receipt no longer exists." };
+      }
+      // The record goes with the scan: it is the receipt's entry
+      // in the log, and its total is the receipt's contribution
+      // to the month's spent total.
+      await db
+        .delete(schema.receiptRecords)
+        .where(eq(schema.receiptRecords.receiptScanId, args.id));
+      await db
+        .delete(schema.receiptScans)
+        .where(eq(schema.receiptScans.id, args.id));
+      if (row.imageBlobKey) {
+        try {
+          await ctx.blobs.delete(row.imageBlobKey);
+        } catch {
+          // The entry is gone either way; an orphaned photo
+          // blob is harmless.
+        }
+      }
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
   restoreReceiptScan: defineAction({
     description:
-      "Restores a receipt scan the user removed by accident (Beta 0.13): a DISMISSED scan goes back to review ('proposed' when it has read lines, 'pending' when it was dismissed before its read finished — the tab's automatic pickup then reads it), and a CONFIRMED scan whose confirmation was undone gets its stock additions back — the exact inverse of undoReceiptScan: adjustments the undo retired before they were applied count again, and for ones already applied (where the undo recorded a compensating 'receipt-undo' adjustment) a fresh linked 'receipt' adjustment re-adds the quantity; scans confirmed before adjustments carried the link are re-recorded from their confirmed lines. The scan's undone stamp is cleared either way. A scan that isn't dismissed or undone is answered with an error and nothing changes.",
+      "Restores a receipt scan the user removed by accident (Beta 0.13): a DISMISSED scan goes back to review ('proposed' when it has read lines, 'pending' when it was dismissed before its read finished — the tab's automatic pickup then reads it), and a CONFIRMED scan whose confirmation was undone gets its stock additions back — the exact inverse of undoReceiptScan: adjustments the undo retired before they were applied count again, and for ones already applied (where the undo recorded a compensating 'receipt-undo' adjustment) a fresh linked 'receipt' adjustment re-adds the quantity; scans confirmed before adjustments carried the link are re-recorded from their confirmed lines. The scan's undone stamp is cleared either way. Restoring a confirmed scan also re-settles the Shopping List entries its confirmation had settled, through the same inventory→list propagation (Beta 0.25). A scan that isn't dismissed or undone is answered with an error and nothing changes.",
     request: z.object({ id: z.number().int().positive() }),
     response: z.object({
       ok: z.boolean(),
@@ -10709,7 +23976,12 @@ export const Actions = {
           };
         }
       }
-      let fresh: { lines: ReceiptPhotoLine[]; total: number | null };
+      let fresh: {
+        lines: ReceiptPhotoLine[];
+        total: number | null;
+        store: string | null;
+        receiptDate: string | null;
+      };
       try {
         fresh = await extractReceiptPhoto(
           ctx,
@@ -10727,7 +23999,13 @@ export const Actions = {
       // price for each stored line whose receipt text the fresh
       // read priced, and the total. Stored items, quantities and
       // matches stay exactly as they are (mergeReceiptReread).
-      const total = await mergeReceiptReread(ctx, row, fresh.lines, fresh.total);
+      const total = await mergeReceiptReread(
+        ctx,
+        row,
+        fresh.lines,
+        fresh.total,
+        { store: fresh.store, receiptDate: fresh.receiptDate },
+      );
       return { ok: true, total, error: null };
     },
   }),
@@ -11023,31 +24301,11 @@ export const Actions = {
 
   bootstrapPlanner: defineAction({
     description:
-      "One-time seed for the Meal Planner tab: inserts the household's eight dinner ideas with their protein options, ingredient lists, and the picks current at seed time (from the Meal Planner build-and-sync spec), only when no meals exist yet. Also starts the first HIT List refresh when the HIT cache is still empty, so the HIT List tab populates without waiting for the daily refresh.",
+      "One-time seed for the Meal Planner tab: inserts the household's eight dinner ideas with their protein options, ingredient lists, and the picks current at seed time (from the Meal Planner build-and-sync spec), only when no meals exist yet.",
     request: z.object({}),
     response: z.object({ seeded: z.boolean() }),
     handler: async (ctx): Promise<{ seeded: boolean }> => {
       const db = ctx.db<typeof schema>();
-      // First-load population for the HIT List tab: if the cache has
-      // never been filled, start the same refresh the Refresh button
-      // and the daily schedule use.
-      const hitRows = await db.select().from(schema.hitItems);
-      if (hitRows.length === 0) {
-        await ctx.agent.spawnTask(
-          [
-            "Refresh the HIT List tab data in the Shopping List app from Google Sheets.",
-            "",
-            `1. Confirm Google Sheets is connected: run \`/opt/hatch/bin/hatch_gws_cli sheets status\`. If it is not connected, stop and report that.`,
-            `2. Read the HIT List tab of the household spreadsheet (spreadsheetId ${SPREADSHEET_ID}): run \`/opt/hatch/bin/hatch_gws_cli sheets spreadsheets values get --params '{"spreadsheetId":"${SPREADSHEET_ID}","range":"HIT List!A1:E120"}'\`.`,
-            "3. Parse the values grid with these rules:",
-            '   - Row 1 is the title ("Household Inventory Tracker") — ignore. Rows 2–3 are the totals header and totals — ignore. Row 5 is the column header (Category, Item Name, Stock, Store, Notes). Item rows start at row 6.',
-            "   - For each row from row 6 on: category = col A (often empty — the sheet only fills it on the first row of each category group; pass the empty string through and the app carries the last category forward), item = col B (skip the row when empty), stock = col C parsed as an integer, store = col D.",
-            "4. Call the saveHitList action exactly once with { items } containing every parsed item in sheet order.",
-            "Do not edit the spreadsheet. Do not add, drop, or reorder items. Never invent a stock count.",
-          ].join("\n"),
-          { expectsAction: "saveHitList", dedupeKey: "hit-list-refresh" },
-        );
-      }
       const existing = await db.select().from(schema.meals);
       if (existing.length > 0) return { seeded: false };
       const proteinIdByMealLabel = new Map<string, number>();
@@ -11118,7 +24376,7 @@ export const Actions = {
 
   getBitState: defineAction({
     description:
-      "Reads the whole BIT (Business Inventory Tracker) side in one call: the business profile from the setup wizard (null until setup is completed) with its categories (the only organizing concept — for a business set up under the earlier category-or-zone choice, its existing groups are presented as its categories and each item's category is its group) and its saved POS connection (null until one is connected from the Inventory tab), every inventory item with its on-hand (book) count, par, unit, pack size, supplier, SKU, category and tags, the recent finished rounds with their variance / below-par / freezer summaries, and the manifest photo scans awaiting or holding a reader proposal. The business also carries its business-type needs profile (Alpha 0.75 — expiry tracking / waste log / fractional counting, keyed off the stored type), each item its optional expiry date, and, for waste-log (Restaurant) businesses, the waste history. For a requisition business (usesRequisition) it also returns the current outstanding requisition with its check-off lines, the closed requisition history, the not-received lines carried onto the next build as resubmissions, and the catalogue draft extras on the requisition being built. The business also carries the requisition approver name and the recorded-at stamps for the preparer and approver names (audit #15), each requisition its snapshotted prepared-by / approved-by names and dates, and each item its own last-counted stamp from the finished-check snapshots (audit #16; null when never counted). (Catalogue reference entries come back separately from the inventory items.)",
+      "Reads the whole BIT (Business Inventory Tracker) side in one call: the business profile from the setup wizard (null until setup is completed) with its categories (the only organizing concept — for a business set up under the earlier category-or-zone choice, its existing groups are presented as its categories and each item's category is its group) and its saved POS connection (null until one is connected from the Inventory tab), the business's active-list items (items) and its manifest-only items (manifestItems) — each with its on-hand (book) count, par, unit, pack size, supplier, SKU, category and tags — plus the saved manifest files (manifestFiles) kept in the app's file storage, the recent finished rounds with their variance / below-par / freezer summaries, and the manifest photo scans awaiting or holding a reader proposal. The business also carries its business-type needs profile (Alpha 0.75 — expiry tracking / waste log / fractional counting, keyed off the stored type), each item its optional expiry date, and, for waste-log (Restaurant) businesses, the waste history. For a requisition business (usesRequisition — TFS station 226) it also returns the current outstanding requisition with its check-off lines, the closed requisition history, the not-received lines carried onto the next build as resubmissions, and the catalogue draft extras on the requisition being built. The business also carries the requisition approver (District Chief) name, the recorded-at stamps for the Duty Officer and approver names (audit #15), and the Duty Officer names remembered for the business (every name recorded, offered as a dropdown in the D.O. name fields), each requisition its snapshotted prepared-by / approved-by names and dates, and each item its own last-counted stamp from the finished-check snapshots (audit #16; null when never counted). (The Quartermaster catalogue entries themselves are tracked inventory items since Alpha 0.72 and come back in the items list under their own category.)",
     request: z.object({ businessId: bitBusinessIdRequest }),
     response: z.object({
       businesses: z.array(
@@ -11126,6 +24384,10 @@ export const Actions = {
           id: z.number(),
           name: z.string(),
           type: z.string(),
+          // Requisition flag per listed business (Beta 0.33): the
+          // Settings hall picker labels a requisition business as
+          // a fire hall and the others by their type.
+          usesRequisition: z.boolean(),
         }),
       ),
       business: z
@@ -11137,27 +24399,53 @@ export const Actions = {
           categories: z.array(z.string()),
           freezers: z.array(z.string()),
           colors: z.record(z.string(), z.string()),
-          // Requisition workflow (Alpha 0.71): the flag gates the
-          // Requisition tab, catalogue and check-off flow;
-          // division and the preparer's name are the requisition
-          // form's stored, editable header fields (null until set).
+          // Quartermaster requisition workflow (Alpha 0.71): the
+          // flag gates the Requisition tab, catalogue and check-off
+          // flow (TFS station 226 only); division and the Duty
+          // Officer's name are the requisition form's stored,
+          // editable header fields (null until set).
           usesRequisition: z.boolean(),
           division: z.string().nullable(),
-          preparerName: z.string().nullable(),
-          // Approver separation (audit #15): the approver
-          // recorded for this business, and when each header name
-          // was recorded (ISO; null until set).
+          dutyOfficerName: z.string().nullable(),
+          // The D.O. names remembered for this business (the
+          // current name first), offered as a dropdown in the
+          // D.O. name fields for quick population.
+          dutyOfficerNames: z.array(z.string()),
+          // Approver separation (audit #15): the District Chief
+          // recorded as this requisition's approver, and when each
+          // header name was recorded (ISO; null until set).
           approverName: z.string().nullable(),
           approverRecordedAt: z.string().nullable(),
-          preparerRecordedAt: z.string().nullable(),
+          dutyOfficerRecordedAt: z.string().nullable(),
           // Team size saved by the setup wizard's team-size step
           // (Alpha 0.90); null for businesses set up before it.
           teamSize: z.string().nullable(),
+          // Shift rotation (Derek, 2026-11-19): the anchor date
+          // and the repeating pattern of shifts from it, as
+          // entered in the setup questionnaire or edited in the
+          // business's Settings Specifics; null until entered.
+          // The Checks calendar works out the shift on duty for
+          // any date from it.
+          shiftRotation: bitShiftRotationShape.nullable(),
+          // The business's uploaded SOG document (Derek,
+          // 2026-11-19), uploaded from its Settings Specifics:
+          // the file's name and type, when it was uploaded
+          // (ISO), and a URL for its stored bytes, which the
+          // Inventory Checks calendar's SOG link opens. Null
+          // until an SOG is uploaded.
+          sog: z
+            .object({
+              name: z.string(),
+              mimeType: z.string().nullable(),
+              uploadedAt: z.string().nullable(),
+              url: z.string().nullable(),
+            })
+            .nullable(),
           // Business-type needs profile (Alpha 0.75), keyed off
           // the stored business type: which type-specific
           // features are switched on for this business. All false
-          // for Retail Store, Other / custom businesses and
-          // businesses with no profile.
+          // for Retail Store, Other / custom businesses (incl.
+          // TFS station 226) and businesses with no profile.
           needs: z.object({
             expiryTracking: z.boolean(),
             wasteLog: z.boolean(),
@@ -11166,7 +24454,7 @@ export const Actions = {
           // Analytics tab gate (Alpha 0.76): true only when the
           // business has a stored analytics dataset (monthly rows
           // in bit_analytics_months) — today only The Daily Scoop
-          // (the BIT Sim 01 dataset).
+          // (the BIT Sim 01 dataset). TFS has none.
           hasAnalytics: z.boolean(),
           // The saved POS connection (null = none connected).
           pos: z
@@ -11193,9 +24481,44 @@ export const Actions = {
               connectedAt: z.string(),
             })
             .nullable(),
+          // The cloud manifest backup connection (Beta 0.17 as
+          // Google Drive; Beta 0.18 any provider; null = none
+          // connected). Bring-your-own: only the provider, the
+          // connected account's label, the backup folder's name
+          // and the connect time are reported — never the
+          // credentials or tokens.
+          driveBackup: z
+            .object({
+              provider: z.enum([
+                "google",
+                "dropbox",
+                "onedrive",
+                "box",
+                "webdav",
+                "s3",
+              ]),
+              accountEmail: z.string().nullable(),
+              folderName: z.string(),
+              lastError: z.string().nullable(),
+              connectedAt: z.string(),
+            })
+            .nullable(),
         })
         .nullable(),
       items: z.array(bitItemShape),
+      // Manifest model (Beta 0.16): `items` above is the
+      // business's ACTIVE LIST only — the items its category
+      // sections and working lists show. The rest of the
+      // business's items live in the manifest: the full searchable
+      // catalogue (the supplied TFS manifest, every imported
+      // manifest) that searches draw from and that never crowds
+      // the category sections. Picking one from a search
+      // (addBitItemToList) moves it into `items`, starred.
+      manifestItems: z.array(bitItemShape),
+      // The saved manifest files behind the manifest (Beta
+      // 0.16): every manifest uploaded to the app, kept as its
+      // own file in the app's file storage, newest first.
+      manifestFiles: z.array(bitManifestFileShape),
       rounds: z.array(
         z.object({
           id: z.number(),
@@ -11220,15 +24543,15 @@ export const Actions = {
       ),
       // Requisition workflow (Alpha 0.71): all empty / null for
       // businesses without the requisition flag. `requisition`
-      // is the business's current outstanding requisition awaiting
+      // is the station's current outstanding requisition awaiting
       // check-off, `requisitionHistory` the completed ones kept on
       // file, `resubmittedLines` the not-received lines from closed
       // requisitions that carry onto the next requisition build,
       // and `draftExtras` the catalogue entries put straight onto
       // the requisition being built. The `catalogue` rows are the
-      // Alpha 0.71 reference entries, kept on file for any draft
-      // extras that still point at them; the client no longer
-      // renders this list.
+      // Alpha 0.71 reference entries, kept on file; since Alpha
+      // 0.72 the catalogue items are tracked inventory (see the
+      // items list) and the client no longer renders this list.
       catalogue: z.array(bitCatalogueShape),
       // Waste history (Alpha 0.75): newest first, populated only
       // for businesses whose needs profile includes the waste log
@@ -11261,6 +24584,12 @@ export const Actions = {
           ? allBizRows.find((r) => r.id === args.businessId)
           : allBizRows[0];
       const businessId = biz?.id ?? -1;
+      // The uploaded SOG's viewable URL, resolved once here so
+      // the business object can carry it (null when no SOG is
+      // on file for this business).
+      const sogUrl = biz?.sogBlobKey
+        ? await ctx.blobs.getUrl(biz.sogBlobKey)
+        : null;
       const [itemRows, roundRows, scanRows, syncRows, analyticsRows] =
         await Promise.all([
           db
@@ -11299,7 +24628,7 @@ export const Actions = {
         (r) => r.provider === biz?.posProvider,
       );
       // Requisition workflow data — only for businesses with the
-      // flag; every other business reads empty.
+      // flag (TFS); every other business reads empty.
       const reqBiz = biz && biz.usesRequisition === 1 ? biz : null;
       const [catalogueRows, reqRows, reqLineRows, draftExtraRows] =
         reqBiz
@@ -11343,7 +24672,7 @@ export const Actions = {
       );
       // Not-received lines from CLOSED requisitions that no later
       // requisition line has superseded carry onto the next build
-      // (No back orders — resubmit instead).
+      // (SOG: no back orders — resubmit instead).
       const resubmittedRows = reqLineRows.filter(
         (l) =>
           l.status === "not_received" &&
@@ -11369,8 +24698,10 @@ export const Actions = {
               .limit(50)
           : [];
       // Undo coverage (audit #5): the Inventory tab's recent
-      // manual count changes and the business's recent manifest
-      // imports — the records those surfaces' Undos act on.
+      // count changes — manual ("manual_count") and confirmed
+      // voice updates ("voice_count") alike — and the
+      // business's recent manifest imports — the records those
+      // surfaces' Undos act on.
       const [stockEventRows, manifestImportRows] = biz
         ? await Promise.all([
             db
@@ -11379,7 +24710,10 @@ export const Actions = {
               .where(
                 and(
                   eq(schema.bitStockEvents.businessId, biz.id),
-                  eq(schema.bitStockEvents.source, "manual_count"),
+                  inArray(schema.bitStockEvents.source, [
+                    "manual_count",
+                    "voice_count",
+                  ]),
                 ),
               )
               .orderBy(desc(schema.bitStockEvents.id))
@@ -11392,6 +24726,21 @@ export const Actions = {
               .limit(10),
           ])
         : [[], []];
+      // Saved manifest files (Beta 0.16): the manifests kept in
+      // the app's file storage for this business, newest first.
+      const manifestFileRows = biz
+        ? await db
+            .select()
+            .from(schema.bitManifestFiles)
+            .where(eq(schema.bitManifestFiles.businessId, biz.id))
+            .orderBy(desc(schema.bitManifestFiles.id))
+            .limit(50)
+        : [];
+      // The business's Google Drive backup connection (Beta
+      // 0.17), if it has connected one.
+      const driveConn = biz
+        ? await bitDriveLoadConnection(ctx, biz.id)
+        : null;
       // Per-item last-counted stamps (audit #16): the newest
       // finished-check snapshot per item, from bit_item_snapshots
       // — an item never counted in a finished check has none.
@@ -11425,6 +24774,26 @@ export const Actions = {
           .set({ posIntakeToken: intakeToken, updatedAt: new Date() })
           .where(eq(schema.bitBusiness.id, biz.id));
       }
+      // Every item, mapped once, then split by the manifest
+      // model (Beta 0.16): the active list (`items`) and the
+      // manifest (`manifestItems`).
+      const mappedItems = itemRows.map((r) => {
+        const item = bitRowToItem(r);
+        // Each item's category is its group: for a business set
+        // up organized by its former zones, that is the item's
+        // stored zone value; the legacy zone field mirrors it.
+        const group = bitRowGroup(r, biz);
+        const lastCountedMs = lastCountedByItem.get(r.id);
+        return {
+          ...item,
+          category: group,
+          zone: group,
+          lastCountedAt:
+            lastCountedMs != null
+              ? new Date(lastCountedMs).toISOString()
+              : null,
+        };
+      });
       return {
         businesses: allBizRows.map((b) => ({
           id: b.id,
@@ -11433,6 +24802,7 @@ export const Actions = {
             b.businessType === "Other" && b.customType
               ? b.customType
               : b.businessType,
+          usesRequisition: b.usesRequisition === 1,
         })),
         business: biz
           ? {
@@ -11453,13 +24823,26 @@ export const Actions = {
               colors: bitParseColors(biz.colorsJson),
               usesRequisition: biz.usesRequisition === 1,
               division: biz.division,
-              preparerName: biz.preparerName,
+              dutyOfficerName: biz.dutyOfficerName,
+              dutyOfficerNames: bitDutyOfficerNames(biz),
               approverName: biz.approverName,
               approverRecordedAt:
                 biz.approverRecordedAt?.toISOString() ?? null,
-              preparerRecordedAt:
-                biz.preparerRecordedAt?.toISOString() ?? null,
+              dutyOfficerRecordedAt:
+                biz.dutyOfficerRecordedAt?.toISOString() ?? null,
               teamSize: biz.teamSize,
+              shiftRotation: bitParseShiftRotation(
+                biz.shiftRotationJson,
+              ),
+              sog: biz.sogBlobKey
+                ? {
+                    name: biz.sogName ?? "SOG",
+                    mimeType: biz.sogMimeType,
+                    uploadedAt:
+                      biz.sogUploadedAt?.toISOString() ?? null,
+                    url: sogUrl,
+                  }
+                : null,
               needs: needsProfile,
               hasAnalytics: analyticsRows.length > 0,
               pos:
@@ -11505,25 +24888,30 @@ export const Actions = {
                       connectedAt: biz.posConnectedAt.toISOString(),
                     }
                   : null,
+              driveBackup: driveConn
+                ? {
+                    provider: driveConn.provider,
+                    accountEmail: driveConn.accountEmail,
+                    folderName: driveConn.folderName,
+                    lastError: driveConn.lastError,
+                    connectedAt: driveConn.connectedAt.toISOString(),
+                  }
+                : null,
             }
           : null,
-        items: itemRows.map((r) => {
-          const item = bitRowToItem(r);
-          // Each item's category is its group: for a business set
-          // up organized by its former zones, that is the item's
-          // stored zone value; the legacy zone field mirrors it.
-          const group = bitRowGroup(r, biz);
-          const lastCountedMs = lastCountedByItem.get(r.id);
-          return {
-            ...item,
-            category: group,
-            zone: group,
-            lastCountedAt:
-              lastCountedMs != null
-                ? new Date(lastCountedMs).toISOString()
-                : null,
-          };
-        }),
+        items: mappedItems.filter((i) => i.onList),
+        manifestItems: mappedItems.filter((i) => !i.onList),
+        manifestFiles: manifestFileRows.map((f) => ({
+          id: f.id,
+          name: f.name,
+          kind: f.kind,
+          itemCount: f.itemCount,
+          downloadable: f.contentText != null || f.blobKey != null,
+          savedAt: f.createdAt.toISOString(),
+          driveUrl: f.driveUrl,
+          driveBackedUpAt: f.driveBackedUpAt?.toISOString() ?? null,
+          driveError: f.driveError,
+        })),
         rounds: roundRows.map((r) => ({
           id: r.id,
           counterName: r.counterName,
@@ -11565,6 +24953,10 @@ export const Actions = {
           itemId: e.itemId,
           itemName: e.itemName,
           delta: e.delta,
+          source:
+            e.source === "voice_count"
+              ? ("voice_count" as const)
+              : ("manual_count" as const),
           createdAt: e.createdAt.toISOString(),
           undone: e.undone === 1,
           ...undoMeta(
@@ -12021,13 +25413,956 @@ export const Actions = {
     },
   }),
 
+  convertBitTfsCatalogueToInventory: defineAction({
+    description:
+      "Converts the TFS Quartermaster catalogue (the OfficiallyDressed 'SHORELINE' PPE catalogue items 125–208, supplied by the user) into regular tracked inventory items on the TFS station 226 business — the business whose name starts with 'TFS station 226'. Each catalogue entry becomes an item in its own 'Quartermaster catalogue' category (added to the business's category list when missing): name = the catalogue description, SKU = its Material #, opening count 0, no par. Existing tracked items are never touched; an entry already tracked (same name or Material #) is skipped. Idempotent, and no other business is touched.",
+    request: z.object({}),
+    response: z.object({
+      ok: z.literal(true),
+      converted: z.boolean(),
+      businessId: z.number().nullable(),
+      itemCount: z.number(),
+    }),
+    handler: async (
+      ctx,
+    ): Promise<{
+      ok: true;
+      converted: boolean;
+      businessId: number | null;
+      itemCount: number;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const all = await db
+        .select()
+        .from(schema.bitBusiness)
+        .orderBy(asc(schema.bitBusiness.id));
+      const tfs = all.find((b) =>
+        b.name.trim().toLowerCase().startsWith("tfs station 226"),
+      );
+      if (!tfs || tfs.usesRequisition !== 1) {
+        return {
+          ok: true as const,
+          converted: false,
+          businessId: null,
+          itemCount: 0,
+        };
+      }
+      const group = "Quartermaster catalogue";
+      // The catalogue group joins the business's category list (in
+      // both stored lists, which are kept in step) so the items
+      // group under it in the Inventory tab and are countable
+      // under it in Inventory Checks. The station's own categories
+      // are untouched.
+      if (!bitBusinessCategories(tfs).includes(group)) {
+        const categories = [
+          ...bitParseStringArray(tfs.categoriesJson),
+          ...(bitParseStringArray(tfs.categoriesJson).includes(group)
+            ? []
+            : [group]),
+        ];
+        const zones = [
+          ...bitParseStringArray(tfs.zonesJson),
+          ...(bitParseStringArray(tfs.zonesJson).includes(group)
+            ? []
+            : [group]),
+        ];
+        await db
+          .update(schema.bitBusiness)
+          .set({
+            categoriesJson: JSON.stringify(categories),
+            zonesJson: JSON.stringify(zones),
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.bitBusiness.id, tfs.id));
+      }
+      const existing = await db
+        .select()
+        .from(schema.bitItems)
+        .where(eq(schema.bitItems.businessId, tfs.id));
+      const haveNames = new Set(
+        existing.map((r) => r.name.trim().toLowerCase()),
+      );
+      const haveSkus = new Set(
+        existing
+          .map((r) => r.sku?.trim().toLowerCase())
+          .filter((s): s is string => !!s),
+      );
+      const maxOrder = existing.reduce((m, r) => Math.max(m, r.sortOrder), -1);
+      const missing = TFS_CATALOGUE.filter(
+        ([no, desc]) =>
+          !haveSkus.has(no.trim().toLowerCase()) &&
+          !haveNames.has(desc.trim().toLowerCase()),
+      );
+      if (missing.length > 0) {
+        const statements: BatchItem<"sqlite">[] = missing.map(
+          ([no, desc], i) =>
+            db.insert(schema.bitItems).values({
+              businessId: tfs.id,
+              name: desc.trim(),
+              category: group,
+              zone: group,
+              onHand: 0,
+              unit: "each",
+              par: 0,
+              packSize: 1,
+              supplier: null,
+              sku: no,
+              tagsJson: "[]",
+              sortOrder: maxOrder + 1 + i,
+            }),
+        );
+        const [first, ...rest] = statements;
+        if (first) await db.batch([first, ...rest]);
+      }
+      const items = await db
+        .select()
+        .from(schema.bitItems)
+        .where(eq(schema.bitItems.businessId, tfs.id));
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        converted: missing.length > 0,
+        businessId: tfs.id,
+        itemCount: items.length,
+      };
+    },
+  }),
+
+  importBitTfsFilledRequisitionItems: defineAction({
+    description:
+      "Adds the 56 Item / Description lines from the filled TFS requisition the user supplied (Station 232, dated 09/20/2026 — the third file) to the TFS station 226 business's tracked inventory: name verbatim from the form, in the station's existing categories (Medical, Office Supplies, Cleaning supplies, Other), unit from the form's Qty column, opening count 0 and no par (the form's quantities were that order's amounts, not station 226 stock). Every imported or already-tracked matching item is tagged 'Filled requisition form' so the app can show exactly which inventory items came from that file. Existing items' names, counts, pars and categories are never changed; an entry already tracked under the same name is not duplicated. Idempotent, and no other business is touched.",
+    request: z.object({}),
+    response: z.object({
+      ok: z.literal(true),
+      imported: z.boolean(),
+      addedCount: z.number(),
+      alreadyCount: z.number(),
+      businessId: z.number().nullable(),
+      itemCount: z.number(),
+      addedNames: z.array(z.string()),
+    }),
+    handler: async (
+      ctx,
+    ): Promise<{
+      ok: true;
+      imported: boolean;
+      addedCount: number;
+      alreadyCount: number;
+      businessId: number | null;
+      itemCount: number;
+      addedNames: string[];
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const all = await db
+        .select()
+        .from(schema.bitBusiness)
+        .orderBy(asc(schema.bitBusiness.id));
+      const tfs = all.find((b) =>
+        b.name.trim().toLowerCase().startsWith("tfs station 226"),
+      );
+      if (!tfs || tfs.usesRequisition !== 1) {
+        return {
+          ok: true as const,
+          imported: false,
+          addedCount: 0,
+          alreadyCount: 0,
+          businessId: null,
+          itemCount: 0,
+          addedNames: [],
+        };
+      }
+      const existing = await db
+        .select()
+        .from(schema.bitItems)
+        .where(eq(schema.bitItems.businessId, tfs.id));
+      const byName = new Map(
+        existing.map((r) => [r.name.trim().toLowerCase(), r]),
+      );
+      const maxOrder = existing.reduce((m, r) => Math.max(m, r.sortOrder), -1);
+      const statements: BatchItem<"sqlite">[] = [];
+      const addedNames: string[] = [];
+      let alreadyCount = 0;
+      let insertIndex = 0;
+      for (const [name, category, unit] of TFS_FILLED_REQUISITION) {
+        const found = byName.get(name.trim().toLowerCase());
+        if (found) {
+          alreadyCount += 1;
+          // Already tracked: only the provenance tag is ensured —
+          // its name, count, par, category and unit stay as they are.
+          const tags = bitParseStringArray(found.tagsJson);
+          if (!tags.includes(TFS_FILLED_REQ_TAG)) {
+            statements.push(
+              db
+                .update(schema.bitItems)
+                .set({
+                  tagsJson: JSON.stringify([...tags, TFS_FILLED_REQ_TAG]),
+                })
+                .where(eq(schema.bitItems.id, found.id)),
+            );
+          }
+          continue;
+        }
+        addedNames.push(name);
+        statements.push(
+          db.insert(schema.bitItems).values({
+            businessId: tfs.id,
+            name,
+            category,
+            zone: category,
+            onHand: 0,
+            unit,
+            par: 0,
+            packSize: 1,
+            supplier: null,
+            sku: null,
+            tagsJson: JSON.stringify([TFS_FILLED_REQ_TAG]),
+            sortOrder: maxOrder + 1 + insertIndex,
+          }),
+        );
+        insertIndex += 1;
+      }
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      const items = await db
+        .select()
+        .from(schema.bitItems)
+        .where(eq(schema.bitItems.businessId, tfs.id));
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        imported: statements.length > 0,
+        addedCount: addedNames.length,
+        alreadyCount,
+        businessId: tfs.id,
+        itemCount: items.length,
+        addedNames,
+      };
+    },
+  }),
+
+  pruneBitTfsToFilledRequisitionItems: defineAction({
+    description:
+      "Trims the TFS station 226 business's tracked inventory to exactly the 56 items from the filled requisition the user supplied (the items tagged 'Filled requisition form'), at the user's direction to keep the new 56 and remove all the old items: the station's 12 earlier supply items and the 84 Quartermaster catalogue items converted from the PPE catalogue are deleted, the 'Quartermaster catalogue' category comes off the business, and the catalogue reference rows and any catalogue draft extras are cleared. Any of the 56 that is somehow missing is restored (count 0, no par, tagged) so the end state is exactly those 56. Kept items keep their names, counts, pars, categories and units exactly. Requisition history lines keep their name snapshots (their link to a removed item is cleared), and no other business is touched. Idempotent.",
+    request: z.object({}),
+    response: z.object({
+      ok: z.literal(true),
+      pruned: z.boolean(),
+      keptCount: z.number(),
+      removedCount: z.number(),
+      restoredCount: z.number(),
+      businessId: z.number().nullable(),
+      itemCount: z.number(),
+      removedNames: z.array(z.string()),
+    }),
+    handler: async (
+      ctx,
+    ): Promise<{
+      ok: true;
+      pruned: boolean;
+      keptCount: number;
+      removedCount: number;
+      restoredCount: number;
+      businessId: number | null;
+      itemCount: number;
+      removedNames: string[];
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const all = await db
+        .select()
+        .from(schema.bitBusiness)
+        .orderBy(asc(schema.bitBusiness.id));
+      const tfs = all.find((b) =>
+        b.name.trim().toLowerCase().startsWith("tfs station 226"),
+      );
+      if (!tfs || tfs.usesRequisition !== 1) {
+        return {
+          ok: true as const,
+          pruned: false,
+          keptCount: 0,
+          removedCount: 0,
+          restoredCount: 0,
+          businessId: null,
+          itemCount: 0,
+          removedNames: [],
+        };
+      }
+      const canonicalNames = new Set(
+        TFS_FILLED_REQUISITION.map(([name]) => name.trim().toLowerCase()),
+      );
+      // Restore any of the 56 that is missing, so the end state is
+      // exactly the filled requisition's items even if an earlier
+      // import only partially landed.
+      let items = await db
+        .select()
+        .from(schema.bitItems)
+        .where(eq(schema.bitItems.businessId, tfs.id));
+      const haveNames = new Set(
+        items.map((r) => r.name.trim().toLowerCase()),
+      );
+      const missing = TFS_FILLED_REQUISITION.filter(
+        ([name]) => !haveNames.has(name.trim().toLowerCase()),
+      );
+      if (missing.length > 0) {
+        const maxOrder = items.reduce((m, r) => Math.max(m, r.sortOrder), -1);
+        const inserts: BatchItem<"sqlite">[] = missing.map(
+          ([name, category, unit], i) =>
+            db.insert(schema.bitItems).values({
+              businessId: tfs.id,
+              name,
+              category,
+              zone: category,
+              onHand: 0,
+              unit,
+              par: 0,
+              packSize: 1,
+              supplier: null,
+              sku: null,
+              tagsJson: JSON.stringify([TFS_FILLED_REQ_TAG]),
+              sortOrder: maxOrder + 1 + i,
+            }),
+        );
+        const [firstInsert, ...restInserts] = inserts;
+        if (firstInsert) await db.batch([firstInsert, ...restInserts]);
+        items = await db
+          .select()
+          .from(schema.bitItems)
+          .where(eq(schema.bitItems.businessId, tfs.id));
+      }
+      // Keep = one of the 56 (by canonical name, or carrying the
+      // provenance tag the import stamps on exactly those items).
+      // Everything else on TFS is an old item and is removed.
+      const kept = items.filter(
+        (r) =>
+          canonicalNames.has(r.name.trim().toLowerCase()) ||
+          bitParseStringArray(r.tagsJson).includes(TFS_FILLED_REQ_TAG),
+      );
+      const removed = items.filter((r) => !kept.some((k) => k.id === r.id));
+      const removedIds = new Set(removed.map((r) => r.id));
+      const statements: BatchItem<"sqlite">[] = [];
+      for (const r of removed) {
+        statements.push(
+          db.delete(schema.bitItems).where(eq(schema.bitItems.id, r.id)),
+        );
+      }
+      // POS mappings that pointed at a removed item go with it (the
+      // POS transaction log itself is history and stays).
+      if (removedIds.size > 0) {
+        const mappings = await db
+          .select()
+          .from(schema.bitPosMappings)
+          .where(eq(schema.bitPosMappings.businessId, tfs.id));
+        for (const m of mappings) {
+          if (removedIds.has(m.itemId)) {
+            statements.push(
+              db
+                .delete(schema.bitPosMappings)
+                .where(eq(schema.bitPosMappings.id, m.id)),
+            );
+          }
+        }
+        // Requisition history keeps its line names; only the link
+        // back to a now-removed inventory item is cleared.
+        const lines = await db
+          .select()
+          .from(schema.bitRequisitionLines)
+          .where(eq(schema.bitRequisitionLines.businessId, tfs.id));
+        for (const l of lines) {
+          if (l.itemId != null && removedIds.has(l.itemId)) {
+            statements.push(
+              db
+                .update(schema.bitRequisitionLines)
+                .set({ itemId: null })
+                .where(eq(schema.bitRequisitionLines.id, l.id)),
+            );
+          }
+        }
+      }
+      // The old catalogue itself goes: its reference rows and any
+      // draft extras still pointing at them.
+      statements.push(
+        db
+          .delete(schema.bitCatalogue)
+          .where(eq(schema.bitCatalogue.businessId, tfs.id)),
+        db
+          .delete(schema.bitRequisitionDraftExtras)
+          .where(eq(schema.bitRequisitionDraftExtras.businessId, tfs.id)),
+      );
+      // The "Quartermaster catalogue" category held only old items;
+      // it comes off the business's category lists (both stored
+      // lists are kept in step).
+      const groupKey = "quartermaster catalogue";
+      const categories = bitParseStringArray(tfs.categoriesJson).filter(
+        (c) => c.trim().toLowerCase() !== groupKey,
+      );
+      const zones = bitParseStringArray(tfs.zonesJson).filter(
+        (c) => c.trim().toLowerCase() !== groupKey,
+      );
+      const categoryChanged =
+        categories.length !== bitParseStringArray(tfs.categoriesJson).length ||
+        zones.length !== bitParseStringArray(tfs.zonesJson).length;
+      if (categoryChanged) {
+        statements.push(
+          db
+            .update(schema.bitBusiness)
+            .set({
+              categoriesJson: JSON.stringify(categories),
+              zonesJson: JSON.stringify(zones),
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.bitBusiness.id, tfs.id)),
+        );
+      }
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      const finalItems = await db
+        .select()
+        .from(schema.bitItems)
+        .where(eq(schema.bitItems.businessId, tfs.id));
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        pruned:
+          removed.length > 0 || missing.length > 0 || categoryChanged,
+        keptCount: kept.length,
+        removedCount: removed.length,
+        restoredCount: missing.length,
+        businessId: tfs.id,
+        itemCount: finalItems.length,
+        removedNames: removed.map((r) => r.name),
+      };
+    },
+  }),
+
+  replaceBitTfsInventory: defineAction({
+    description:
+      "Bulk-replaces the TFS station 226 business's tracked inventory with catalogue lines supplied in the call (the station-supply categories of the TFS Quartermaster catalogue spreadsheet the user supplied). Targets the requisition business whose name starts with 'TFS station 226'; when no such business exists the call is refused and nothing changes. With clearFirst true it first deletes ALL of the business's current inventory items (plus its requisition draft extras, POS mappings to those items, and the item links on its requisition history lines — the history keeps its name snapshots) and sets the business's category list to the provided categories array, in the given order; the business's other profile fields (name, type, usesRequisition, Division / Duty Officer header fields, freezers, POS state) never change. Every line is then inserted as an inventory item: name verbatim, its category, SKU = the catalogue Material ID (stored as text), its unit, on-hand count 0, par 0, no supplier — the catalogue's warehouse stock figures are never loaded as station counts. Item names are unique case-insensitively per business: if the payload (combined with any items already present when clearFirst is false) would create a duplicate name, the whole call is rejected and nothing from it is inserted. Designed to be invoked repeatedly: the first call passes clearFirst true with the full ordered category list and the first batch of lines; later calls pass clearFirst false to append the remaining batches. No other business is touched.",
+    request: z.object({
+      clearFirst: z.boolean(),
+      categories: z.array(z.string().min(1).max(120)).max(200).optional(),
+      lines: z
+        .array(
+          z.object({
+            name: z.string().min(1).max(500),
+            category: z.string().min(1).max(120),
+            sku: z.string().max(120),
+            unit: z.string().min(1).max(60),
+          }),
+        )
+        .max(2000),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+      removed: z.number(),
+      added: z.number(),
+      totalItems: z.number(),
+      categories: z.number(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: boolean;
+      error: string | null;
+      removed: number;
+      added: number;
+      totalItems: number;
+      categories: number;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const all = await db
+        .select()
+        .from(schema.bitBusiness)
+        .orderBy(asc(schema.bitBusiness.id));
+      const tfs = all.find((b) =>
+        b.name.trim().toLowerCase().startsWith("tfs station 226"),
+      );
+      if (!tfs || tfs.usesRequisition !== 1) {
+        return {
+          ok: false,
+          error:
+            "No TFS station 226 requisition business was found — nothing was changed.",
+          removed: 0,
+          added: 0,
+          totalItems: 0,
+          categories: 0,
+        };
+      }
+      const existing = await db
+        .select()
+        .from(schema.bitItems)
+        .where(eq(schema.bitItems.businessId, tfs.id));
+      // Duplicate-name guard, checked before anything is written:
+      // names must stay unique case-insensitively per business.
+      // With clearFirst the current items are all going away, so
+      // only duplicates inside the payload itself can clash;
+      // otherwise the payload must also clear the names already
+      // present.
+      const seen = new Set<string>(
+        args.clearFirst
+          ? []
+          : existing.map((r) => r.name.trim().toLowerCase()),
+      );
+      for (const line of args.lines) {
+        const key = line.name.trim().toLowerCase();
+        if (seen.has(key)) {
+          return {
+            ok: false,
+            error: `Duplicate item name in this load: "${line.name}". Nothing from this call was inserted.`,
+            removed: 0,
+            added: 0,
+            totalItems: existing.length,
+            categories: bitBusinessCategories(tfs).length,
+          };
+        }
+        seen.add(key);
+      }
+      const statements: BatchItem<"sqlite">[] = [];
+      let removed = 0;
+      if (args.clearFirst) {
+        removed = existing.length;
+        const removedIds = new Set(existing.map((r) => r.id));
+        for (const r of existing) {
+          statements.push(
+            db.delete(schema.bitItems).where(eq(schema.bitItems.id, r.id)),
+          );
+        }
+        // Draft extras reference items being replaced; they go too.
+        statements.push(
+          db
+            .delete(schema.bitRequisitionDraftExtras)
+            .where(
+              eq(schema.bitRequisitionDraftExtras.businessId, tfs.id),
+            ),
+        );
+        if (removedIds.size > 0) {
+          // POS mappings pointing at a removed item go with it (the
+          // POS transaction log itself is history and stays).
+          const mappings = await db
+            .select()
+            .from(schema.bitPosMappings)
+            .where(eq(schema.bitPosMappings.businessId, tfs.id));
+          for (const m of mappings) {
+            if (removedIds.has(m.itemId)) {
+              statements.push(
+                db
+                  .delete(schema.bitPosMappings)
+                  .where(eq(schema.bitPosMappings.id, m.id)),
+              );
+            }
+          }
+          // Requisition history keeps its line names; only the link
+          // back to a now-removed inventory item is cleared.
+          const lines = await db
+            .select()
+            .from(schema.bitRequisitionLines)
+            .where(eq(schema.bitRequisitionLines.businessId, tfs.id));
+          for (const l of lines) {
+            if (l.itemId != null && removedIds.has(l.itemId)) {
+              statements.push(
+                db
+                  .update(schema.bitRequisitionLines)
+                  .set({ itemId: null })
+                  .where(eq(schema.bitRequisitionLines.id, l.id)),
+              );
+            }
+          }
+        }
+        // The business's category list becomes exactly the provided
+        // list, in the given order (both stored lists are kept in
+        // step). Every other profile field is left untouched.
+        if (args.categories) {
+          statements.push(
+            db
+              .update(schema.bitBusiness)
+              .set({
+                categoriesJson: JSON.stringify(args.categories),
+                zonesJson: JSON.stringify(args.categories),
+                updatedAt: new Date(),
+              })
+              .where(eq(schema.bitBusiness.id, tfs.id)),
+          );
+        }
+      }
+      const baseOrder = args.clearFirst
+        ? -1
+        : existing.reduce((m, r) => Math.max(m, r.sortOrder), -1);
+      args.lines.forEach((line, i) => {
+        statements.push(
+          db.insert(schema.bitItems).values({
+            businessId: tfs.id,
+            name: line.name,
+            category: line.category,
+            zone: line.category,
+            onHand: 0,
+            unit: line.unit,
+            par: 0,
+            packSize: 1,
+            supplier: null,
+            sku: line.sku.trim() ? line.sku : null,
+            tagsJson: "[]",
+            // Manifest model (Beta 0.16): the TFS catalogue load
+            // IS the station's manifest — its items wait in the
+            // manifest, searchable, and join the active list only
+            // when picked from a search.
+            onList: 0,
+            sortOrder: baseOrder + 1 + i,
+          }),
+        );
+      });
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      const finalItems = await db
+        .select()
+        .from(schema.bitItems)
+        .where(eq(schema.bitItems.businessId, tfs.id));
+      const finalBiz = await db
+        .select()
+        .from(schema.bitBusiness)
+        .where(eq(schema.bitBusiness.id, tfs.id));
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        error: null,
+        removed,
+        added: args.lines.length,
+        totalItems: finalItems.length,
+        categories: finalBiz[0]
+          ? bitBusinessCategories(finalBiz[0]).length
+          : 0,
+      };
+    },
+  }),
+
+  swapBitTfsManifest: defineAction({
+    description:
+      "Swaps the TFS station 226 business's working MANIFEST for the combined TFS Req1–4 manifest bundled with the app (Beta 0.23 — the file the user approved as the station's new reference, combined from the TFS Req1–4 files in the station's Google Drive): every manifest-only item (on_list = 0) the business currently holds is retired — removed from the searchable manifest — and the bundled CSV's lines are inserted as the new manifest (manifest-only: on-hand 0, par 0, unstarred; a blank Unit becomes EA, the catalogue's standard unit; a blank Material # stays blank). The business's ACTIVE LIST (on_list = 1) is left exactly as it is, item for item: a CSV line whose name matches an active-list item (case-insensitive) is not duplicated into the manifest — it is counted as alreadyOnList and the active item keeps its own SKU and category. Duplicate names inside the CSV keep their first line. Retired items' POS mappings are removed and requisition history lines keep their name snapshots with their item link cleared — the same treatment replaceBitTfsInventory gives removed items; rounds, count snapshots and all other history are untouched. The business's stored category list becomes the categories its active list still uses (in their existing order) followed by the new manifest's categories in file order, so Inventory Checks — which only covers stored categories — covers both the kept items and anything later picked from the new manifest. The bundled CSV itself is saved into the Saved manifests library as a NEW file row (kind 'file', its exact text kept so it can be downloaded again, and backed up to the business's connected cloud like any saved manifest) unless a file with that name is already saved; the previously supplied manifest's built-in file row stays in the library untouched — the old manifest is held there, out of search. Targets the requisition business whose name starts with 'TFS station 226'; when no such business exists the call is refused and nothing changes. Safe to repeat: the manifest ends up holding exactly the bundled file's lines either way.",
+    request: z.object({}),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+      lines: z.number(),
+      removed: z.number(),
+      added: z.number(),
+      alreadyOnList: z.number(),
+      keptOnList: z.number(),
+      manifestTotal: z.number(),
+      categories: z.number(),
+      fileSaved: z.boolean(),
+      driveBackup: z.enum([
+        "backed-up",
+        "failed",
+        "not-connected",
+        "not-saved",
+      ]),
+    }),
+    handler: async (
+      ctx,
+    ): Promise<{
+      ok: boolean;
+      error: string | null;
+      lines: number;
+      removed: number;
+      added: number;
+      alreadyOnList: number;
+      keptOnList: number;
+      manifestTotal: number;
+      categories: number;
+      fileSaved: boolean;
+      driveBackup: "backed-up" | "failed" | "not-connected" | "not-saved";
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const refused = (error: string) => ({
+        ok: false,
+        error,
+        lines: 0,
+        removed: 0,
+        added: 0,
+        alreadyOnList: 0,
+        keptOnList: 0,
+        manifestTotal: 0,
+        categories: 0,
+        fileSaved: false,
+        driveBackup: "not-saved" as const,
+      });
+      const all = await db
+        .select()
+        .from(schema.bitBusiness)
+        .orderBy(asc(schema.bitBusiness.id));
+      const tfs = all.find((b) =>
+        b.name.trim().toLowerCase().startsWith("tfs station 226"),
+      );
+      if (!tfs || tfs.usesRequisition !== 1) {
+        return refused(
+          "No TFS station 226 requisition business was found — nothing was changed.",
+        );
+      }
+      // Parse the CSV (RFC 4180 subset: quoted fields may hold
+      // commas and doubled quotes). Columns are located by the
+      // header row: sku, name, unit, category (a source column,
+      // when present, is ignored — provenance lives in the saved
+      // file itself).
+      const rows: string[][] = [];
+      {
+        let field = "";
+        let record: string[] = [];
+        let inQuotes = false;
+        const text = tfsCombinedManifest.csvText;
+        const pushField = () => {
+          record.push(field);
+          field = "";
+        };
+        const pushRecord = () => {
+          pushField();
+          rows.push(record);
+          record = [];
+        };
+        for (let i = 0; i < text.length; i++) {
+          const ch = text[i] ?? "";
+          if (inQuotes) {
+            if (ch === '"') {
+              if (text[i + 1] === '"') {
+                field += '"';
+                i++;
+              } else {
+                inQuotes = false;
+              }
+            } else {
+              field += ch;
+            }
+          } else if (ch === '"') {
+            inQuotes = true;
+          } else if (ch === ",") {
+            pushField();
+          } else if (ch === "\n") {
+            pushRecord();
+          } else if (ch !== "\r") {
+            field += ch;
+          }
+        }
+        if (field.length > 0 || record.length > 0) pushRecord();
+      }
+      const header = (rows[0] ?? []).map((h) => h.trim().toLowerCase());
+      const col = {
+        sku: header.indexOf("sku"),
+        name: header.indexOf("name"),
+        unit: header.indexOf("unit"),
+        category: header.indexOf("category"),
+      };
+      if (col.name < 0 || col.category < 0) {
+        return refused(
+          "That file has no name/category header row — nothing was changed.",
+        );
+      }
+      const cell = (r: string[], idx: number) =>
+        idx >= 0 ? (r[idx] ?? "").trim() : "";
+      const parsed: {
+        name: string;
+        category: string;
+        sku: string;
+        unit: string;
+      }[] = [];
+      for (const r of rows.slice(1)) {
+        const name = cell(r, col.name);
+        const category = cell(r, col.category);
+        if (!name || !category) continue;
+        parsed.push({
+          name,
+          category,
+          sku: cell(r, col.sku),
+          unit: cell(r, col.unit),
+        });
+      }
+      if (parsed.length === 0) {
+        return refused(
+          "That file holds no item lines — nothing was changed.",
+        );
+      }
+      const existing = await db
+        .select()
+        .from(schema.bitItems)
+        .where(eq(schema.bitItems.businessId, tfs.id));
+      const kept = existing.filter((r) => r.onList === 1);
+      const retiring = existing.filter((r) => r.onList !== 1);
+      const keptNames = new Set(
+        kept.map((r) => r.name.trim().toLowerCase()),
+      );
+      // First occurrence of a name wins; a line naming an
+      // active-list item is not duplicated into the manifest.
+      const seen = new Set<string>();
+      const toInsert: typeof parsed = [];
+      let alreadyOnList = 0;
+      for (const line of parsed) {
+        const key = line.name.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (keptNames.has(key)) {
+          alreadyOnList += 1;
+          continue;
+        }
+        toInsert.push(line);
+      }
+      const statements: BatchItem<"sqlite">[] = [];
+      const retiredIds = new Set(retiring.map((r) => r.id));
+      for (const r of retiring) {
+        statements.push(
+          db.delete(schema.bitItems).where(eq(schema.bitItems.id, r.id)),
+        );
+      }
+      if (retiredIds.size > 0) {
+        // POS mappings pointing at a retired item go with it (the
+        // POS transaction log itself is history and stays).
+        const mappings = await db
+          .select()
+          .from(schema.bitPosMappings)
+          .where(eq(schema.bitPosMappings.businessId, tfs.id));
+        for (const m of mappings) {
+          if (retiredIds.has(m.itemId)) {
+            statements.push(
+              db
+                .delete(schema.bitPosMappings)
+                .where(eq(schema.bitPosMappings.id, m.id)),
+            );
+          }
+        }
+        // Requisition history keeps its line names; only the link
+        // back to a now-retired item is cleared.
+        const reqLines = await db
+          .select()
+          .from(schema.bitRequisitionLines)
+          .where(eq(schema.bitRequisitionLines.businessId, tfs.id));
+        for (const l of reqLines) {
+          if (l.itemId != null && retiredIds.has(l.itemId)) {
+            statements.push(
+              db
+                .update(schema.bitRequisitionLines)
+                .set({ itemId: null })
+                .where(eq(schema.bitRequisitionLines.id, l.id)),
+            );
+          }
+        }
+      }
+      // Stored categories: the ones the active list still uses, in
+      // their existing stored order, then the new manifest's
+      // categories in file order. Both stored lists are kept in
+      // step, as replaceBitTfsInventory keeps them.
+      const newCats: string[] = [];
+      const pushCat = (c: string) => {
+        if (c && !newCats.includes(c)) newCats.push(c);
+      };
+      const keptGroups = new Set(kept.map((r) => bitRowGroup(r, tfs)));
+      for (const c of bitBusinessCategories(tfs)) {
+        if (keptGroups.has(c)) pushCat(c);
+      }
+      for (const r of kept) pushCat(bitRowGroup(r, tfs));
+      for (const line of toInsert) pushCat(line.category);
+      statements.push(
+        db
+          .update(schema.bitBusiness)
+          .set({
+            categoriesJson: JSON.stringify(newCats),
+            zonesJson: JSON.stringify(newCats),
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.bitBusiness.id, tfs.id)),
+      );
+      const baseOrder = kept.reduce((m, r) => Math.max(m, r.sortOrder), -1);
+      toInsert.forEach((line, i) => {
+        statements.push(
+          db.insert(schema.bitItems).values({
+            businessId: tfs.id,
+            name: line.name,
+            category: line.category,
+            zone: line.category,
+            onHand: 0,
+            // The catalogue's standard unit is EA; the two lines
+            // whose unit cell is blank take it.
+            unit: line.unit || "EA",
+            par: 0,
+            packSize: 1,
+            supplier: null,
+            sku: line.sku ? line.sku : null,
+            tagsJson: "[]",
+            // Manifest model (Beta 0.16): the swapped-in catalogue
+            // IS the station's manifest — its items wait in the
+            // manifest, searchable, and join the active list only
+            // when picked from a search.
+            onList: 0,
+            starred: 0,
+            sortOrder: baseOrder + 1 + i,
+          }),
+        );
+      });
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      // The combined file joins the Saved manifests library as a
+      // NEW file (once per file name), backed up to the business's
+      // connected cloud like any saved manifest; a backup failure
+      // never undoes the swap. The old manifest's built-in file
+      // row stays in the library untouched.
+      let fileSaved = false;
+      let driveBackup: "backed-up" | "failed" | "not-connected" | "not-saved" =
+        "not-saved";
+      const fileRows = await db
+        .select({ id: schema.bitManifestFiles.id })
+        .from(schema.bitManifestFiles)
+        .where(
+          and(
+            eq(schema.bitManifestFiles.businessId, tfs.id),
+            eq(schema.bitManifestFiles.name, tfsCombinedManifest.fileName),
+          ),
+        );
+      if (fileRows.length === 0) {
+        const [row] = await db
+          .insert(schema.bitManifestFiles)
+          .values({
+            businessId: tfs.id,
+            name: tfsCombinedManifest.fileName,
+            kind: "file",
+            itemCount: parsed.length,
+            contentText: tfsCombinedManifest.csvText,
+            mimeType: "text/csv",
+          })
+          .returning();
+        fileSaved = true;
+        if (row) {
+          const outcome = await bitDriveBackupManifestFile(ctx, row);
+          driveBackup =
+            outcome.status === "backed-up"
+              ? "backed-up"
+              : outcome.status === "failed"
+                ? "failed"
+                : "not-connected";
+        }
+      }
+      const finalItems = await db
+        .select()
+        .from(schema.bitItems)
+        .where(eq(schema.bitItems.businessId, tfs.id));
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        error: null,
+        lines: parsed.length,
+        removed: retiring.length,
+        added: toInsert.length,
+        alreadyOnList,
+        keptOnList: kept.length,
+        manifestTotal: finalItems.filter((r) => r.onList !== 1).length,
+        categories: newCats.length,
+        fileSaved,
+        driveBackup,
+      };
+    },
+  }),
+
   updateBitRequisitionProfile: defineAction({
     description:
-      "Stores the requisition form's editable header fields on a requisition business: the Division, the preparer's name, and the approver's name (audit #15). All start blank and stay exactly what the user sets; blank clears the field. When a name changes, its recorded-at stamp moves to now (and clears with the name). The approver must differ from the preparer: recording the same name as both is rejected and nothing is saved.",
+      "Stores the requisition form's editable header fields on a requisition business (TFS): the Division, the Duty Officer's name (the preparer), and the Approver's name (the District Chief, audit #15). All start blank and stay exactly what the user sets; blank clears the field. When a name changes, its recorded-at stamp moves to now (and clears with the name). The approver must differ from the Duty Officer: recording the same name as both is rejected and nothing is saved.",
     request: z.object({
       businessId: bitBusinessIdRequest,
       division: z.string().max(120).nullable(),
-      preparerName: z.string().max(120).nullable(),
+      dutyOfficerName: z.string().max(120).nullable(),
       approverName: z.string().max(120).nullable(),
     }),
     response: z.object({
@@ -12042,23 +26377,23 @@ export const Actions = {
       const biz = await resolveBitBusiness(ctx, args.businessId);
       if (!biz) throw new Error("updateBitRequisitionProfile: no business");
       const division = args.division?.trim() ? args.division.trim() : null;
-      const preparerName = args.preparerName?.trim()
-        ? args.preparerName.trim()
+      const dutyOfficerName = args.dutyOfficerName?.trim()
+        ? args.dutyOfficerName.trim()
         : null;
       const approverName = args.approverName?.trim()
         ? args.approverName.trim()
         : null;
-      // Approver separation: the approver can never be the
-      // preparer who prepared it.
+      // Approver separation: the District Chief who approves can
+      // never be the Duty Officer who prepared it.
       if (
         approverName &&
-        preparerName &&
-        approverName.toLowerCase() === preparerName.toLowerCase()
+        dutyOfficerName &&
+        approverName.toLowerCase() === dutyOfficerName.toLowerCase()
       ) {
         return {
           ok: false,
           error:
-            "The approver must be different from the preparer — the same name can't be recorded as both.",
+            "The approver must be different from the D.O. who prepared the requisition — the same name can't be recorded as both.",
         };
       }
       const now = new Date();
@@ -12066,12 +26401,18 @@ export const Actions = {
         .update(schema.bitBusiness)
         .set({
           division,
-          preparerName,
+          dutyOfficerName,
+          // Remember the D.O. name just recorded (and keep every
+          // name used before it) for the fields' dropdown.
+          dutyOfficerNamesJson: bitDutyOfficerNamesJson(
+            biz,
+            dutyOfficerName,
+          ),
           approverName,
-          preparerRecordedAt:
-            preparerName === biz.preparerName
-              ? biz.preparerRecordedAt
-              : preparerName
+          dutyOfficerRecordedAt:
+            dutyOfficerName === biz.dutyOfficerName
+              ? biz.dutyOfficerRecordedAt
+              : dutyOfficerName
                 ? now
                 : null,
           approverRecordedAt:
@@ -12090,18 +26431,25 @@ export const Actions = {
 
   getBitRequisitionFormPdf: defineAction({
     description:
-      "Builds the filled requisition form (a generic PDF drawn for this requisition) for the requisition currently being prepared: the header boxes (Division, Business, today's date, preparer name, approver name) and the given lines (Item/Description, Qty, Unit, Material #) are filled in, 20 lines per page, repeating the page for longer requisitions with each page numbered (\"Page X of Y\"). The two signature boxes are signed with the initials typed in the Requisition tab: the client renders them in a generic cursive and passes a transparent PNG of each (null when that box's initials are blank, leaving the signature box blank). Returns the PDF as base64 for the client to download. Nothing is recorded — sending still goes through sendBitRequisition.",
+      "Builds the filled TFS Quartermaster requisition form (the user's REQ.pdf) for the requisition currently being prepared: the header boxes (Division, Station, today's date, D.O. name, DC/PC/DVC approver name) and the given lines (Item/Description, Qty, Unit, Material #) are filled into the actual form, 20 lines per page, repeating the page for longer requisitions with each page's PAGE / of fields set. The two signature boxes are signed with the initials typed in the Requisition tab: the client renders them in a generic cursive and passes a transparent PNG of each (null when that box's initials are blank, leaving the signature box blank). Returns the PDF as base64 for the client to download. Nothing is recorded — sending still goes through sendBitRequisition.",
     request: z.object({
       businessId: bitBusinessIdRequest,
       // The header exactly as it stands in the tab's header boxes
       // (it may hold edits not yet saved to the business profile).
       division: z.string().max(120).nullable(),
-      preparerName: z.string().max(200).nullable(),
+      dutyOfficerName: z.string().max(200).nullable(),
       approverName: z.string().max(200).nullable(),
       // Cursive renderings of the typed initials (transparent
       // PNG, base64) for the two signature boxes.
-      preparerSignaturePng: z.string().max(500_000).nullable(),
+      doSignaturePng: z.string().max(500_000).nullable(),
       approverSignaturePng: z.string().max(500_000).nullable(),
+      // The form's bottom section (Derek, 2026-11-19): the
+      // optional Notes text for the form's Notes field, and the
+      // cursive rendering of the filler's typed initials for
+      // the "Filled by" box. Optional: older clients don't
+      // send them, and their forms keep those boxes blank.
+      notes: z.string().max(500).nullable().optional(),
+      filledBySignaturePng: z.string().max(500_000).nullable().optional(),
       lines: z
         .array(
           z.object({
@@ -12131,21 +26479,18 @@ export const Actions = {
       }
       const now = new Date();
       const reqNo = bitReqNo(biz, now);
-      const dateLong = new Intl.DateTimeFormat("en-CA", {
-        timeZone: "America/Toronto",
-        year: "numeric",
-        month: "long",
-        day: "numeric",
-      }).format(now);
+      const dateLong = reqFormDate(now);
       try {
         const { base64, pageCount } = await buildReqFormPdf({
           division: args.division?.trim() ?? "",
-          businessName: biz.name,
+          station: bitStationNo(biz),
           date: dateLong,
-          preparerName: args.preparerName?.trim() ?? "",
+          doName: args.dutyOfficerName?.trim() ?? "",
           approverName: args.approverName?.trim() ?? "",
-          preparerSignaturePng: args.preparerSignaturePng,
+          doSignaturePng: args.doSignaturePng,
           approverSignaturePng: args.approverSignaturePng,
+          notes: args.notes ?? "",
+          filledBySignaturePng: args.filledBySignaturePng ?? null,
           lines: args.lines.map((l) => ({
             name: l.name.trim(),
             materialNo: l.materialNo?.trim() ? l.materialNo.trim() : null,
@@ -12174,7 +26519,7 @@ export const Actions = {
 
   scanBitRequisitionForm: defineAction({
     description:
-      "Scans a pre-populated requisition form the user uploads in the BIT Requisition tab — either the filled-in requisition-form PDF itself (its fillable form fields are read directly) or a photo of the paper form (read by the model) — and cross-references every line on the form against the business's inventory list: a line is matched to an inventory item by Material # first, then by exact item name, then by word-based name matching, and only when the match is unambiguous. Returns the form's header details (Division, preparer name, approver name) and, per line, what the form says plus the matched inventory item (or null when nothing on the list matches). Nothing is recorded and nothing is added to any requisition by this call — the tab reviews the matches and the user picks which ones go onto the draft. A PDF with no readable form fields (a flattened scan) and an unreadable photo are refused with an error saying so.",
+      "Scans a pre-populated requisition form the user uploads in the BIT Requisition tab — either the filled-in REQ.pdf file itself (its fillable form fields are read directly) or a photo of the paper form (read by the model) — and cross-references every line on the form against the business's inventory list: a line is matched to an inventory item by Material # first, then by exact item name, then by word-based name matching, and only when the match is unambiguous. Returns the form's header details (Division, D.O. name, approver name) and, per line, what the form says plus the matched inventory item (or null when nothing on the list matches). Nothing is recorded and nothing is added to any requisition by this call — the tab reviews the matches and the user picks which ones go onto the draft. A PDF with no readable form fields (a flattened scan) and an unreadable photo are refused with an error saying so.",
     request: z.object({
       businessId: bitBusinessIdRequest,
       file: z.object({
@@ -12223,13 +26568,13 @@ export const Actions = {
         source = "photo";
         try {
           const read = await ctx.inference.complete(
-            "Read the requisition form in this photo. Extract the header details — the Division, the preparer name, and the approver name — and every filled-in line row: the Item/Description text exactly as written, the Qty, the Unit, and the Material #. Skip completely blank rows. Copy the text as written; do not invent or complete anything that is not legible — use null for any value you cannot read.",
+            "Read the Toronto Fire Services Quartermaster requisition form in this photo. Extract the header details — the Division, the Duty Officer (D.O.) name, and the DC/PC/DVC (approver) name — and every filled-in line row: the Item/Description text exactly as written, the Qty, the Unit, and the Material #. Skip completely blank rows. Copy the text as written; do not invent or complete anything that is not legible — use null for any value you cannot read.",
             {
               images: [
                 {
                   dataBase64: args.file.dataBase64,
                   mimeType: mime,
-                  caption: "A filled-in requisition form",
+                  caption: "A filled-in TFS requisition form",
                 },
               ],
               schema: reqFormPhotoExtraction,
@@ -12250,8 +26595,8 @@ export const Actions = {
           if (lines.length > 0) {
             scanned = {
               division: read.division?.trim() ? read.division.trim() : null,
-              preparerName: read.preparerName?.trim()
-                ? read.preparerName.trim()
+              dutyOfficerName: read.dutyOfficerName?.trim()
+                ? read.dutyOfficerName.trim()
                 : null,
               approverName: read.approverName?.trim()
                 ? read.approverName.trim()
@@ -12271,7 +26616,7 @@ export const Actions = {
         }
       } else {
         return fail(
-          "That file type isn't supported — upload the filled-in requisition form (PDF), or a JPEG / PNG photo of the form.",
+          "That file type isn't supported — upload the filled-in REQ.pdf, or a JPEG / PNG photo of the form.",
         );
       }
 
@@ -12338,7 +26683,7 @@ export const Actions = {
         source,
         header: {
           division: scanned.division,
-          preparerName: scanned.preparerName,
+          dutyOfficerName: scanned.dutyOfficerName,
           approverName: scanned.approverName,
         },
         lines: out,
@@ -12346,9 +26691,216 @@ export const Actions = {
     },
   }),
 
+  scanBitBarcode: defineAction({
+    description:
+      "Reads a barcode for the BIT Inventory Checks tab and cross-references it against the business's inventory (its active list and its manifest). The scan arrives as a code the app decoded itself with the platform BarcodeDetector (from a live camera view or a photo), as a photo the app could not decode — read here by the model the same way the receipt scan and the requisition-form photo scan read theirs: the digits printed under the barcode, any other printed SKU / Material #, and the product name on the label — or as both. Matching runs SKU / Material # first (exact code, or digits-only when both sides carry at least four digits), then exact item name, then word-based name matching, and a match is only claimed when it is unambiguous; ambiguous or partial matches return as candidates for the user to pick from. When the business's own inventory doesn't match, the code is also checked against the crowdsourced barcode library (Open Food Facts / Open Products Facts / Open Beauty Facts, Canadian products only): a library hit returns the identified product (externalName / externalBrand / externalQuantity / externalCategories / externalSource) and its name gets its own cross-reference pass against the inventory, so a product the inventory carries under the library's name can still match. Returns the code and product name the scan resolved to, the matched item (with whether it is on the active list or still manifest-only), and any candidates. Records nothing — counting still happens in the check itself. A photo that carries no legible barcode or name, and an unsupported image type, are refused with an error saying so.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      code: z.string().trim().max(80).nullable().optional(),
+      image: z
+        .object({
+          dataBase64: z.string().min(1).max(20_000_000),
+          mimeType: z.string().min(1).max(100),
+        })
+        .nullable()
+        .optional(),
+    }),
+    response: bitBarcodeScanResponse,
+    handler: async (
+      ctx,
+      args,
+    ): Promise<z.infer<typeof bitBarcodeScanResponse>> => {
+      const fail = (
+        error: string,
+      ): z.infer<typeof bitBarcodeScanResponse> => ({
+        ok: false,
+        error,
+        source: null,
+        code: null,
+        productName: null,
+        note: null,
+        matchedItemId: null,
+        matchedName: null,
+        matchedSku: null,
+        matchedCategory: null,
+        matchedUnit: null,
+        matchedOnList: null,
+        matchKind: null,
+        candidates: [],
+        externalName: null,
+        externalBrand: null,
+        externalQuantity: null,
+        externalCategories: null,
+        externalSource: null,
+      });
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) return fail("That business no longer exists.");
+      let code = args.code?.trim() ? args.code.trim() : null;
+      let productName: string | null = null;
+      let note: string | null = null;
+      let source: "code" | "photo" = "code";
+      if (args.image) {
+        const mime = args.image.mimeType.trim().toLowerCase();
+        if (mime !== "image/jpeg" && mime !== "image/png") {
+          return fail(
+            "That photo type isn't supported — take a JPEG or PNG photo of the barcode.",
+          );
+        }
+        source = "photo";
+        let read: z.infer<typeof bitBarcodePhotoExtraction>;
+        try {
+          read = await ctx.inference.complete(
+            [
+              "Examine the barcode in this photo, the way a receipt scan examines its photo.",
+              "Return code — the barcode's human-readable digits exactly as printed under the bars, or null when they aren't legible. Do not guess digits you cannot read, and do not decode the bars themselves beyond the printed digits.",
+              "Return skuText — any other SKU, Material # or item number printed on the label, when it is different from the barcode digits; null otherwise.",
+              "Return productName — the product name / description printed on the label, exactly as written; null when no name is legible.",
+              "Return note — one short line: what the photo shows (e.g. the product and where the barcode sits), or why the barcode couldn't be read.",
+            ].join("\n"),
+            {
+              images: [
+                {
+                  dataBase64: args.image.dataBase64,
+                  mimeType: mime,
+                  caption: "A photo of a product barcode",
+                },
+              ],
+              schema: bitBarcodePhotoExtraction,
+              timeout_secs: 120,
+            },
+          );
+        } catch {
+          return fail(
+            "That photo couldn't be read. Try a clearer, straight-on photo of the barcode, close enough that the digits under it are legible.",
+          );
+        }
+        // The app-decoded code wins when both arrive; otherwise
+        // the photo's digits, then its other printed SKU text.
+        if (!code) {
+          code =
+            read.code?.trim() ||
+            read.skuText?.trim() ||
+            null;
+        }
+        productName = read.productName?.trim()
+          ? read.productName.trim()
+          : null;
+        note = read.note?.trim() ? read.note.trim().slice(0, 300) : null;
+        if (!code && !productName) {
+          return fail(
+            "No barcode or product name could be read off that photo. Try a clearer, straight-on photo, close enough that the digits under the barcode are legible.",
+          );
+        }
+      }
+      if (!code && !productName) {
+        return fail("No barcode code was sent — scan or type one first.");
+      }
+      const db = ctx.db<typeof schema>();
+      const items = await db
+        .select()
+        .from(schema.bitItems)
+        .where(eq(schema.bitItems.businessId, biz.id));
+      const { match, candidates } = matchBitBarcode(code, productName, items);
+      // A photo's label name can still find the item when its
+      // barcode digits match nothing (a manufacturer's UPC the
+      // inventory doesn't carry): matchBitBarcode already tried
+      // the name after the SKU. When the SKU matched nothing and
+      // there is no name, there is honestly nothing to cross-
+      // reference — the code comes back unmatched.
+      // Crowdsourced barcode library (Canadian products only):
+      // when the business's own inventory matched nothing, ask
+      // the library what this code is. A library hit is returned
+      // as the scan's external identification, and the product
+      // name it reports gets its own cross-reference pass — an
+      // item the inventory carries under the library's product
+      // name can still land as the match.
+      let finalMatch = match;
+      let finalCandidates = candidates;
+      let external: CrowdsourcedProduct | null = null;
+      if (!match && code) {
+        // The user's own confirmed Canadian product for this
+        // code (confirmBarcodeProduct — e.g. the Purell hand
+        // sanitizer the library doesn't carry, code
+        // 073852043433) comes before the library: the name the
+        // user gave for the code, under either spelling, is
+        // the scan's identification, labelled as their
+        // confirmation.
+        const confirmedRows = await db
+          .select()
+          .from(schema.barcodeLookups)
+          .where(
+            inArray(
+              schema.barcodeLookups.code,
+              crowdsourcedCodeVariants(code.replace(/\s/g, "")),
+            ),
+          );
+        const confirmed = confirmedRows.find(
+          (r) =>
+            r.status === "done" &&
+            r.formalName != null &&
+            typeof r.note === "string" &&
+            r.note.includes("Confirmed by you as a Canadian product"),
+        );
+        if (confirmed?.formalName) {
+          external = {
+            formalName: confirmed.formalName,
+            brand: null,
+            quantity: null,
+            categories: null,
+            source: "Your confirmed Canadian product",
+          };
+        } else {
+          external = await lookupCrowdsourcedBarcode(code);
+        }
+        if (external) {
+          const retry = matchBitBarcode(null, external.formalName, items);
+          if (retry.match) {
+            finalMatch = retry.match;
+            finalCandidates = [];
+          } else if (retry.candidates.length > 0) {
+            finalCandidates = retry.candidates;
+          }
+        }
+      }
+      const toCandidate = (
+        it: BitItemRowForScan,
+      ): z.infer<typeof bitBarcodeCandidateShape> => ({
+        itemId: it.id,
+        name: it.name,
+        sku: it.sku,
+        category: it.category,
+        unit: it.unit,
+        onList: it.onList === 1,
+      });
+      return {
+        ok: true,
+        error: null,
+        source,
+        code,
+        productName,
+        note,
+        matchedItemId: finalMatch?.item.id ?? null,
+        matchedName: finalMatch?.item.name ?? null,
+        matchedSku: finalMatch?.item.sku ?? null,
+        matchedCategory: finalMatch?.item.category ?? null,
+        matchedUnit: finalMatch?.item.unit ?? null,
+        matchedOnList: finalMatch ? finalMatch.item.onList === 1 : null,
+        matchKind: finalMatch?.kind ?? null,
+        candidates: finalMatch
+          ? []
+          : finalCandidates.slice(0, 5).map(toCandidate),
+        externalName: external?.formalName ?? null,
+        externalBrand: external?.brand ?? null,
+        externalQuantity: external?.quantity ?? null,
+        externalCategories: external?.categories ?? null,
+        externalSource: external?.source ?? null,
+      };
+    },
+  }),
+
   sendBitRequisition: defineAction({
     description:
-      "Marks a requisition as sent to the supplier: records it (auto-generated Req. No. in the form's <code>-YY-MM-DD format, today's date, the exact lines sent) as the business's current outstanding requisition, awaiting the delivery check-off. Any not-received lines from earlier closed requisitions that this requisition resubmits are marked superseded, and catalogue draft extras folded into the lines are cleared. Refused while another requisition is still outstanding. Approver separation (audit #15): refused until an approver is recorded on the business, and refused if the approver is the same name as the preparer; the preparer / approver names and their recorded dates are snapshotted onto the requisition at send time.",
+      "Marks a requisition as sent to the Quartermaster Section: records it (auto-generated Req. No. in the form's Fire Station-YY-MM-DD format, today's date, the exact lines sent) as the business's current outstanding requisition, awaiting the delivery check-off. Any not-received lines from earlier closed requisitions that this requisition resubmits are marked superseded, and catalogue draft extras folded into the lines are cleared. Refused while another requisition is still outstanding. Approver separation (audit #15): refused until an approver (District Chief) is recorded on the business, and refused if the approver is the same name as the Duty Officer who prepared it; the preparer / approver names and their recorded dates are snapshotted onto the requisition at send time.",
     request: z.object({
       businessId: bitBusinessIdRequest,
       lines: z
@@ -12400,19 +26952,19 @@ export const Actions = {
           ok: false,
           reqNo: null,
           error:
-            "An approver is required before sending — record the approver's name first.",
+            "An approver is required before sending — record the District Chief's name as the approver first.",
         };
       }
       if (
-        biz.preparerName?.trim() &&
+        biz.dutyOfficerName?.trim() &&
         biz.approverName.trim().toLowerCase() ===
-          biz.preparerName.trim().toLowerCase()
+          biz.dutyOfficerName.trim().toLowerCase()
       ) {
         return {
           ok: false,
           reqNo: null,
           error:
-            "The approver must be different from the preparer.",
+            "The approver must be different from the D.O. who prepared the requisition.",
         };
       }
       const existing = await db
@@ -12442,8 +26994,8 @@ export const Actions = {
           status: "outstanding",
           // Prepared by → Approved by → Sent, snapshotted from
           // the header fields so the state stays on file.
-          preparedBy: biz.preparerName,
-          preparedAt: biz.preparerRecordedAt,
+          preparedBy: biz.dutyOfficerName,
+          preparedAt: biz.dutyOfficerRecordedAt,
           approvedBy: biz.approverName,
           approvedAt: biz.approverRecordedAt,
           sentAt: now,
@@ -12497,6 +27049,27 @@ export const Actions = {
       await db
         .delete(schema.bitRequisitionDraftExtras)
         .where(eq(schema.bitRequisitionDraftExtras.businessId, biz.id));
+      // Beta 0.24: the order-list amounts this requisition
+      // carried are spent too — clear them so the next check
+      // starts from what the new walk finds.
+      const sentItemIds = [
+        ...new Set(
+          args.lines
+            .map((l) => l.itemId)
+            .filter((id): id is number => id != null),
+        ),
+      ];
+      if (sentItemIds.length > 0) {
+        const clearNeeds: BatchItem<"sqlite">[] = sentItemIds.map(
+          (id) =>
+            db
+              .update(schema.bitItems)
+              .set({ neededQty: 0 })
+              .where(eq(schema.bitItems.id, id)),
+        );
+        const [cFirst, ...cRest] = clearNeeds;
+        if (cFirst) await db.batch([cFirst, ...cRest]);
+      }
       ctx.invalidateQueries();
       return { ok: true, reqNo, error: null };
     },
@@ -12504,17 +27077,51 @@ export const Actions = {
 
   approveBitRequisitionForm: defineAction({
     description:
-      "Approves the filled requisition form from the review pop-up that opens the moment an inventory check finishes (the user's submission flow): the header fields as reviewed in the pop-up (Division, preparer name, approver name) are recorded on the business exactly the way updateBitRequisitionProfile records them (a changed name moves its recorded-at stamp to now), the requisition is recorded as sent under the same guards as sendBitRequisition (an approver is required, the approver cannot be the preparer, and no other requisition may be outstanding; resubmitted source lines are superseded and catalogue draft extras cleared), and the filled requisition-form PDF — built from the reviewed header, lines and typed-initial signatures — is saved on the requisition row (base64, page count, saved-at stamp) so the Requisition tab's Download PDF button serves exactly the approved copy. The form is built before anything is recorded: if a guard fails or the form cannot be built, nothing is recorded and nothing is saved.",
+      "Saves and sends the filled TFS requisition form from the review pop-up that opens the moment an inventory check finishes (the user's submission flow): the header fields as reviewed in the pop-up (Division, D.O. name) are recorded on the business exactly the way updateBitRequisitionProfile records them (a changed name moves its recorded-at stamp to now), the requisition is recorded as sent with no other requisition outstanding (resubmitted source lines are superseded, catalogue draft extras cleared, and the order-list amounts the requisition carried cleared), and the filled REQ form PDF — built from the reviewed header, lines and the D.O.'s typed-initial signature, with the approver (District Chief) name and signature left blank for the District Chief to complete on their end when they receive the form — is saved on the requisition row (base64, page count, saved-at stamp) so the Requisitions tab serves exactly the saved copy from that requisition's form preview. The reviewed fill-out is retained on the requisition too (Division, the typed D.O. initials, the Notes and the typed Filled by initials — the D.O. name rides in preparedBy), and getBitState returns it as the requisition's formFillout so editing that requisition reopens the review pop-up auto-populated with it; a fresh requisition's pop-up still opens blank. The shift (platoon) that ran the check is recorded on the requisition too, so the Requisitions tab files it under that shift's folder. No approver is required for this send-off. The form is built before anything is recorded: if a guard fails or the form cannot be built, nothing is recorded and nothing is saved. When the pop-up is finishing the edit of an outstanding requisition (editingRequisitionId), that requisition itself is updated and re-sent instead — same row, same number, its lines replaced by the edited set and its saved form rebuilt — and the already-outstanding guard blocks only a different outstanding requisition.",
     request: z.object({
       businessId: bitBusinessIdRequest,
       // The header exactly as reviewed in the pop-up.
       division: z.string().max(120).nullable(),
-      preparerName: z.string().max(200).nullable(),
+      dutyOfficerName: z.string().max(200).nullable(),
       approverName: z.string().max(200).nullable(),
+      // The shift (platoon) that ran the check — the Checks
+      // tab's Shift selector letter — recorded on the
+      // requisition so the Requisitions tab files it under
+      // that shift's folder. Optional: older clients don't
+      // send it, and their requisitions record no shift.
+      shift: z.string().max(8).nullable().optional(),
+      // The requisition being edited, when the pop-up is
+      // finishing an edit of an outstanding requisition (the
+      // Checks day was entered through that requisition's Edit
+      // button): that requisition is updated and re-sent, not
+      // blocked by the already-outstanding guard as a
+      // duplicate of itself. Optional: a fresh check's send
+      // doesn't send it.
+      editingRequisitionId: z
+        .number()
+        .int()
+        .positive()
+        .nullable()
+        .optional(),
       // Cursive renderings of the typed initials (transparent
       // PNG, base64) for the two signature boxes.
-      preparerSignaturePng: z.string().max(500_000).nullable(),
+      doSignaturePng: z.string().max(500_000).nullable(),
       approverSignaturePng: z.string().max(500_000).nullable(),
+      // The form's bottom section (Derek, 2026-11-19): the
+      // optional Notes text for the form's Notes field, and the
+      // cursive rendering of the filler's typed initials for
+      // the "Filled by" box. Optional: older clients don't
+      // send them, and their forms keep those boxes blank.
+      notes: z.string().max(500).nullable().optional(),
+      filledBySignaturePng: z.string().max(500_000).nullable().optional(),
+      // The typed initials themselves (Derek, 2026-11-19),
+      // retained on the requisition with the rest of the
+      // fill-out (Division, Notes) so an edit of this
+      // requisition reopens the review stage auto-populated.
+      // Optional: older clients don't send them, and their
+      // requisitions retain no initials.
+      doInitials: z.string().max(20).nullable().optional(),
+      filledByInitials: z.string().max(20).nullable().optional(),
       lines: z
         .array(
           z.object({
@@ -12560,36 +27167,53 @@ export const Actions = {
         };
       }
       const division = args.division?.trim() ? args.division.trim() : null;
-      const preparerName = args.preparerName?.trim()
-        ? args.preparerName.trim()
+      const dutyOfficerName = args.dutyOfficerName?.trim()
+        ? args.dutyOfficerName.trim()
         : null;
-      const approverName = args.approverName?.trim()
-        ? args.approverName.trim()
+      // The fill-out retained on the requisition with its
+      // saved form (Derek, 2026-11-19), so an edit reopens
+      // the review stage auto-populated: the typed initials
+      // and the Notes, exactly as reviewed (the Division
+      // rides in `division` below and the D.O. name in
+      // preparedBy).
+      const formDoInitials = args.doInitials?.trim()
+        ? args.doInitials.trim()
         : null;
-      // Approver separation (audit #15), same as everywhere: the
-      // approver is required and can never be the preparer.
-      if (
-        approverName &&
-        preparerName &&
-        approverName.toLowerCase() === preparerName.toLowerCase()
-      ) {
-        return {
-          ok: false,
-          reqNo: null,
-          pageCount: 0,
-          error:
-            "The approver must be different from the preparer — the same name can't be recorded as both.",
-        };
-      }
-      if (!approverName) {
-        return {
-          ok: false,
-          reqNo: null,
-          pageCount: 0,
-          error:
-            "An approver is required before the form can be approved — record the approver's name first.",
-        };
-      }
+      const formFilledByInitials = args.filledByInitials?.trim()
+        ? args.filledByInitials.trim()
+        : null;
+      const formNotes = args.notes?.trim() ? args.notes.trim() : null;
+      // No approver on this send-off (Derek's direction): the
+      // District Chief completes the approver section on their
+      // end when they receive the form, so the approver name and
+      // signature are always left blank here — any value a stale
+      // client still sends is ignored, and no approver is
+      // required to save and send.
+      const approverName: string | null = null;
+      // The edit case (Derek, 2026-11-19): when the pop-up is
+      // finishing the edit of an outstanding requisition, that
+      // requisition is the one being sent — it is updated and
+      // re-sent below, never blocked as a duplicate of itself.
+      // Only a DIFFERENT outstanding requisition blocks.
+      const editingRow =
+        args.editingRequisitionId != null
+          ? ((await db
+              .select()
+              .from(schema.bitRequisitions)
+              .where(
+                and(
+                  eq(
+                    schema.bitRequisitions.id,
+                    args.editingRequisitionId,
+                  ),
+                  eq(schema.bitRequisitions.businessId, biz.id),
+                ),
+              ))[0] ?? null)
+          : null;
+      const editingReq =
+        editingRow && editingRow.status === "outstanding"
+          ? editingRow
+          : null;
       const existing = await db
         .select()
         .from(schema.bitRequisitions)
@@ -12599,35 +27223,34 @@ export const Actions = {
             eq(schema.bitRequisitions.status, "outstanding"),
           ),
         );
-      if (existing.length > 0) {
+      if (existing.some((r) => r.id !== editingReq?.id)) {
         return {
           ok: false,
           reqNo: null,
           pageCount: 0,
           error:
-            "A requisition is already outstanding — check off its delivery before approving another.",
+            "A requisition is already outstanding — check off its delivery before sending another.",
         };
       }
       const now = new Date();
-      const reqNo = bitReqNo(biz, now);
-      const dateLong = new Intl.DateTimeFormat("en-CA", {
-        timeZone: "America/Toronto",
-        year: "numeric",
-        month: "long",
-        day: "numeric",
-      }).format(now);
+      // A re-send keeps the requisition's own number; only a
+      // fresh send takes a new one.
+      const reqNo = editingReq ? editingReq.reqNo : bitReqNo(biz, now);
+      const dateLong = reqFormDate(now);
       // Build the exact form the reviewer saw BEFORE recording
-      // anything: a form that can't be built approves nothing.
+      // anything: a form that can't be built saves nothing.
       let built: { base64: string; pageCount: number };
       try {
         built = await buildReqFormPdf({
           division: division ?? "",
-          businessName: biz.name,
+          station: bitStationNo(biz),
           date: dateLong,
-          preparerName: preparerName ?? "",
+          doName: dutyOfficerName ?? "",
           approverName: approverName ?? "",
-          preparerSignaturePng: args.preparerSignaturePng,
-          approverSignaturePng: args.approverSignaturePng,
+          doSignaturePng: args.doSignaturePng,
+          approverSignaturePng: null,
+          notes: args.notes ?? "",
+          filledBySignaturePng: args.filledBySignaturePng ?? null,
           lines: args.lines.map((l) => ({
             name: l.name.trim(),
             materialNo: l.materialNo?.trim() ? l.materialNo.trim() : null,
@@ -12643,54 +27266,104 @@ export const Actions = {
           error: "The filled form couldn't be built. Try again.",
         };
       }
-      // Record the reviewed header on the business profile, with
-      // the same recorded-at stamp movement as
-      // updateBitRequisitionProfile; the requisition snapshots
-      // the same stamps as its Prepared / Approved record.
+      // Record the reviewed header (Division / D.O. only) on the
+      // business profile, with the same recorded-at stamp
+      // movement as updateBitRequisitionProfile. The business's
+      // stored approver is left untouched — it is not part of
+      // this send-off — and the requisition carries no approver:
+      // approvedBy / approvedAt stay null for the District Chief
+      // to complete on their end.
       const preparedAt =
-        preparerName === biz.preparerName
-          ? biz.preparerRecordedAt
-          : preparerName
+        dutyOfficerName === biz.dutyOfficerName
+          ? biz.dutyOfficerRecordedAt
+          : dutyOfficerName
             ? now
             : null;
-      const approvedAt =
-        approverName === biz.approverName
-          ? biz.approverRecordedAt
-          : now;
       await db
         .update(schema.bitBusiness)
         .set({
           division,
-          preparerName,
-          approverName,
-          preparerRecordedAt: preparedAt,
-          approverRecordedAt: approvedAt,
+          dutyOfficerName,
+          // Remember the D.O. name this send-off used (and keep
+          // every name used before it) for the fields' dropdown.
+          dutyOfficerNamesJson: bitDutyOfficerNamesJson(
+            biz,
+            dutyOfficerName,
+          ),
+          dutyOfficerRecordedAt: preparedAt,
           updatedAt: now,
         })
         .where(eq(schema.bitBusiness.id, biz.id));
-      const inserted = await db
-        .insert(schema.bitRequisitions)
-        .values({
-          businessId: biz.id,
-          reqNo,
-          status: "outstanding",
-          preparedBy: preparerName,
-          preparedAt,
-          approvedBy: approverName,
-          approvedAt,
-          sentAt: now,
-          // The approved form itself, saved on the requisition.
-          formPdfBase64: built.base64,
-          formPageCount: built.pageCount,
-          formSavedAt: now,
-        })
-        .returning({ id: schema.bitRequisitions.id });
-      const req = inserted[0];
-      if (!req)
-        throw new Error("approveBitRequisitionForm: insert returned no rows");
+      let reqId: number;
+      if (editingReq) {
+        // Re-send of the requisition being edited: the same
+        // row keeps its number and its outstanding status,
+        // with the reviewed header, the check's shift and the
+        // rebuilt form; its old lines are replaced by the
+        // edited set inserted below.
+        await db
+          .update(schema.bitRequisitions)
+          .set({
+            shift: args.shift?.trim() ? args.shift.trim() : null,
+            preparedBy: dutyOfficerName,
+            preparedAt,
+            approvedBy: approverName,
+            approvedAt: null,
+            sentAt: now,
+            // The saved form itself, saved on the requisition.
+            formPdfBase64: built.base64,
+            formPageCount: built.pageCount,
+            formSavedAt: now,
+            // The reviewed fill-out, retained with the form.
+            formDivision: division,
+            formDoInitials,
+            formNotes,
+            formFilledByInitials,
+          })
+          .where(eq(schema.bitRequisitions.id, editingReq.id));
+        await db
+          .delete(schema.bitRequisitionLines)
+          .where(
+            eq(schema.bitRequisitionLines.requisitionId, editingReq.id),
+          );
+        reqId = editingReq.id;
+      } else {
+        const inserted = await db
+          .insert(schema.bitRequisitions)
+          .values({
+            businessId: biz.id,
+            reqNo,
+            status: "outstanding",
+            // The shift that ran the check, filed with the
+            // requisition for its shift folder in the
+            // Requisitions tab.
+            shift: args.shift?.trim() ? args.shift.trim() : null,
+            preparedBy: dutyOfficerName,
+            preparedAt,
+            approvedBy: approverName,
+            approvedAt: null,
+            sentAt: now,
+            // The saved form itself, saved on the requisition.
+            formPdfBase64: built.base64,
+            formPageCount: built.pageCount,
+            formSavedAt: now,
+            // The reviewed fill-out, retained with the form.
+            formDivision: division,
+            formDoInitials,
+            formNotes,
+            formFilledByInitials,
+          })
+          .returning({ id: schema.bitRequisitions.id });
+        const req = inserted[0];
+        if (!req)
+          throw new Error(
+            "approveBitRequisitionForm: insert returned no rows",
+          );
+        reqId = req.id;
+      }
       const statements: BatchItem<"sqlite">[] = args.lines.map((l) =>
         db.insert(schema.bitRequisitionLines).values({
-          requisitionId: req.id,
+          requisitionId: reqId,
           businessId: biz.id,
           itemId: l.itemId,
           name: l.name.trim(),
@@ -12708,7 +27381,7 @@ export const Actions = {
       const newLines = await db
         .select()
         .from(schema.bitRequisitionLines)
-        .where(eq(schema.bitRequisitionLines.requisitionId, req.id))
+        .where(eq(schema.bitRequisitionLines.requisitionId, reqId))
         .orderBy(asc(schema.bitRequisitionLines.id));
       const supersede: BatchItem<"sqlite">[] = [];
       args.lines.forEach((l, i) => {
@@ -12734,6 +27407,27 @@ export const Actions = {
       await db
         .delete(schema.bitRequisitionDraftExtras)
         .where(eq(schema.bitRequisitionDraftExtras.businessId, biz.id));
+      // Beta 0.24: the order-list amounts this requisition
+      // carried are spent too — clear them so the next check
+      // starts from what the new walk finds.
+      const approvedItemIds = [
+        ...new Set(
+          args.lines
+            .map((l) => l.itemId)
+            .filter((id): id is number => id != null),
+        ),
+      ];
+      if (approvedItemIds.length > 0) {
+        const clearNeeds: BatchItem<"sqlite">[] = approvedItemIds.map(
+          (id) =>
+            db
+              .update(schema.bitItems)
+              .set({ neededQty: 0 })
+              .where(eq(schema.bitItems.id, id)),
+        );
+        const [cFirst, ...cRest] = clearNeeds;
+        if (cFirst) await db.batch([cFirst, ...cRest]);
+      }
       ctx.invalidateQueries();
       return { ok: true, reqNo, pageCount: built.pageCount, error: null };
     },
@@ -12741,7 +27435,7 @@ export const Actions = {
 
   getBitSavedRequisitionFormInfo: defineAction({
     description:
-      "Reports the latest approved-and-saved requisition form for a BIT requisition business (saved on its requisition by approveBitRequisitionForm from the post-check review pop-up): the requisition number it belongs to, when it was saved, and its page count — or exists=false when no form has been saved yet. The Requisition tab's Download PDF button reads this to know whether it serves the saved approved form or builds one from the current draft.",
+      "Reports the latest approved-and-saved requisition form for a BIT requisition business (saved on its requisition by approveBitRequisitionForm from the post-check review pop-up): the requisition number it belongs to, when it was saved, and its page count — or exists=false when no form has been saved yet.",
     request: z.object({
       businessId: bitBusinessIdRequest,
     }),
@@ -12790,9 +27484,10 @@ export const Actions = {
 
   downloadBitSavedRequisitionForm: defineAction({
     description:
-      "Returns the latest approved-and-saved requisition form PDF (base64) for a BIT requisition business — the exact copy the reviewer approved in the post-check review pop-up, saved on its requisition by approveBitRequisitionForm. The Requisition tab's Download PDF button downloads this copy when one exists; ok=false when no form has been saved yet.",
+      "Returns an approved-and-saved requisition form PDF (base64) for a BIT requisition business — the copy the reviewer approved in the post-check review pop-up, saved on its requisition by approveBitRequisitionForm. With a requisitionId it returns THAT requisition's saved form (the Requisitions tab opens one per listed requisition); without one, the latest saved form. The two date spots on the served copy are refreshed on the way out (refreshSavedReqFormDates): a form saved before the form's bottom date spot and current bracketed date format were finished shows those dates in their current state, while everything else on the saved form — lines, signatures, notes — is served exactly as saved; the stored copy is not modified. ok=false when the requisition has no saved form.",
     request: z.object({
       businessId: bitBusinessIdRequest,
+      requisitionId: z.number().int().positive().optional(),
     }),
     response: bitRequisitionFormPdfResponse,
     handler: async (
@@ -12817,6 +27512,9 @@ export const Actions = {
           and(
             eq(schema.bitRequisitions.businessId, biz.id),
             isNotNull(schema.bitRequisitions.formPdfBase64),
+            ...(args.requisitionId != null
+              ? [eq(schema.bitRequisitions.id, args.requisitionId)]
+              : []),
           ),
         )
         .orderBy(desc(schema.bitRequisitions.id));
@@ -12827,22 +27525,359 @@ export const Actions = {
           filename: null,
           pdfBase64: null,
           pageCount: 0,
-          error: "No approved form has been saved yet.",
+          error:
+            args.requisitionId != null
+              ? "That requisition has no saved form."
+              : "No approved form has been saved yet.",
         };
       }
       return {
         ok: true,
         filename: `Requisition ${row.reqNo}.pdf`,
-        pdfBase64: row.formPdfBase64,
+        pdfBase64: await refreshSavedReqFormDates(
+          row.formPdfBase64,
+          reqFormDate(row.sentAt),
+        ),
         pageCount: row.formPageCount ?? 1,
         error: null,
       };
     },
   }),
 
+  deleteBitRequisition: defineAction({
+    description:
+      "Deletes one sent requisition outright — the requisition record, its lines, and the filled form saved on the record — from a business's requisitions list, whether it is the outstanding requisition or a closed one in the history (the Requisitions list's swipe-to-delete). Not-received lines it carried stop resurfacing as resubmissions, and because the Inventory Checks calendar's Done marks derive from the sent requisitions on file, its day loses the Done mark when no other requisition was sent that day. Stock already applied by its check-offs is not rolled back. Refused when the requisition belongs to another business.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      requisitionId: z.number().int().positive(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) return { ok: false, error: "That business is gone." };
+      const rows = await db
+        .select()
+        .from(schema.bitRequisitions)
+        .where(
+          and(
+            eq(schema.bitRequisitions.id, args.requisitionId),
+            eq(schema.bitRequisitions.businessId, biz.id),
+          ),
+        );
+      const req = rows[0];
+      if (!req) {
+        return { ok: false, error: "That requisition wasn't found." };
+      }
+      await db
+        .delete(schema.bitRequisitionLines)
+        .where(eq(schema.bitRequisitionLines.requisitionId, req.id));
+      await db
+        .delete(schema.bitRequisitions)
+        .where(eq(schema.bitRequisitions.id, req.id));
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
+  setBitRequisitionShift: defineAction({
+    description:
+      "Records which shift (platoon, A–D) saved a sent requisition, from the Requisitions tab: requisitions sent before shifts were recorded sit in the tab's 'No shift recorded' folder, and picking a shift beside the saved form's file name in the requisition's panel files the requisition under that shift's folder instead (picking a different shift later moves it again). Nothing else about the requisition changes. Refused when the requisition belongs to another business.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      requisitionId: z.number().int().positive(),
+      shift: z.enum(["A", "B", "C", "D"]),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) return { ok: false, error: "That business is gone." };
+      const rows = await db
+        .select()
+        .from(schema.bitRequisitions)
+        .where(
+          and(
+            eq(schema.bitRequisitions.id, args.requisitionId),
+            eq(schema.bitRequisitions.businessId, biz.id),
+          ),
+        );
+      const req = rows[0];
+      if (!req) {
+        return { ok: false, error: "That requisition wasn't found." };
+      }
+      await db
+        .update(schema.bitRequisitions)
+        .set({ shift: args.shift })
+        .where(eq(schema.bitRequisitions.id, req.id));
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
+  updateBitRequisitionLines: defineAction({
+    description:
+      "Edits the counts on a SAVED requisition in place (the Requisitions tab's Edit counts, Derek's request — for when something was forgotten or a count was wrong after the requisition was sent): the outstanding requisition keeps its number, its sent date and its shift; its pending lines take the edited quantities, pending lines left out of the payload come off, and new lines in the payload are added as pending lines. Lines already checked off on the delivery (received / not received) are locked: the payload must carry them at their recorded counts or the edit is refused, because their check-offs already moved stock. When the requisition carries a saved filled form, the form is rebuilt from the edited lines with the requisition's retained fill-out (Division, D.O. name, Notes, and the typed-initial signatures re-rendered by the client and sent with the edit) and the original sent date, and saved back on the requisition — built before anything is written, so a form that cannot be built changes nothing. A pending line taken off frees any not-received source line it had superseded, so that item resurfaces on the next requisition build as the SOG intends. Closed requisitions are refused: their counts are a completed record. Nothing else moves — no order-list amounts, no draft, no new requisition.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      requisitionId: z.number().int().positive(),
+      // Cursive renderings of the requisition's retained typed
+      // initials, re-rendered by the client from the fill-out
+      // retained on the requisition (the same renderings the
+      // review pop-up sends when it saves a form), so the
+      // rebuilt saved form keeps its signature boxes. Null when
+      // no initials were typed (or no form is saved).
+      doSignaturePng: z.string().max(500_000).nullable(),
+      filledBySignaturePng: z.string().max(500_000).nullable(),
+      // The requisition's full line set as edited: every line
+      // that stays (checked-off lines included, at their
+      // recorded counts), with lineId naming the saved line;
+      // lineId null is a line this edit adds.
+      lines: z
+        .array(
+          z.object({
+            lineId: z.number().int().positive().nullable(),
+            itemId: z.number().int().positive().nullable(),
+            name: z.string().min(1).max(200),
+            materialNo: z.string().max(80).nullable(),
+            qty: z.number().int().min(1).max(100000),
+            unit: z.string().min(1).max(60),
+            category: z.string().min(1).max(120),
+          }),
+        )
+        .max(200),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz || biz.usesRequisition !== 1) {
+        return {
+          ok: false,
+          error: "This business does not use requisitions.",
+        };
+      }
+      const reqRows = await db
+        .select()
+        .from(schema.bitRequisitions)
+        .where(
+          and(
+            eq(schema.bitRequisitions.id, args.requisitionId),
+            eq(schema.bitRequisitions.businessId, biz.id),
+          ),
+        );
+      const req = reqRows[0];
+      if (!req) {
+        return { ok: false, error: "That requisition wasn't found." };
+      }
+      if (req.status !== "outstanding") {
+        return {
+          ok: false,
+          error:
+            "That requisition is closed — its counts are on file as a completed record. Only the outstanding requisition can be edited.",
+        };
+      }
+      const existing = await db
+        .select()
+        .from(schema.bitRequisitionLines)
+        .where(eq(schema.bitRequisitionLines.requisitionId, req.id))
+        .orderBy(asc(schema.bitRequisitionLines.id));
+      const existingById = new Map(existing.map((l) => [l.id, l]));
+      const payloadByLineId = new Map<
+        number,
+        (typeof args.lines)[number]
+      >();
+      for (const p of args.lines) {
+        if (p.lineId == null) continue;
+        if (!existingById.has(p.lineId)) {
+          return {
+            ok: false,
+            error:
+              "One of the lines being saved isn't on this requisition any more. Reopen the requisition and try again.",
+          };
+        }
+        if (payloadByLineId.has(p.lineId)) {
+          return {
+            ok: false,
+            error: "A line was listed twice. Reopen the requisition and try again.",
+          };
+        }
+        payloadByLineId.set(p.lineId, p);
+      }
+      // Checked-off lines are locked: each must ride in the
+      // payload at its recorded count, unchanged.
+      for (const l of existing) {
+        if (l.status === "pending") continue;
+        const p = payloadByLineId.get(l.id);
+        if (!p) {
+          return {
+            ok: false,
+            error: `"${l.name}" has already been checked off, so it can't be taken off this requisition.`,
+          };
+        }
+        if (p.qty !== l.qtyOrdered) {
+          return {
+            ok: false,
+            error: `"${l.name}" has already been checked off, so its count can't be changed.`,
+          };
+        }
+      }
+      // The final line set, in the saved order: kept lines in
+      // their existing order at their edited counts, then the
+      // lines this edit adds, in payload order.
+      const finalLines: {
+        name: string;
+        materialNo: string | null;
+        qty: number;
+        unit: string;
+      }[] = [];
+      for (const l of existing) {
+        const p = payloadByLineId.get(l.id);
+        if (!p) continue;
+        finalLines.push({
+          name: l.name,
+          materialNo: l.materialNo,
+          qty: p.qty,
+          unit: l.unit,
+        });
+      }
+      for (const p of args.lines) {
+        if (p.lineId != null) continue;
+        finalLines.push({
+          name: p.name.trim(),
+          materialNo: p.materialNo?.trim() ? p.materialNo.trim() : null,
+          qty: p.qty,
+          unit: p.unit.trim() || "units",
+        });
+      }
+      if (finalLines.length === 0) {
+        return {
+          ok: false,
+          error:
+            "A requisition needs at least one item — add an item before saving, or delete the requisition instead.",
+        };
+      }
+      // Rebuild the saved form from the edited lines BEFORE
+      // writing anything, exactly as the send flow builds
+      // before it records: the header and fill-out are the
+      // requisition's own retained ones and the date stays the
+      // requisition's sent date — this is the same requisition,
+      // corrected, not a new send.
+      let built: { base64: string; pageCount: number } | null = null;
+      if (req.formPdfBase64) {
+        try {
+          built = await buildReqFormPdf({
+            division: req.formDivision ?? biz.division ?? "",
+            station: bitStationNo(biz),
+            date: reqFormDate(req.sentAt),
+            doName: req.preparedBy ?? "",
+            approverName: "",
+            doSignaturePng: args.doSignaturePng,
+            approverSignaturePng: null,
+            notes: req.formNotes ?? "",
+            filledBySignaturePng: args.filledBySignaturePng,
+            lines: finalLines,
+          });
+        } catch {
+          return {
+            ok: false,
+            error:
+              "The saved form couldn't be rebuilt with the new counts, so nothing was changed. Try again.",
+          };
+        }
+      }
+      const statements: BatchItem<"sqlite">[] = [];
+      // Pending lines left out of the payload come off: first
+      // free any not-received source line they superseded (so
+      // it resurfaces on the next build), then delete.
+      for (const l of existing) {
+        if (l.status !== "pending") continue;
+        if (payloadByLineId.has(l.id)) continue;
+        statements.push(
+          db
+            .update(schema.bitRequisitionLines)
+            .set({ supersededBy: null })
+            .where(eq(schema.bitRequisitionLines.supersededBy, l.id)),
+        );
+        statements.push(
+          db
+            .delete(schema.bitRequisitionLines)
+            .where(eq(schema.bitRequisitionLines.id, l.id)),
+        );
+      }
+      // Kept lines whose count changed update in place, so a
+      // line another requisition's line points at as its
+      // superseder keeps pointing at the same row.
+      for (const l of existing) {
+        const p = payloadByLineId.get(l.id);
+        if (p && p.qty !== l.qtyOrdered) {
+          statements.push(
+            db
+              .update(schema.bitRequisitionLines)
+              .set({ qtyOrdered: p.qty })
+              .where(eq(schema.bitRequisitionLines.id, l.id)),
+          );
+        }
+      }
+      // Lines this edit adds go on as pending lines.
+      for (const p of args.lines) {
+        if (p.lineId != null) continue;
+        statements.push(
+          db.insert(schema.bitRequisitionLines).values({
+            requisitionId: req.id,
+            businessId: biz.id,
+            itemId: p.itemId,
+            name: p.name.trim(),
+            materialNo: p.materialNo?.trim()
+              ? p.materialNo.trim()
+              : null,
+            qtyOrdered: p.qty,
+            unit: p.unit.trim() || "units",
+            category: p.category.trim() || "Other",
+            status: "pending",
+          }),
+        );
+      }
+      if (built) {
+        statements.push(
+          db
+            .update(schema.bitRequisitions)
+            .set({
+              formPdfBase64: built.base64,
+              formPageCount: built.pageCount,
+              formSavedAt: new Date(),
+            })
+            .where(eq(schema.bitRequisitions.id, req.id)),
+        );
+      }
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
   checkOffBitRequisitionLine: defineAction({
     description:
-      "The delivery check-off on one line of the outstanding requisition: 'received' applies the received quantity (default the ordered quantity) to the tracked item's stock; 'not_received' remarks the line — it is never back-ordered and will resurface badged 'Resubmitted' on the next requisition build. When every line is checked off, the requisition closes and stays on file in the requisition history.",
+      "The SOG delivery check-off on one line of the outstanding requisition: 'received' applies the received quantity (default the ordered quantity) to the tracked item's stock; 'not_received' remarks the line — it is never back-ordered and will resurface badged 'Resubmitted' on the next requisition build. When every line is checked off, the requisition closes and stays on file in the requisition history.",
     request: z.object({
       lineId: z.number().int().positive(),
       outcome: z.enum(["received", "not_received"]),
@@ -12988,10 +28023,7 @@ export const Actions = {
 
   completeBitSetup: defineAction({
     description:
-      "Finishes the BIT Business setup wizard by creating a BRAND-NEW business: stores the new business's profile (type, custom type for 'Other', name, the chosen categories — the only organizing concept — freezers, category colours) and seeds its inventory with the supplied starter-pack items already merged with any manifest lines confirmed in the wizard. Only the categories the user actually picked are stored, and only items in those categories are seeded — a completed setup stores exactly the picked set, nothing more. Setup is add-only (Alpha 0.88): it ALWAYS inserts a new business and returns its id; it never updates, replaces, or deletes an existing business's profile or inventory, and it never touches any household (HIT) data. Pass
-      usesRequisition true when the business orders by requisition —
-      the wizard's Review step asks — and the business gets the
-      Requisition tab instead of the Order Email tab.",
+      "Finishes the BIT Business setup wizard by creating a BRAND-NEW business: stores the new business's profile (type, custom type for 'Other', name, the chosen categories — the only organizing concept — freezers, category colours) and seeds its inventory with the supplied starter-pack items already merged with any manifest lines confirmed in the wizard. Only the categories the user actually picked are stored, and only items in those categories are seeded — a completed setup stores exactly the picked set, nothing more. Setup is add-only (Alpha 0.88): it ALWAYS inserts a new business and returns its id; it never updates, replaces, or deletes an existing business's profile or inventory, and it never touches any household (HIT) data.",
     request: z.object({
       businessType: z.string().min(1).max(80),
       customType: z.string().max(120).nullable(),
@@ -13000,10 +28032,11 @@ export const Actions = {
       // one of the eight bands or a custom Other entry; null when
       // the step was skipped.
       teamSize: z.string().max(60).nullable().default(null),
-      // Whether this business orders by requisition (the wizard's
-      // Review step asks): true gives it the Requisition tab with
-      // the preparer / approver flow instead of the Order Email tab.
-      usesRequisition: z.boolean().default(false),
+      // Shift rotation from the wizard's rotation step (Derek,
+      // 2026-11-19): the anchor date and repeating shift pattern;
+      // null when the step was skipped. Editable later in the
+      // business's Settings Specifics.
+      shiftRotation: bitShiftRotationShape.nullable().default(null),
       categories: z.array(z.string().min(1).max(120)).max(24),
       freezers: z.array(z.string().min(1).max(80)).max(12),
       colors: z.record(z.string(), z.string()),
@@ -13020,6 +28053,12 @@ export const Actions = {
             supplier: z.string().max(200).nullable(),
             sku: z.string().max(80).nullable(),
             tags: z.array(z.string().max(60)).max(8),
+            // Manifest model (Beta 0.16): starter-pack items are
+            // on the new business's active list (the default);
+            // items that came only from a manifest confirmed in
+            // the wizard arrive with onList false — they join the
+            // business's searchable manifest instead.
+            onList: z.boolean().default(true),
           }),
         )
         .max(400),
@@ -13064,6 +28103,9 @@ export const Actions = {
         customType: args.customType,
         name: args.name,
         teamSize: args.teamSize?.trim() ? args.teamSize.trim() : null,
+        shiftRotationJson: args.shiftRotation
+          ? JSON.stringify(args.shiftRotation)
+          : null,
         // Categories are the only organizing concept; the
         // legacy zone list and organizing-axis columns are kept
         // in step with the categories so stored data stays
@@ -13076,7 +28118,6 @@ export const Actions = {
           isBitFoodAndBeverageType(args.businessType) ? args.freezers : [],
         ),
         colorsJson: JSON.stringify(args.colors),
-        usesRequisition: args.usesRequisition ? 1 : 0,
         updatedAt: new Date(),
       };
       const insertedBiz = await db
@@ -13101,6 +28142,7 @@ export const Actions = {
             supplier: it.supplier,
             sku: it.sku,
             tagsJson: JSON.stringify(it.tags),
+            onList: it.onList ? 1 : 0,
             sortOrder: i,
           }),
         );
@@ -13189,15 +28231,22 @@ export const Actions = {
 
   setBitItemCount: defineAction({
     description:
-      "Sets one BIT inventory item's on-hand count directly (the Inventory tab's − / + steppers). Rounds write counts back through finishBitRound instead. The value is rounded the way the item's business counts: whole numbers normally, tenths for a fractional-counting (Bar / Pub profile) business, so a stepper tap on a 0.7 bottle lands on 1.7 or stays exact rather than being rejected.",
+      "Sets one BIT inventory item's on-hand count directly (the Inventory tab's − / + steppers). Rounds write counts back through finishBitRound instead. The value is rounded the way the item's business counts: whole numbers normally, tenths for a fractional-counting (Bar / Pub profile) business, so a stepper tap on a 0.7 bottle lands on 1.7 or stays exact rather than being rejected. The stock event it logs folds consecutive edits at the same item's counter within 15 minutes into one Recent changes entry (one action per counter), removing the entry if the burst nets to no change. viaVoice marks the change as a confirmed voice update (the Inventory tab search's voice-update proposal, applied only after the user tapped Confirm): its event is written with source 'voice_count' instead of 'manual_count', folds only with other voice entries, and Recent changes labels it 'Voice entry' where manual ones read 'Manual entry'.",
     request: z.object({
       itemId: z.number().int().positive(),
       onHand: z.number().min(0).max(100000),
+      viaVoice: z.boolean().optional(),
+      clientOpId: clientOpIdField,
     }),
     response: z.object({ ok: z.literal(true) }),
-    handler: async (ctx, args): Promise<{ ok: true }> => {
-      const db = ctx.db<typeof schema>();
-      const itemRows = await db
+    handler: async (ctx, args): Promise<{ ok: true }> =>
+      await withClientOp(
+        ctx,
+        "setBitItemCount",
+        args.clientOpId,
+        async (): Promise<{ ok: true }> => {
+          const db = ctx.db<typeof schema>();
+          const itemRows = await db
         .select()
         .from(schema.bitItems)
         .where(eq(schema.bitItems.id, args.itemId));
@@ -13219,18 +28268,63 @@ export const Actions = {
       // current count).
       if (item && newOnHand !== item.onHand) {
         const { role } = await loadAccountSettings(ctx);
-        await db.insert(schema.bitStockEvents).values({
-          businessId: item.businessId,
-          itemId: item.id,
-          itemName: item.name,
-          delta: newOnHand - item.onHand,
-          source: "manual_count",
-          actor: role,
-        });
+        const delta = newOnHand - item.onHand;
+        const eventSource = args.viaVoice
+          ? ("voice_count" as const)
+          : ("manual_count" as const);
+        // One action per counter (Derek's request): consecutive
+        // edits at the SAME item's counter in one short burst —
+        // the steppers tapped several times in one go, or a
+        // typed count right after a tap — fold into the latest
+        // Recent changes entry instead of adding a row per tap,
+        // so putting the counter to four reads as one "+4"
+        // count. A burst that nets to no change removes its
+        // entry again. An edit to a different item, a different
+        // actor, an undone entry, or a gap over 15 minutes
+        // starts a new entry. Trends' usage math sums deltas,
+        // so folding changes no totals, and Undo reverses the
+        // folded entry as the single action it now is.
+        const MERGE_WINDOW_MS = 15 * 60 * 1000;
+        const latestRows = await db
+          .select()
+          .from(schema.bitStockEvents)
+          .where(eq(schema.bitStockEvents.businessId, item.businessId))
+          .orderBy(desc(schema.bitStockEvents.id))
+          .limit(1);
+        const latest = latestRows[0];
+        const mergeable =
+          latest != null &&
+          latest.source === eventSource &&
+          latest.itemId === item.id &&
+          latest.undone === 0 &&
+          (latest.actor ?? "primary") === role &&
+          Date.now() - latest.createdAt.getTime() <= MERGE_WINDOW_MS;
+        if (mergeable) {
+          const mergedDelta = latest.delta + delta;
+          if (mergedDelta === 0) {
+            await db
+              .delete(schema.bitStockEvents)
+              .where(eq(schema.bitStockEvents.id, latest.id));
+          } else {
+            await db
+              .update(schema.bitStockEvents)
+              .set({ delta: mergedDelta, createdAt: new Date() })
+              .where(eq(schema.bitStockEvents.id, latest.id));
+          }
+        } else {
+          await db.insert(schema.bitStockEvents).values({
+            businessId: item.businessId,
+            itemId: item.id,
+            itemName: item.name,
+            delta,
+            source: eventSource,
+            actor: role,
+          });
+        }
       }
       ctx.invalidateQueries();
       return { ok: true as const };
-    },
+        }),
   }),
 
   undoBitStockEvent: defineAction({
@@ -13261,6 +28355,71 @@ export const Actions = {
         .where(eq(schema.bitItems.id, args.itemId));
       ctx.invalidateQueries();
       return { ok: true as const };
+    },
+  }),
+
+  updateBitItem: defineAction({
+    description:
+      "Edits the contents of one existing BIT inventory item (the Edit button on its inventory rows and in the search dropdowns): name, category (the item's zone moves with it, as when the item was added), unit, SKU / Material #, supplier, pack size and par. Item names stay unique per business — renaming onto another item's name is refused. The on-hand count is not changed here (it has its own steppers and checks).",
+    request: z.object({
+      itemId: z.number().int().positive(),
+      name: z.string().trim().min(1).max(120),
+      category: z.string().trim().min(1).max(80),
+      unit: z.string().trim().min(1).max(40),
+      sku: z.string().trim().max(60).nullable().default(null),
+      supplier: z.string().trim().max(120).nullable().default(null),
+      packSize: z.number().int().min(1).max(9999),
+      par: z.number().int().min(0).max(100000),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const itemRows = await db
+        .select()
+        .from(schema.bitItems)
+        .where(eq(schema.bitItems.id, args.itemId));
+      const item = itemRows[0];
+      if (!item) {
+        return { ok: false, error: "That item isn't in the inventory." };
+      }
+      const nameKey = args.name.trim().toLowerCase();
+      const siblings = await db
+        .select()
+        .from(schema.bitItems)
+        .where(eq(schema.bitItems.businessId, item.businessId));
+      const clash = siblings.some(
+        (s) =>
+          s.id !== item.id && s.name.trim().toLowerCase() === nameKey,
+      );
+      if (clash) {
+        return {
+          ok: false,
+          error: `Another item in this inventory is already named “${args.name.trim()}”.`,
+        };
+      }
+      await db
+        .update(schema.bitItems)
+        .set({
+          name: args.name.trim(),
+          category: args.category.trim(),
+          zone: args.category.trim(),
+          unit: args.unit.trim(),
+          sku: args.sku?.trim() ? args.sku.trim() : null,
+          supplier: args.supplier?.trim()
+            ? args.supplier.trim()
+            : null,
+          packSize: args.packSize,
+          par: args.par,
+        })
+        .where(eq(schema.bitItems.id, item.id));
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
     },
   }),
 
@@ -13467,7 +28626,7 @@ export const Actions = {
 
   addBitGroup: defineAction({
     description:
-      "Adds one new category to the BIT business from the Inventory tab's Add Category panel: the name is appended to the business's categories, so it appears as a (for now empty) category group in the Inventory tab, as a choice in the Add Item form's category list, and in the Inventory Checks category filter. Category names are unique case-insensitively: a duplicate name is rejected with an error and nothing is saved.",
+      "Adds one new section to the BIT business from the Inventory tab's Add section panel (a section and a category are the same thing in BIT): the name is appended to the business's categories, so it appears as a (for now empty) category group in the Inventory tab, as a choice in the Add Item form's category list, and in the Inventory Checks category filter. Category names are unique case-insensitively: a duplicate name is rejected with an error and nothing is saved.",
     request: z.object({
       businessId: bitBusinessIdRequest,
       name: z.string().min(1).max(120),
@@ -13524,9 +28683,185 @@ export const Actions = {
     },
   }),
 
+  updateBitBusinessSpecifics: defineAction({
+    description:
+      "Changes the specifics a business's setup template put in place, from inside that business's own entry on the BIT Settings Business page (Beta 0.37 — the same nesting as the hall pick inside TFS): the business's display name, its team size, its freezer list, and its shift rotation (the anchor date and repeating shift pattern entered in the setup questionnaire; sending it null clears the rotation). Only the fields sent are changed; a blank name is refused, team size clears when sent blank, and the freezer list is stored only for food & beverage businesses (any other business stores none, matching setup). Nothing else about the business — its type, categories, inventory, POS or cloud connections — is touched.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      name: z.string().min(1).max(120).optional(),
+      teamSize: z.string().max(60).nullable().optional(),
+      freezers: z
+        .array(z.string().min(1).max(80))
+        .max(12)
+        .optional(),
+      shiftRotation: bitShiftRotationShape.nullable().optional(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) {
+        return { ok: false, error: "That business couldn't be found." };
+      }
+      const patch: {
+        name?: string;
+        teamSize?: string | null;
+        freezersJson?: string;
+        shiftRotationJson?: string | null;
+        updatedAt: Date;
+      } = { updatedAt: new Date() };
+      if (args.name !== undefined) {
+        const name = args.name.trim();
+        if (!name) {
+          return {
+            ok: false,
+            error: "The business name can't be blank.",
+          };
+        }
+        patch.name = name;
+      }
+      if (args.teamSize !== undefined) {
+        patch.teamSize = args.teamSize?.trim()
+          ? args.teamSize.trim()
+          : null;
+      }
+      if (args.freezers !== undefined) {
+        // Freezer checks exist only for food & beverage
+        // businesses — the same rule setup and getBitState apply.
+        patch.freezersJson = JSON.stringify(
+          isBitFoodAndBeverageType(biz.businessType)
+            ? [...new Set(args.freezers.map((f) => f.trim()).filter(Boolean))]
+            : [],
+        );
+      }
+      if (args.shiftRotation !== undefined) {
+        patch.shiftRotationJson = args.shiftRotation
+          ? JSON.stringify(args.shiftRotation)
+          : null;
+      }
+      await db
+        .update(schema.bitBusiness)
+        .set(patch)
+        .where(eq(schema.bitBusiness.id, biz.id));
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
+  uploadBitSog: defineAction({
+    description:
+      "Stores a business's uploaded SOG (standard operating guideline) document from its Settings Specifics (Derek, 2026-11-19): the file's bytes are kept in blob storage and its name, type and upload stamp on the business, replacing any SOG already on file. The Inventory Checks calendar's SOG link then opens this document. PDFs, photos (JPEG or PNG) and plain-text files are accepted, up to about 15 MB.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      fileName: z.string().min(1).max(200),
+      mimeType: z.string().min(1).max(100),
+      dataBase64: z.string().min(1).max(24_000_000),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const mime = args.mimeType.trim().toLowerCase();
+      const SUPPORTED = new Set([
+        "application/pdf",
+        "image/jpeg",
+        "image/png",
+        "text/plain",
+      ]);
+      if (!SUPPORTED.has(mime)) {
+        return {
+          ok: false,
+          error:
+            "That kind of file can't be used for an SOG — use a PDF, a photo (JPEG or PNG), or a plain-text file.",
+        };
+      }
+      let bytes: Uint8Array;
+      try {
+        bytes = base64ToBytes(args.dataBase64);
+      } catch {
+        return {
+          ok: false,
+          error: "That file couldn't be read. Try a different file.",
+        };
+      }
+      if (bytes.length === 0) {
+        return { ok: false, error: "That file was empty." };
+      }
+      if (bytes.length > 15 * 1024 * 1024) {
+        return {
+          ok: false,
+          error: "That file is too big — an SOG can be up to about 15 MB.",
+        };
+      }
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) {
+        return { ok: false, error: "That business couldn't be found." };
+      }
+      const key = `bit-sog/${biz.id}`;
+      await ctx.blobs.put(key, bytes, { contentType: mime });
+      await db
+        .update(schema.bitBusiness)
+        .set({
+          sogName: args.fileName.trim() || "SOG",
+          sogMimeType: mime,
+          sogBlobKey: key,
+          sogUploadedAt: new Date(),
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.bitBusiness.id, biz.id));
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
+  removeBitSog: defineAction({
+    description:
+      "Removes a business's uploaded SOG document (Derek, 2026-11-19): clears the file record from the business so the Settings Specifics show no SOG on file and the Inventory Checks calendar's SOG link goes back to the SOG on the Union website. Nothing else about the business changes.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) {
+        return { ok: false, error: "That business couldn't be found." };
+      }
+      await db
+        .update(schema.bitBusiness)
+        .set({
+          sogName: null,
+          sogMimeType: null,
+          sogBlobKey: null,
+          sogUploadedAt: null,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.bitBusiness.id, biz.id));
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
   finishBitRound: defineAction({
     description:
-      "Finishes a BIT inventory check (a round): writes each counted item's count back as its new on-hand (book) count, and records the check — who counted (for a requisition business, the shift letter instead of a name, stored in the same counter field and displayed as 'Shift A'), the category filter, counted-of-total, every variance (counted vs the previous book count), the items left at or below par, and the freezer temperature readings (anything warmer than −18°C flagged as an alert; recorded only for food & beverage businesses). Counts are rounded to tenths for a fractional-counting (Bar / Pub profile) business and to whole numbers for every other business. Returns that same summary for the Inventory Checks tab to display. Since Alpha 0.79 it also writes one bit_item_snapshots row for EVERY counted item (name, category, book count before the check, counted value, par at the time, round id) — the per-item count history behind the Trends view — and returns those counted items so the Finish summary can offer a par editor per item. Alpha 0.82: each counted item also carries its snapshot id so the summary can record a variance reason (setBitVarianceReason) or submit the one blind recount (recountBitItem) for that item's round record. Alpha 0.85: when the request carries itemIds (a weekly cycle-count check started from getBitWeeklyCount's proposal), the check is scoped to exactly that item set — its counted-of total is the set's size and counts for items outside the set are ignored; snapshots are written as usual, which is what advances each item's cycle schedule.",
+      "Finishes a BIT inventory check (a round): writes each counted item's count back as its new on-hand (book) count, and records the check — who counted (for the TFS requisition business, the shift letter A–D instead of a name, stored in the same counter field and displayed as 'Shift A'), the category filter, counted-of-total, every variance (counted vs the previous book count), the items left at or below par, and the freezer temperature readings (anything warmer than −18°C flagged as an alert; recorded only for food & beverage businesses). Counts are rounded to tenths for a fractional-counting (Bar / Pub profile) business and to whole numbers for every other business. Returns that same summary for the Inventory Checks tab to display. Since Alpha 0.79 it also writes one bit_item_snapshots row for EVERY counted item (name, category, book count before the check, counted value, par at the time, round id) — the per-item count history behind the Trends view — and returns those counted items so the Finish summary can offer a par editor per item. Alpha 0.82: each counted item also carries its snapshot id so the summary can record a variance reason (setBitVarianceReason) or submit the one blind recount (recountBitItem) for that item's round record. Alpha 0.85: when the request carries itemIds (a weekly cycle-count check started from getBitWeeklyCount's proposal), the check is scoped to exactly that item set — its counted-of total is the set's size and counts for items outside the set are ignored; snapshots are written as usual, which is what advances each item's cycle schedule. Beta 0.24: a requisition business (TFS) no longer counts against pars — its checks send `needs` instead of counts: one entry per item in the check's scope carrying the amount needed for the order (0 = not needed). A needs finish writes each entry onto its item as the standing order-list amount (neededQty), records the round with the needed items' names as its order list, and changes no on-hand count, writes no variance and no count snapshot; the response's neededItems carry the flagged amounts so the post-check review pop-up builds the requisition from exactly what was entered. Sending or approving a requisition clears the amounts it carried. Each count/need entry may carry viaVoice (the value was entered through a voice update the user confirmed in the check); the response's countedItems/neededItems echo it as entryMethod ('voice' | 'manual') so the Finish summary labels each entry 'Voice entry' or 'Manual entry'.",
     request: z.object({
       businessId: bitBusinessIdRequest,
       counterName: z.string().min(1).max(80),
@@ -13550,9 +28885,31 @@ export const Actions = {
             // tenths; the handler rounds each count the way the
             // business's profile counts.
             counted: z.number().min(0).max(100000),
+            // True when this count was entered through a
+            // confirmed voice update in the check; the response
+            // echoes it back as the item's entryMethod so the
+            // Finish summary labels the entry "Voice entry"
+            // (everything else reads "Manual entry").
+            viaVoice: z.boolean().optional(),
           }),
         )
         .max(500),
+      // Beta 0.24: a requisition business's check sends the
+      // amount needed for the order per in-scope item instead
+      // of counts (see the description). Null/absent = a normal
+      // counting check, unchanged.
+      needs: z
+        .array(
+          z.object({
+            itemId: z.number().int().positive(),
+            qty: z.number().int().min(0).max(100000),
+            // Same entry-method marker as counts (see above).
+            viaVoice: z.boolean().optional(),
+          }),
+        )
+        .max(5000)
+        .nullable()
+        .optional(),
       freezerTemps: z
         .array(
           z.object({
@@ -13561,6 +28918,7 @@ export const Actions = {
           }),
         )
         .max(12),
+      clientOpId: clientOpIdField,
     }),
     response: z.object({
       ok: z.literal(true),
@@ -13588,6 +28946,24 @@ export const Actions = {
           par: z.number(),
           varianceReason: z.string().nullable(),
           recounted: z.boolean(),
+          // How this count was entered (Derek's request):
+          // "voice" for a confirmed voice update, "manual"
+          // for the steppers / typed counts — the Finish
+          // summary labels each entry from it.
+          entryMethod: z.enum(["voice", "manual"]),
+        }),
+      ),
+      // Beta 0.24: the amounts a requisition business's check
+      // flagged as needed (qty > 0 only). Empty for a counting
+      // check.
+      neededItems: z.array(
+        z.object({
+          itemId: z.number(),
+          name: z.string(),
+          category: z.string(),
+          unit: z.string(),
+          qty: z.number(),
+          entryMethod: z.enum(["voice", "manual"]),
         }),
       ),
     }),
@@ -13612,9 +28988,51 @@ export const Actions = {
         par: number;
         varianceReason: string | null;
         recounted: boolean;
+        entryMethod: "voice" | "manual";
       }[];
-    }> => {
-      const db = ctx.db<typeof schema>();
+      neededItems: {
+        itemId: number;
+        name: string;
+        category: string;
+        unit: string;
+        qty: number;
+        entryMethod: "voice" | "manual";
+      }[];
+    }> =>
+      await withClientOp(
+        ctx,
+        "finishBitRound",
+        args.clientOpId,
+        async (): Promise<{
+          ok: true;
+          roundId: number;
+          counted: number;
+          total: number;
+          variances: z.infer<typeof bitVarianceShape>[];
+          belowPar: { name: string; onHand: number; par: number }[];
+          freezerReadings: z.infer<typeof bitFreezerReadingShape>[];
+          countedItems: {
+            itemId: number;
+            snapshotId: number;
+            name: string;
+            category: string;
+            book: number;
+            counted: number;
+            par: number;
+            varianceReason: string | null;
+            recounted: boolean;
+            entryMethod: "voice" | "manual";
+          }[];
+          neededItems: {
+            itemId: number;
+            name: string;
+            category: string;
+            unit: string;
+            qty: number;
+            entryMethod: "voice" | "manual";
+          }[];
+        }> => {
+          const db = ctx.db<typeof schema>();
       const scopeBiz = await resolveBitBusiness(ctx, args.businessId);
       const allItems = scopeBiz
         ? await db
@@ -13641,6 +29059,84 @@ export const Actions = {
               (r) => bitRowGroup(r, scopeBiz) === args.zoneFilter,
             )
           : allItems;
+      // Beta 0.24: a requisition business's check records the
+      // amount needed for the order per item instead of a
+      // count. Nothing is counted: on-hand never moves, no
+      // variance is computed and no count snapshot is written.
+      // Each sent entry becomes its item's standing order-list
+      // amount; the round records the flagged items' names as
+      // its order list (stored in the round's below-par field,
+      // which the Checks history reads as the order list for
+      // this business).
+      if (scopeBiz?.usesRequisition === 1 && args.needs != null) {
+        const neededItems: {
+          itemId: number;
+          name: string;
+          category: string;
+          unit: string;
+          qty: number;
+          entryMethod: "voice" | "manual";
+        }[] = [];
+        const needStatements: BatchItem<"sqlite">[] = [];
+        for (const n of args.needs) {
+          const item = byId.get(n.itemId);
+          if (!item) continue;
+          needStatements.push(
+            db
+              .update(schema.bitItems)
+              .set({ neededQty: n.qty })
+              .where(eq(schema.bitItems.id, item.id)),
+          );
+          if (n.qty > 0) {
+            neededItems.push({
+              itemId: item.id,
+              name: item.name,
+              category: bitRowGroup(item, scopeBiz),
+              unit: item.unit,
+              qty: n.qty,
+              entryMethod: n.viaVoice ? "voice" : "manual",
+            });
+          }
+        }
+        // The check only covers the active list — manifest
+        // items aren't in its groups, so they aren't in its
+        // total either.
+        const needTotal = scope.filter((r) => r.onList === 1).length;
+        const insertedNeed = await db
+          .insert(schema.bitRounds)
+          .values({
+            businessId: scopeBiz.id,
+            counterName: args.counterName.trim(),
+            zoneFilter: args.zoneFilter,
+            counted: neededItems.length,
+            total: needTotal,
+            variancesJson: "[]",
+            belowParJson: JSON.stringify(
+              neededItems.map((n) => n.name),
+            ),
+            freezerJson: "[]",
+          })
+          .returning({ id: schema.bitRounds.id });
+        const needRound = insertedNeed[0];
+        if (!needRound)
+          throw new Error("finishBitRound: insert returned no rows");
+        if (needStatements.length > 0) {
+          const [nFirst, ...nRest] = needStatements;
+          if (nFirst) await db.batch([nFirst, ...nRest]);
+        }
+        ctx.invalidateQueries();
+        return {
+          ok: true as const,
+          roundId: needRound.id,
+          counted: neededItems.length,
+          total: needTotal,
+          variances: [],
+          belowPar: [],
+          freezerReadings: [],
+          countedItems: [],
+          neededItems,
+        };
+      }
       const variances: z.infer<typeof bitVarianceShape>[] = [];
       const statements: BatchItem<"sqlite">[] = [];
       // Counts are stored the way this business counts: tenths
@@ -13665,6 +29161,7 @@ export const Actions = {
         par: number;
         varianceReason: string | null;
         recounted: boolean;
+        entryMethod: "voice" | "manual";
       }[] = [];
       for (const c of args.counts) {
         const item = byId.get(c.itemId);
@@ -13685,6 +29182,7 @@ export const Actions = {
           par: item.par,
           varianceReason: null,
           recounted: false,
+          entryMethod: c.viaVoice ? "voice" : "manual",
         });
         if (countedValue !== item.onHand) {
           variances.push({
@@ -13784,6 +29282,70 @@ export const Actions = {
         belowPar,
         freezerReadings,
         countedItems,
+        neededItems: [],
+      };
+        }),
+  }),
+
+  fixBitRoundDate: defineAction({
+    description:
+      "One-time correction the user directed for the BIT requisition calendar's done check: the one finished check on file for the requisition business was carried over from the old app stamped a day late — Monday Nov 16, 2026 at 9:39 PM Toronto time (stored 2026-11-17T02:39:32Z) — when the check was actually finished on Sunday Nov 15, the requisition day, so the calendar marked the 16th instead of the 15th. This moves exactly that round's recorded finish back 24 hours, to Nov 15 at the same time of day, together with any of its per-item count snapshots, so the calendar marks the 15th — a requisition day, shown as REQ with a green check beside it. It matches only that one recorded instant (within a minute); once corrected, or if that round is not on file, it changes nothing and reports corrected: false, so it is safe to run again.",
+    request: z.object({}),
+    response: fixBitRoundDateResponse,
+    handler: async (
+      ctx,
+    ): Promise<z.infer<typeof fixBitRoundDateResponse>> => {
+      const db = ctx.db<typeof schema>();
+      // The mis-stamped finish instant, as recorded: Monday
+      // Nov 16, 2026 9:39 PM in Toronto (EST, UTC−5).
+      const wrongMs = Date.UTC(2026, 10, 17, 2, 39, 32, 510);
+      const roundRows = await db.select().from(schema.bitRounds);
+      const target = roundRows.find(
+        (r) => Math.abs(r.createdAt.getTime() - wrongMs) < 60_000,
+      );
+      if (!target) {
+        return {
+          ok: true as const,
+          corrected: false,
+          roundId: null,
+          from: null,
+          to: null,
+        };
+      }
+      const from = target.createdAt;
+      const to = new Date(from.getTime() - 86_400_000);
+      const statements: BatchItem<"sqlite">[] = [
+        db
+          .update(schema.bitRounds)
+          .set({ createdAt: to })
+          .where(eq(schema.bitRounds.id, target.id)),
+      ];
+      // The round's per-item count snapshots carry the same
+      // finish stamp (they feed each item's last-counted date);
+      // move them with the round so every surface agrees.
+      const snapRows = await db
+        .select()
+        .from(schema.bitItemSnapshots)
+        .where(eq(schema.bitItemSnapshots.roundId, target.id));
+      for (const s of snapRows) {
+        statements.push(
+          db
+            .update(schema.bitItemSnapshots)
+            .set({
+              createdAt: new Date(s.createdAt.getTime() - 86_400_000),
+            })
+            .where(eq(schema.bitItemSnapshots.id, s.id)),
+        );
+      }
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        corrected: true,
+        roundId: target.id,
+        from: from.toISOString(),
+        to: to.toISOString(),
       };
     },
   }),
@@ -14264,7 +29826,15 @@ export const Actions = {
         db
           .select()
           .from(schema.bitItems)
-          .where(eq(schema.bitItems.businessId, biz.id))
+          // The cycle count covers the active list only (Beta
+          // 0.16): manifest items are never proposed for counting
+          // until they are picked onto the list.
+          .where(
+            and(
+              eq(schema.bitItems.businessId, biz.id),
+              eq(schema.bitItems.onList, 1),
+            ),
+          )
           .orderBy(
             asc(schema.bitItems.sortOrder),
             asc(schema.bitItems.id),
@@ -14404,7 +29974,7 @@ export const Actions = {
 
   importBitManifest: defineAction({
     description:
-      "Confirms a reviewed BIT manifest import (the shared review used by the setup wizard's manifest step and the Inventory tab's Import manifest): lines whose name matches an existing inventory item (case-insensitive) SET that item's on-hand count; new lines are added as items (par defaults to the imported count when the line has none; a new item is placed in its category — the line's category when it names one of the business's categories, otherwise the business's first category). When scanId names a manifest photo scan, that scan is marked 'confirmed'. Returns how many items were added vs updated. Undo coverage (audit #5): every import that changes anything also writes a bit_manifest_imports record — per line, the item it created or the on-hand it replaced — which undoBitManifestImport reverts from, and whose id is returned as importId (null when nothing changed).",
+      "Confirms a reviewed BIT manifest import (the shared review used by the setup wizard's manifest step and the Inventory tab's Import manifest): lines whose name matches an existing inventory item (case-insensitive) SET that item's on-hand count; new lines are added as MANIFEST items (Beta 0.16 — they join the searchable manifest, not the business's active list; par defaults to the imported count when the line has none). Sections come from the file itself (Beta 0.37 — the user's confirmed manifest-section logic): a new item is placed in its line's category, and a category the file names that the business doesn't have yet is registered on the business as a new section, so each source list in the file becomes a section in the Inventory tab; a line with no category falls back to the business's first section. When scanId names a manifest photo scan, that scan is marked 'confirmed' and its saved manifest file is recorded for the business if it has none yet. Returns how many items were added vs updated. Undo coverage (audit #5): every import that changes anything also writes a bit_manifest_imports record — per line, the item it created or the on-hand it replaced — which undoBitManifestImport reverts from, and whose id is returned as importId (null when nothing changed).",
     request: z.object({
       businessId: bitBusinessIdRequest,
       lines: z.array(bitManifestLineRequest).max(500),
@@ -14427,10 +29997,25 @@ export const Actions = {
             .from(schema.bitItems)
             .where(eq(schema.bitItems.businessId, biz.id))
         : [];
-      // A new item's group is its category: the line's category
-      // when it names one of the business's categories, otherwise
-      // the first category.
+      // Sections come from the file itself (Beta 0.37 — the
+      // user's confirmed manifest-section logic): a line's
+      // category becomes one of the business's sections,
+      // registered on the business below when the file names a
+      // category it doesn't have yet, and the item is placed in
+      // it. A line with no category falls back to the business's
+      // first section.
       const bizCategories = biz ? bitBusinessCategories(biz) : [];
+      const sectionNames = [...bizCategories];
+      const newSections: string[] = [];
+      const canonSection = (raw: string): string => {
+        const found = sectionNames.find(
+          (s) => s.trim().toLowerCase() === raw.toLowerCase(),
+        );
+        if (found) return found;
+        sectionNames.push(raw);
+        newSections.push(raw);
+        return raw;
+      };
       const byName = new Map(
         existing.map((r) => [r.name.trim().toLowerCase(), r]),
       );
@@ -14464,9 +30049,9 @@ export const Actions = {
         } else {
           added += 1;
           const lineCat = line.cat.trim();
-          const category = bizCategories.includes(lineCat)
-            ? lineCat
-            : (bizCategories[0] ?? (lineCat || "General"));
+          const category = lineCat
+            ? canonSection(lineCat)
+            : (sectionNames[0] ?? "General");
           // New items are inserted one by one (not batched) so
           // the undo record can name the exact item each line
           // created.
@@ -14484,6 +30069,11 @@ export const Actions = {
               supplier: line.supplier.trim() || null,
               sku: null,
               tagsJson: "[]",
+              // Manifest model (Beta 0.16): imported items join
+              // the MANIFEST, not the active list — they stay out
+              // of the category sections until the user picks
+              // them from a search (addBitItemToList).
+              onList: 0,
               sortOrder: nextOrder++,
             })
             .returning({ id: schema.bitItems.id });
@@ -14495,6 +30085,37 @@ export const Actions = {
           });
         }
       }
+      // Register the file's new sections on the business
+      // (Beta 0.37): each stored list is kept in step, exactly
+      // as addBitGroup appends one section — so the imported
+      // file's categories appear as Inventory sections (and as
+      // choices in Add item / Inventory Checks) right away.
+      if (biz && newSections.length > 0) {
+        const appendNew = (list: string[]) => {
+          const out = [...list];
+          for (const s of newSections) {
+            if (
+              !out.some(
+                (g) => g.trim().toLowerCase() === s.toLowerCase(),
+              )
+            )
+              out.push(s);
+          }
+          return out;
+        };
+        await db
+          .update(schema.bitBusiness)
+          .set({
+            categoriesJson: JSON.stringify(
+              appendNew(bitParseStringArray(biz.categoriesJson)),
+            ),
+            zonesJson: JSON.stringify(
+              appendNew(bitParseStringArray(biz.zonesJson)),
+            ),
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.bitBusiness.id, biz.id));
+      }
       if (args.scanId != null) {
         statements.push(
           db
@@ -14502,6 +30123,35 @@ export const Actions = {
             .set({ status: "confirmed", updatedAt: new Date() })
             .where(eq(schema.bitManifestScans.id, args.scanId)),
         );
+        // Saved manifest files (Beta 0.16): a photo scan taken
+        // during setup was stored before its business existed,
+        // so its file row is written here, at confirm time, when
+        // none exists for the scan yet. (Scans taken inside an
+        // existing business got their row at upload.)
+        const scanRows = await db
+          .select()
+          .from(schema.bitManifestScans)
+          .where(eq(schema.bitManifestScans.id, args.scanId));
+        const scan = scanRows[0];
+        if (scan) {
+          const fileRows = await db
+            .select({ id: schema.bitManifestFiles.id })
+            .from(schema.bitManifestFiles)
+            .where(eq(schema.bitManifestFiles.scanId, scan.id));
+          if (fileRows.length === 0) {
+            statements.push(
+              db.insert(schema.bitManifestFiles).values({
+                businessId: biz?.id ?? scan.businessId,
+                name: "Manifest photo",
+                kind: "photo",
+                itemCount: args.lines.length,
+                blobKey: scan.imageBlobKey,
+                mimeType: scan.imageMimeType,
+                scanId: scan.id,
+              }),
+            );
+          }
+        }
       }
       if (statements.length > 0) {
         const [first, ...rest] = statements;
@@ -14536,6 +30186,896 @@ export const Actions = {
     }),
     handler: async (ctx, args) =>
       await performUndoBitManifestImport(ctx, args.id),
+  }),
+
+  saveBitManifestFile: defineAction({
+    description:
+      "Saves an uploaded BIT manifest file (CSV / TSV / plain text) as a NEW file in the app's own file storage — one row per upload in bit_manifest_files, listed in the Inventory tab's Saved manifests library and downloadable again via downloadBitManifestFile. Called when the user uploads a manifest file (Inventory tab import, or the setup wizard when it finishes), alongside the import itself: the import puts the lines into the searchable manifest; this keeps the file they came from. The file's exact text is stored so the download returns the same file. When the business has connected its own Google Drive (Beta 0.17), the same file is then backed up there as a NEW Drive file; the response's driveBackup reports 'backed-up', 'failed' (with driveError — the local save still stands) or 'not-connected'.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      name: z.string().min(1).max(200),
+      text: z.string().min(1).max(4_000_000),
+      itemCount: z.number().int().min(0).max(100000),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      id: z.number().nullable(),
+      error: z.string().nullable(),
+      driveBackup: z.enum(["backed-up", "failed", "not-connected"]),
+      driveError: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: boolean;
+      id: number | null;
+      error: string | null;
+      driveBackup: "backed-up" | "failed" | "not-connected";
+      driveError: string | null;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) {
+        return {
+          ok: false,
+          id: null,
+          error: "Set up the business before saving a manifest.",
+          driveBackup: "not-connected",
+          driveError: null,
+        };
+      }
+      const [row] = await db
+        .insert(schema.bitManifestFiles)
+        .values({
+          businessId: biz.id,
+          name: args.name.trim() || "Manifest",
+          kind: "file",
+          itemCount: args.itemCount,
+          contentText: args.text,
+          mimeType: "text/plain",
+        })
+        .returning();
+      // Google Drive backup (Beta 0.17): the local save above is
+      // the record; the backup is a copy on top of it and its
+      // failure never undoes the save.
+      let driveBackup: "backed-up" | "failed" | "not-connected" =
+        "not-connected";
+      let driveError: string | null = null;
+      if (row) {
+        const outcome = await bitDriveBackupManifestFile(ctx, row);
+        if (outcome.status === "backed-up") {
+          driveBackup = "backed-up";
+        } else if (outcome.status === "failed") {
+          driveBackup = "failed";
+          driveError = outcome.error;
+        }
+      }
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        id: row?.id ?? null,
+        error: null,
+        driveBackup,
+        driveError,
+      };
+    },
+  }),
+
+  downloadBitManifestFile: defineAction({
+    description:
+      "Returns one saved BIT manifest file from the app's file storage for download: text and built-in manifests come back as their exact stored text; a manifest photo comes back as a URL for its stored image. Unknown ids and files with nothing stored report an error.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({
+      ok: z.boolean(),
+      name: z.string().nullable(),
+      mimeType: z.string().nullable(),
+      text: z.string().nullable(),
+      url: z.string().nullable(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: boolean;
+      name: string | null;
+      mimeType: string | null;
+      text: string | null;
+      url: string | null;
+      error: string | null;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.bitManifestFiles)
+        .where(eq(schema.bitManifestFiles.id, args.id));
+      const row = rows[0];
+      if (!row) {
+        return {
+          ok: false,
+          name: null,
+          mimeType: null,
+          text: null,
+          url: null,
+          error: "That saved manifest no longer exists.",
+        };
+      }
+      if (row.contentText != null) {
+        return {
+          ok: true,
+          name: row.name,
+          mimeType: row.mimeType ?? "text/plain",
+          text: row.contentText,
+          url: null,
+          error: null,
+        };
+      }
+      if (row.blobKey) {
+        return {
+          ok: true,
+          name: row.name,
+          mimeType: row.mimeType,
+          text: null,
+          url: await ctx.blobs.getUrl(row.blobKey),
+          error: null,
+        };
+      }
+      return {
+        ok: false,
+        name: row.name,
+        mimeType: row.mimeType,
+        text: null,
+        url: null,
+        error: "That manifest's file wasn't kept — only its items were.",
+      };
+    },
+  }),
+
+  addBitItemToList: defineAction({
+    description:
+      "Puts one manifest item onto a BIT business's active list (Beta 0.16): the item the user picked from a search leaves the manifest and joins its category's section in Inventory Checks and the Inventory tab, STARRED so it sorts first in future manifest searches, with the par the user set in the pick's par pop-up. An item already on the list just gets its par updated and keeps its star state. When the caller passes neededQty (Inventory Checks on a requisition business, where 'Add to list' means the requisition list), the item's standing order-list amount is also raised to at least that quantity — never lowered — so the item stands on the requisition the Requisition tab builds. Nothing else about the item changes.",
+    request: z.object({
+      itemId: z.number().int().positive(),
+      par: z.number().int().min(0).max(100000),
+      neededQty: z.number().int().min(0).max(100000).optional(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.bitItems)
+        .where(eq(schema.bitItems.id, args.itemId));
+      const row = rows[0];
+      if (!row) {
+        return { ok: false, error: "That item no longer exists." };
+      }
+      const setValues: {
+        onList: number;
+        starred: number;
+        par: number;
+        neededQty?: number;
+      } = { onList: 1, starred: 1, par: args.par };
+      if (args.neededQty != null && args.neededQty > row.neededQty) {
+        setValues.neededQty = args.neededQty;
+      }
+      await db
+        .update(schema.bitItems)
+        .set(setValues)
+        .where(eq(schema.bitItems.id, row.id));
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
+  clearBitOrderList: defineAction({
+    description:
+      "Deletes a BIT requisition business's whole requisition list at once (the ✕ in Inventory Checks' 'In this check' panel): every item's standing order-list amount (neededQty) goes back to 0, so the requisition the Requisition tab builds from those amounts is empty. Item rows, counts and pars are untouched.",
+    request: z.object({ businessId: z.number().int().positive() }),
+    response: z.object({ ok: z.literal(true) }),
+    handler: async (ctx, args): Promise<{ ok: true }> => {
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.bitItems)
+        .set({ neededQty: 0 })
+        .where(eq(schema.bitItems.businessId, args.businessId));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  registerBuiltinBitManifests: defineAction({
+    description:
+      "Records the manifests that shipped with the app in the saved-manifest library (Beta 0.16), idempotently: for every BIT business that holds manifest-only items but has no built-in manifest file on record, it writes one 'builtin' file row — for the TFS Station 226 business, the bundled TFS export itself is kept as the file's content so it can be downloaded again. Businesses whose items are all on the active list, and businesses already registered, are untouched. Safe to call repeatedly; it never duplicates a registration.",
+    request: z.object({}),
+    response: z.object({
+      ok: z.literal(true),
+      registered: z.number(),
+    }),
+    handler: async (
+      ctx,
+    ): Promise<{ ok: true; registered: number }> => {
+      const db = ctx.db<typeof schema>();
+      const businesses = await db
+        .select()
+        .from(schema.bitBusiness)
+        .orderBy(asc(schema.bitBusiness.id));
+      let registered = 0;
+      for (const biz of businesses) {
+        const manifestOnly = await db
+          .select({ id: schema.bitItems.id })
+          .from(schema.bitItems)
+          .where(
+            and(
+              eq(schema.bitItems.businessId, biz.id),
+              eq(schema.bitItems.onList, 0),
+            ),
+          );
+        if (manifestOnly.length === 0) continue;
+        const existing = await db
+          .select({ id: schema.bitManifestFiles.id })
+          .from(schema.bitManifestFiles)
+          .where(
+            and(
+              eq(schema.bitManifestFiles.businessId, biz.id),
+              eq(schema.bitManifestFiles.kind, "builtin"),
+            ),
+          );
+        if (existing.length > 0) continue;
+        const allItems = await db
+          .select({ id: schema.bitItems.id })
+          .from(schema.bitItems)
+          .where(eq(schema.bitItems.businessId, biz.id));
+        const isTfsExport =
+          biz.name.trim().toLowerCase() ===
+          bitTfsExport.business.name.trim().toLowerCase();
+        const [builtinRow] = await db
+          .insert(schema.bitManifestFiles)
+          .values({
+            businessId: biz.id,
+            name: `${biz.name} — supplied manifest`,
+            kind: "builtin",
+            itemCount: allItems.length,
+            contentText: isTfsExport
+              ? JSON.stringify(bitTfsExportJson)
+              : null,
+            mimeType: isTfsExport ? "application/json" : null,
+          })
+          .returning();
+        // Google Drive backup (Beta 0.17): if this business has
+        // already connected its Drive, the supplied manifest is
+        // backed up like an uploaded one.
+        if (builtinRow?.contentText != null) {
+          await bitDriveBackupManifestFile(ctx, builtinRow);
+        }
+        registered += 1;
+      }
+      if (registered > 0) ctx.invalidateQueries();
+      return { ok: true as const, registered };
+    },
+  }),
+
+  connectBitGoogleDrive: defineAction({
+    description:
+      "Connects a BIT business's OWN Google Drive for manifest backups (Beta 0.17, bring-your-own OAuth): the owner pastes the client id, client secret and refresh token of THEIR OWN Google Cloud OAuth client. The server proves the credentials by exchanging the refresh token and reading the Drive account's email, saves the connection (the secret and refresh token are stored server-side only and never returned), creates or finds the backup folder in that Drive, then backs up every already-saved manifest that has no Drive copy yet — each as a NEW Drive file. Reports how many files backed up and how many failed; a failed file backup is recorded on that file and can be retried, and never un-connects the Drive.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      clientId: z.string().trim().min(1).max(300),
+      clientSecret: z.string().trim().min(1).max(300),
+      refreshToken: z.string().trim().min(1).max(2000),
+      folderName: z.string().trim().min(1).max(120),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      accountEmail: z.string().nullable(),
+      folderName: z.string().nullable(),
+      backedUp: z.number(),
+      backupFailed: z.number(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: boolean;
+      accountEmail: string | null;
+      folderName: string | null;
+      backedUp: number;
+      backupFailed: number;
+      error: string | null;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) {
+        return {
+          ok: false,
+          accountEmail: null,
+          folderName: null,
+          backedUp: 0,
+          backupFailed: 0,
+          error: "Set up the business before connecting a Drive.",
+        };
+      }
+      const candidate: BitDriveConnectionRow = {
+        id: 0,
+        businessId: biz.id,
+        provider: "google",
+        clientId: args.clientId,
+        clientSecret: args.clientSecret,
+        refreshToken: args.refreshToken,
+        configJson: null,
+        accountEmail: null,
+        folderId: null,
+        folderName: args.folderName,
+        lastError: null,
+        connectedAt: new Date(),
+        updatedAt: new Date(),
+      };
+      const tok = await bitDriveAccessToken(candidate);
+      if ("error" in tok) {
+        return {
+          ok: false,
+          accountEmail: null,
+          folderName: null,
+          backedUp: 0,
+          backupFailed: 0,
+          error: tok.error,
+        };
+      }
+      // Whose Drive is this? (A label for the panel; the backup
+      // works without it.)
+      let accountEmail: string | null = null;
+      try {
+        const res = await bitDriveFetch(
+          "https://www.googleapis.com/drive/v3/about?fields=user",
+          { headers: { Authorization: `Bearer ${tok.token}` } },
+          10000,
+        );
+        if (res.ok) {
+          const user = bitPosObj(
+            bitPosObj(bitDriveJson(await res.text())).user,
+          );
+          accountEmail = bitPosStr(user.emailAddress);
+        }
+      } catch {
+        // The email is a label only.
+      }
+      const existing = await bitDriveLoadConnection(ctx, biz.id);
+      let conn: BitDriveConnectionRow;
+      if (existing) {
+        const [updated] = await db
+          .update(schema.bitDriveConnections)
+          .set({
+            clientId: args.clientId,
+            clientSecret: args.clientSecret,
+            refreshToken: args.refreshToken,
+            accountEmail,
+            folderId: null,
+            folderName: args.folderName,
+            lastError: null,
+            connectedAt: new Date(),
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.bitDriveConnections.id, existing.id))
+          .returning();
+        conn = updated ?? { ...candidate, id: existing.id, accountEmail };
+      } else {
+        const [inserted] = await db
+          .insert(schema.bitDriveConnections)
+          .values({
+            businessId: biz.id,
+            provider: "google",
+            clientId: args.clientId,
+            clientSecret: args.clientSecret,
+            refreshToken: args.refreshToken,
+            accountEmail,
+            folderName: args.folderName,
+          })
+          .returning();
+        if (!inserted) {
+          return {
+            ok: false,
+            accountEmail,
+            folderName: args.folderName,
+            backedUp: 0,
+            backupFailed: 0,
+            error: "The connection couldn't be saved. Try again.",
+          };
+        }
+        conn = inserted;
+      }
+      const folder = await bitDriveEnsureFolder(ctx, conn, tok.token);
+      if ("error" in folder) {
+        await db
+          .update(schema.bitDriveConnections)
+          .set({ lastError: folder.error, updatedAt: new Date() })
+          .where(eq(schema.bitDriveConnections.id, conn.id));
+        return {
+          ok: false,
+          accountEmail,
+          folderName: args.folderName,
+          backedUp: 0,
+          backupFailed: 0,
+          error: folder.error,
+        };
+      }
+      // Back up everything already saved that has no Drive copy
+      // yet (text and built-in files; a photo's bytes aren't
+      // readable server-side — those back up from the Saved
+      // manifests list's Back up button).
+      const files = await db
+        .select()
+        .from(schema.bitManifestFiles)
+        .where(eq(schema.bitManifestFiles.businessId, biz.id))
+        .orderBy(asc(schema.bitManifestFiles.id));
+      let backedUp = 0;
+      let backupFailed = 0;
+      for (const f of files) {
+        if (f.driveFileId) continue;
+        const outcome = await bitDriveBackupManifestFile(ctx, f);
+        if (outcome.status === "backed-up") backedUp += 1;
+        else if (outcome.status === "failed") backupFailed += 1;
+      }
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        accountEmail,
+        folderName: args.folderName,
+        backedUp,
+        backupFailed,
+        error: null,
+      };
+    },
+  }),
+
+  disconnectBitGoogleDrive: defineAction({
+    description:
+      "Disconnects a BIT business's Google Drive backup (Beta 0.17): asks Google to revoke the stored refresh token (best effort — the disconnect stands either way) and deletes the connection, so no further manifest backups are sent. Files already backed up stay in the Drive; the app's own saved manifests are untouched.",
+    request: z.object({ businessId: bitBusinessIdRequest }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      // The disconnect is provider-agnostic since Beta 0.18;
+      // this action remains as the Google-named entry point.
+      return await performBitCloudDisconnect(ctx, args.businessId);
+    },
+  }),
+
+  connectBitCloud: defineAction({
+    description:
+      "Connects a BIT business's OWN cloud account for manifest backups (Beta 0.18) — the provider-general form of connectBitGoogleDrive, used by the setup wizard's Cloud step and the settings drawer's Connect Cloud panel. Bring-your-own for every provider: google / dropbox / onedrive / box take the owner's own OAuth client id + secret and a refresh token minted for that client; webdav takes a server address + username + password (Nextcloud, ownCloud, a NAS); s3 takes an access key id + secret access key + bucket + region (Amazon S3, or an S3-compatible store via its endpoint). The server proves the credentials against the provider (token exchange / account read, a WebDAV PROPFIND, or a signed S3 bucket read), saves the connection (secrets stored server-side only, never returned), creates or finds the backup folder, then backs up every already-saved manifest that has no cloud copy yet — each as a NEW file. Reports how many files backed up and how many failed; a failed file backup is recorded on that file and can be retried, and never un-connects the cloud.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      provider: z.enum([
+        "google",
+        "dropbox",
+        "onedrive",
+        "box",
+        "webdav",
+        "s3",
+      ]),
+      // OAuth providers (google / dropbox / onedrive / box).
+      clientId: z.string().trim().max(300).optional(),
+      clientSecret: z.string().trim().max(300).optional(),
+      refreshToken: z.string().trim().max(2000).optional(),
+      // The backup folder / path / key prefix inside the cloud.
+      folderName: z.string().trim().max(200).optional(),
+      // WebDAV.
+      webdavUrl: z.string().trim().max(500).optional(),
+      webdavUsername: z.string().trim().max(200).optional(),
+      webdavPassword: z.string().max(500).optional(),
+      // S3 / S3-compatible.
+      s3AccessKeyId: z.string().trim().max(200).optional(),
+      s3SecretAccessKey: z.string().max(500).optional(),
+      s3Bucket: z.string().trim().max(200).optional(),
+      s3Region: z.string().trim().max(100).optional(),
+      s3Endpoint: z.string().trim().max(500).optional(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      provider: z
+        .enum(["google", "dropbox", "onedrive", "box", "webdav", "s3"])
+        .nullable(),
+      accountEmail: z.string().nullable(),
+      folderName: z.string().nullable(),
+      backedUp: z.number(),
+      backupFailed: z.number(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: boolean;
+      provider: BitCloudProviderId | null;
+      accountEmail: string | null;
+      folderName: string | null;
+      backedUp: number;
+      backupFailed: number;
+      error: string | null;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const fail = (error: string) => ({
+        ok: false,
+        provider: null,
+        accountEmail: null,
+        folderName: null,
+        backedUp: 0,
+        backupFailed: 0,
+        error,
+      });
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) {
+        return fail("Set up the business before connecting a cloud.");
+      }
+      const provider = args.provider;
+      const providerName = BIT_CLOUD_PROVIDER_NAMES[provider];
+      const folderName =
+        (args.folderName ?? "").trim() || "HitBit manifest backups";
+      const base: BitDriveConnectionRow = {
+        id: 0,
+        businessId: biz.id,
+        provider,
+        clientId: "",
+        clientSecret: "",
+        refreshToken: "",
+        configJson: null,
+        accountEmail: null,
+        folderId: null,
+        folderName,
+        lastError: null,
+        connectedAt: new Date(),
+        updatedAt: new Date(),
+      };
+      let candidate: BitDriveConnectionRow;
+      if (provider === "webdav") {
+        const urlRaw = (args.webdavUrl ?? "").trim();
+        const username = (args.webdavUsername ?? "").trim();
+        const password = args.webdavPassword ?? "";
+        if (!urlRaw || !username || !password) {
+          return fail(
+            "Enter the WebDAV server address, username and password first.",
+          );
+        }
+        let parsed: URL;
+        try {
+          parsed = new URL(urlRaw);
+        } catch {
+          return fail(
+            "That server address doesn't look like a web address — it should start with https://.",
+          );
+        }
+        if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+          return fail(
+            "That server address doesn't look like a web address — it should start with https://.",
+          );
+        }
+        candidate = {
+          ...base,
+          clientId: username,
+          clientSecret: password,
+          configJson: JSON.stringify({
+            url: urlRaw.replace(/\/+$/g, ""),
+          }),
+          accountEmail: parsed.host,
+        };
+      } else if (provider === "s3") {
+        const accessKeyId = (args.s3AccessKeyId ?? "").trim();
+        const secret = args.s3SecretAccessKey ?? "";
+        const bucket = (args.s3Bucket ?? "").trim();
+        const region = (args.s3Region ?? "").trim();
+        const endpoint = (args.s3Endpoint ?? "").trim();
+        if (!accessKeyId || !secret || !bucket || !region) {
+          return fail(
+            "Enter the access key ID, secret access key, bucket and region first.",
+          );
+        }
+        if (endpoint) {
+          try {
+            new URL(endpoint);
+          } catch {
+            return fail(
+              "That endpoint doesn't look like a web address — it should start with https://.",
+            );
+          }
+        }
+        candidate = {
+          ...base,
+          clientId: accessKeyId,
+          clientSecret: secret,
+          configJson: JSON.stringify({
+            bucket,
+            region,
+            endpoint: endpoint || null,
+          }),
+          accountEmail: bucket,
+        };
+      } else {
+        const clientId = (args.clientId ?? "").trim();
+        const clientSecret = (args.clientSecret ?? "").trim();
+        const refreshToken = (args.refreshToken ?? "").trim();
+        if (!clientId || !clientSecret || !refreshToken) {
+          return fail(
+            `Paste your ${providerName} OAuth client ID, client secret and refresh token first — all three come from your own ${providerName} developer setup (the panel's steps walk through it).`,
+          );
+        }
+        candidate = {
+          ...base,
+          clientId,
+          clientSecret,
+          refreshToken,
+        };
+      }
+      // Prove the credentials against the provider before saving
+      // anything.
+      const session = await bitCloudSession(ctx, candidate);
+      if ("error" in session) return fail(session.error);
+      if (provider === "webdav" && session.kind === "basic") {
+        const cfg = bitCloudWebdavConfig(candidate);
+        if (!cfg) return fail("The WebDAV server address is missing.");
+        let res: Response;
+        try {
+          res = await bitDriveFetch(
+            cfg.url,
+            {
+              method: "PROPFIND",
+              headers: {
+                Authorization: session.header,
+                Depth: "0",
+              },
+            },
+            15000,
+          );
+        } catch {
+          return fail(
+            "The WebDAV server couldn't be reached. Check the address and try again.",
+          );
+        }
+        if (res.status === 401 || res.status === 403) {
+          return fail(
+            `The WebDAV server refused that username or password (HTTP ${res.status}). Check them and try again.`,
+          );
+        }
+        if (!res.ok && res.status !== 207) {
+          return fail(
+            `The WebDAV server answered HTTP ${res.status} — check the address points at a WebDAV share (for Nextcloud, the address ends in /remote.php/dav/files/<username>).`,
+          );
+        }
+      }
+      if (provider === "s3") {
+        const cfg = bitCloudS3Config(candidate);
+        if (!cfg) return fail("The S3 bucket settings are missing.");
+        let res: Response;
+        try {
+          res = await bitS3Fetch(
+            candidate,
+            cfg,
+            "GET",
+            "",
+            { "list-type": "2", "max-keys": "1" },
+            undefined,
+            undefined,
+            15000,
+          );
+        } catch {
+          return fail("The S3 store couldn't be reached. Try again.");
+        }
+        if (!res.ok) {
+          if (res.status === 403) {
+            return fail(
+              "The S3 store refused those keys for that bucket (HTTP 403) — check the access key ID, secret access key and bucket name.",
+            );
+          }
+          if (res.status === 404) {
+            return fail(
+              "That bucket couldn't be found (HTTP 404) — check the bucket name and region.",
+            );
+          }
+          return fail(
+            `The S3 store answered HTTP ${res.status} — check the bucket, region and keys.`,
+          );
+        }
+      }
+      // Whose account is this? (A label for the panel; WebDAV and
+      // S3 already carry theirs — the server host and the bucket.)
+      let accountEmail = candidate.accountEmail;
+      if (session.kind === "bearer") {
+        accountEmail =
+          (await bitCloudAccountLabel(candidate, session)) ??
+          accountEmail;
+      }
+      const existing = await bitDriveLoadConnection(ctx, biz.id);
+      let conn: BitDriveConnectionRow;
+      const values = {
+        provider,
+        clientId: candidate.clientId,
+        clientSecret: candidate.clientSecret,
+        refreshToken: candidate.refreshToken,
+        configJson: candidate.configJson,
+        accountEmail,
+        folderId: null,
+        folderName,
+        lastError: null,
+        connectedAt: new Date(),
+        updatedAt: new Date(),
+      };
+      if (existing) {
+        const [updated] = await db
+          .update(schema.bitDriveConnections)
+          .set(values)
+          .where(eq(schema.bitDriveConnections.id, existing.id))
+          .returning();
+        conn = updated ?? { ...candidate, id: existing.id, accountEmail };
+      } else {
+        const [inserted] = await db
+          .insert(schema.bitDriveConnections)
+          .values({ businessId: biz.id, ...values })
+          .returning();
+        if (!inserted) {
+          return fail("The connection couldn't be saved. Try again.");
+        }
+        conn = inserted;
+      }
+      const folder = await bitCloudEnsureFolder(ctx, conn, session);
+      if ("error" in folder) {
+        await db
+          .update(schema.bitDriveConnections)
+          .set({ lastError: folder.error, updatedAt: new Date() })
+          .where(eq(schema.bitDriveConnections.id, conn.id));
+        return {
+          ok: false,
+          provider,
+          accountEmail,
+          folderName,
+          backedUp: 0,
+          backupFailed: 0,
+          error: folder.error,
+        };
+      }
+      // Back up everything already saved that has no cloud copy
+      // yet (text and built-in files; a photo's bytes aren't
+      // readable server-side — those back up from the Saved
+      // manifests list's Back up button).
+      const files = await db
+        .select()
+        .from(schema.bitManifestFiles)
+        .where(eq(schema.bitManifestFiles.businessId, biz.id))
+        .orderBy(asc(schema.bitManifestFiles.id));
+      let backedUp = 0;
+      let backupFailed = 0;
+      for (const f of files) {
+        if (f.driveFileId) continue;
+        const outcome = await bitDriveBackupManifestFile(ctx, f);
+        if (outcome.status === "backed-up") backedUp += 1;
+        else if (outcome.status === "failed") backupFailed += 1;
+      }
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        provider,
+        accountEmail,
+        folderName,
+        backedUp,
+        backupFailed,
+        error: null,
+      };
+    },
+  }),
+
+  disconnectBitCloud: defineAction({
+    description:
+      "Disconnects a BIT business's cloud backup (Beta 0.18, any provider): for Google, asks Google to revoke the stored refresh token (best effort — the disconnect stands either way), and deletes the connection, so no further manifest backups are sent. Files already backed up stay in the cloud; the app's own saved manifests are untouched.",
+    request: z.object({ businessId: bitBusinessIdRequest }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      return await performBitCloudDisconnect(ctx, args.businessId);
+    },
+  }),
+
+  backupBitManifestFileToDrive: defineAction({
+    description:
+      "Backs one saved BIT manifest file up to its business's connected cloud as a NEW file (Beta 0.17 as Google Drive; Beta 0.18 any connected provider), or retries a failed backup: text and built-in files back up from their stored text; a photo's bytes can't be read back server-side (ctx.blobs has no byte-read), so the client sends the photo again as imageBase64, fetched from the file's own download URL. The outcome is recorded on the file row (cloud link where the provider gives one, on success; the failure otherwise). Reports an error when no cloud is connected for the business.",
+    request: z.object({
+      id: z.number().int().positive(),
+      imageBase64: z.string().max(20_000_000).optional(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      driveUrl: z.string().nullable(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: boolean;
+      driveUrl: string | null;
+      error: string | null;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.bitManifestFiles)
+        .where(eq(schema.bitManifestFiles.id, args.id));
+      const row = rows[0];
+      if (!row) {
+        return {
+          ok: false,
+          driveUrl: null,
+          error: "That saved manifest no longer exists.",
+        };
+      }
+      let photoBytes: Uint8Array | undefined;
+      if (row.contentText == null && row.blobKey != null) {
+        if (!args.imageBase64) {
+          return {
+            ok: false,
+            driveUrl: null,
+            error:
+              "That photo's backup needs its image — try again from the Saved manifests list.",
+          };
+        }
+        try {
+          photoBytes = base64ToBytes(args.imageBase64);
+        } catch {
+          return {
+            ok: false,
+            driveUrl: null,
+            error: "That photo couldn't be read. Try again.",
+          };
+        }
+        if (photoBytes.length === 0) {
+          return {
+            ok: false,
+            driveUrl: null,
+            error: "That photo was empty.",
+          };
+        }
+      }
+      const outcome = await bitDriveBackupManifestFile(
+        ctx,
+        row,
+        photoBytes,
+      );
+      if (outcome.status === "backed-up") {
+        ctx.invalidateQueries();
+        return { ok: true, driveUrl: outcome.url, error: null };
+      }
+      if (outcome.status === "failed") {
+        ctx.invalidateQueries();
+        return { ok: false, driveUrl: null, error: outcome.error };
+      }
+      if (outcome.status === "not-connected") {
+        return {
+          ok: false,
+          driveUrl: null,
+          error: "No cloud is connected for this business yet.",
+        };
+      }
+      return {
+        ok: false,
+        driveUrl: null,
+        error: "That manifest's file wasn't kept — only its items were.",
+      };
+    },
   }),
 
   requestBitManifestScan: defineAction({
@@ -14598,6 +31138,33 @@ export const Actions = {
         .update(schema.bitManifestScans)
         .set({ imageBlobKey: key, updatedAt: new Date() })
         .where(eq(schema.bitManifestScans.id, row.id));
+      // Saved manifest files (Beta 0.16): the uploaded photo is
+      // itself a manifest file, kept in the app's file storage.
+      // Its line count is filled in when the read lands
+      // (setBitManifestScanResult). During setup the scan's
+      // business is provisional, so the row waits until the
+      // import confirms it into the real business
+      // (importBitManifest writes it then).
+      if (args.businessId != null && scanBiz) {
+        const [fileRow] = await db
+          .insert(schema.bitManifestFiles)
+          .values({
+            businessId: scanBiz.id,
+            name: "Manifest photo",
+            kind: "photo",
+            itemCount: 0,
+            blobKey: key,
+            mimeType: mime,
+            scanId: row.id,
+          })
+          .returning();
+        // Google Drive backup (Beta 0.17): the photo's bytes are
+        // in hand only here, so the backup runs now; its outcome
+        // is recorded on the file row and never blocks the scan.
+        if (fileRow) {
+          await bitDriveBackupManifestFile(ctx, fileRow, bytes);
+        }
+      }
       ctx.invalidateQueries();
       return { ok: true, id: row.id, error: null };
     },
@@ -14687,6 +31254,12 @@ export const Actions = {
           updatedAt: new Date(),
         })
         .where(eq(schema.bitManifestScans.id, args.id));
+      // Saved manifest files (Beta 0.16): the photo's file row
+      // now knows how many manifest lines it holds.
+      await db
+        .update(schema.bitManifestFiles)
+        .set({ itemCount: args.lines.length })
+        .where(eq(schema.bitManifestFiles.scanId, args.id));
       ctx.invalidateQueries();
       return { ok: true, error: null };
     },
@@ -15177,73 +31750,243 @@ export const Actions = {
     },
   }),
 
-  importSampleData: defineAction({
+  importMigrationPack: defineAction({
     description:
-      "One-time load of the bundled sample dataset (The Daily Scoop sample business with its inventory, the Sim 01 analytics dataset for it, and the default account settings). Runs ONLY when no business exists yet — if anything is already stored it changes nothing and reports imported: false, so it can never overwrite data entered in this copy. BIT history tables (check rounds, snapshots, stock events) start empty by design.",
+      "One-time load of the Beta 0.01 migration pack exports (the live data exported from Derek's personal Muse copy on Nov 16, 2026, bundled with this build): the HIT List, the cached Shopping List with its check-off/purchase state, the Meal Planner meals and picks, both BIT businesses (TFS station 226 and The Daily Scoop) with their full inventories, the BIT Sim 01 analytics dataset, and the account settings. Runs ONLY when the app's data tables are still empty — if anything is already stored it changes nothing and reports imported: false, so it can never overwrite data entered in this copy. BIT history tables (check rounds, snapshots, stock events) start empty by design, exactly as exported.",
     request: z.object({}),
     response: z.object({
       imported: z.boolean(),
-      counts: sampleCountsShape,
+      counts: migrationCountsShape,
     }),
     handler: async (
       ctx,
     ): Promise<{
       imported: boolean;
-      counts: z.infer<typeof sampleCountsShape>;
+      counts: z.infer<typeof migrationCountsShape>;
     }> => {
       const db = ctx.db<typeof schema>();
-      const [bizExisting] = await Promise.all([
+      const [hitExisting, bizExisting, mealExisting] = await Promise.all([
+        db.select({ id: schema.hitItems.id }).from(schema.hitItems).limit(1),
         db
           .select({ id: schema.bitBusiness.id })
           .from(schema.bitBusiness)
           .limit(1),
+        db.select({ id: schema.meals.id }).from(schema.meals).limit(1),
       ]);
-      if (bizExisting.length > 0) {
-        return { imported: false, counts: await sampleDataCounts(ctx) };
+      if (
+        hitExisting.length > 0 ||
+        bizExisting.length > 0 ||
+        mealExisting.length > 0
+      ) {
+        return { imported: false, counts: await migrationCounts(ctx) };
       }
 
       const statements: BatchItem<"sqlite">[] = [];
+      const hit = hitListExport;
+      const shop = shoppingListExport;
+      const planner = mealPlannerExport;
 
-      // ---- BIT sample business + inventory (export ids preserved). ----
-      const b = bitScoopExport.business;
+      // ---- HIT List (mirrors saveHitList: category carry-forward,
+      // hit_meta stamp, one stock snapshot per item for the counted
+      // day — the export's own lastCountedDate). ----
+      const hitRefreshedAt = hit.refreshedAt ? new Date(hit.refreshedAt) : null;
       statements.push(
-        db.insert(schema.bitBusiness).values({
-          id: b.id,
-          businessType: b.type,
-          customType: b.customType,
-          name: b.name,
-          zonesJson: JSON.stringify(b.categories),
-          organizeBy: "category",
-          categoriesJson: JSON.stringify(b.categories),
-          freezersJson: JSON.stringify(b.freezers),
-          colorsJson: JSON.stringify(b.colors),
-          usesRequisition: b.usesRequisition ? 1 : 0,
-          division: b.division,
-          preparerName: b.preparerName,
-          approverName: b.approverName,
-          teamSize: b.teamSize,
-        }),
+        db
+          .insert(schema.hitMeta)
+          .values({ id: 1, refreshedAt: hitRefreshedAt })
+          .onConflictDoUpdate({
+            target: schema.hitMeta.id,
+            set: { refreshedAt: hitRefreshedAt },
+          }),
       );
-      bitScoopExport.items.forEach((it, i) => {
+      let category = "";
+      hit.items.forEach((it, i) => {
+        if (it.category.trim()) category = it.category.trim();
         statements.push(
-          db.insert(schema.bitItems).values({
-            id: it.id,
-            businessId: b.id,
-            name: it.name,
-            category: it.category,
-            zone: it.zone,
-            onHand: it.onHand,
-            unit: it.unit,
-            par: it.par,
-            packSize: it.packSize,
-            supplier: it.supplier,
-            sku: it.sku,
-            expiryDate: it.expiryDate,
-            tagsJson: JSON.stringify(it.tags),
+          db.insert(schema.hitItems).values({
+            category,
+            item: it.item,
+            stock: it.stock,
+            store: it.store,
             sortOrder: i,
           }),
         );
+        if (hit.lastCountedDate) {
+          statements.push(
+            db.insert(schema.stockSnapshots).values({
+              date: hit.lastCountedDate,
+              item: it.item,
+              stock: it.stock,
+            }),
+          );
+        }
       });
+
+      // ---- Shopping List cache (mirrors saveList) + the exported
+      // check-off / Purchased state and one price observation per
+      // priced item, dated the export's refresh day. ----
+      const shopRefreshedAt = shop.refreshedAt
+        ? new Date(shop.refreshedAt)
+        : null;
+      statements.push(
+        db
+          .insert(schema.listMeta)
+          .values({
+            id: 1,
+            updatedStamp: shop.updatedStamp,
+            refreshedAt: shopRefreshedAt,
+          })
+          .onConflictDoUpdate({
+            target: schema.listMeta.id,
+            set: {
+              updatedStamp: shop.updatedStamp,
+              refreshedAt: shopRefreshedAt,
+            },
+          }),
+      );
+      const shopDay = shopRefreshedAt
+        ? shopRefreshedAt.toLocaleDateString("en-CA", {
+            timeZone: "America/Toronto",
+          })
+        : todayKeyToronto();
+      shop.items.forEach((it, i) => {
+        const { priceCents, savingsNote } = parsePrice(it.bestPriceRaw);
+        statements.push(
+          db.insert(schema.listItems).values({
+            section: canonicalSectionTitle(it.section),
+            item: it.item,
+            stock: it.stock,
+            usualStore: it.usualStore,
+            bestPriceRaw: it.bestPriceRaw,
+            priceCents,
+            savingsNote,
+            buyAt: it.buyAt,
+            endOfSale: it.endOfSale,
+            exactProduct: it.exactProduct,
+            sortOrder: i,
+          }),
+        );
+        if (it.checked) {
+          statements.push(
+            db.insert(schema.checkedItems).values({
+              itemKey: itemKey(canonicalSectionTitle(it.section), it.item),
+              checked: 1,
+              checkedAt: shopRefreshedAt ?? new Date(),
+              restockedAt: it.restocked
+                ? (shopRefreshedAt ?? new Date())
+                : null,
+            }),
+          );
+        }
+        if (priceCents != null) {
+          statements.push(
+            db.insert(schema.priceObservations).values({
+              item: it.item,
+              priceCents,
+              store: it.buyAt,
+              date: shopDay,
+              observedAt: shopRefreshedAt ?? new Date(),
+            }),
+          );
+        }
+      });
+
+      // ---- Meal Planner: meals with their protein groups and
+      // ingredient lists, then the picks (export ids preserved —
+      // they are the original database's ids and collide with
+      // nothing in an empty app). ----
+      planner.meals.forEach((meal, mealOrder) => {
+        statements.push(
+          db.insert(schema.meals).values({
+            id: meal.id,
+            name: meal.name,
+            note: meal.note,
+            mealType: meal.mealType,
+            sortOrder: mealOrder,
+          }),
+        );
+        meal.proteins.forEach((p, pi) => {
+          statements.push(
+            db.insert(schema.mealProteins).values({
+              id: p.id,
+              mealId: meal.id,
+              label: p.label,
+              sheetName: p.sheetName,
+              groupIndex: p.groupIndex,
+              sortOrder: pi,
+            }),
+          );
+        });
+        meal.ingredients.forEach((ing, ii) => {
+          statements.push(
+            db.insert(schema.mealIngredients).values({
+              id: ing.id,
+              mealId: meal.id,
+              name: ing.name,
+              quantity: ing.quantity,
+              unit: ing.unit,
+              sortOrder: ii,
+            }),
+          );
+        });
+      });
+      for (const pick of planner.picks) {
+        statements.push(
+          db.insert(schema.picks).values({
+            id: pick.id,
+            date: pick.date,
+            mealType: pick.mealType,
+            mealId: pick.mealId,
+            proteinId: pick.proteinId,
+            servings: pick.servings,
+            variant: pick.variant,
+          }),
+        );
+      }
+
+      // ---- BIT businesses + inventories (export ids preserved;
+      // TFS ids 210–2151 and Scoop ids 187–209 do not overlap). ----
+      for (const bitExport of [bitTfsExport, bitScoopExport]) {
+        const b = bitExport.business;
+        statements.push(
+          db.insert(schema.bitBusiness).values({
+            id: b.id,
+            businessType: b.type,
+            customType: b.customType,
+            name: b.name,
+            zonesJson: JSON.stringify(b.categories),
+            organizeBy: "category",
+            categoriesJson: JSON.stringify(b.categories),
+            freezersJson: JSON.stringify(b.freezers),
+            colorsJson: JSON.stringify(b.colors),
+            usesRequisition: b.usesRequisition ? 1 : 0,
+            division: b.division,
+            dutyOfficerName: b.dutyOfficerName,
+            approverName: b.approverName,
+            teamSize: b.teamSize,
+          }),
+        );
+        bitExport.items.forEach((it, i) => {
+          statements.push(
+            db.insert(schema.bitItems).values({
+              id: it.id,
+              businessId: b.id,
+              name: it.name,
+              category: it.category,
+              zone: it.zone,
+              onHand: it.onHand,
+              unit: it.unit,
+              par: it.par,
+              packSize: it.packSize,
+              supplier: it.supplier,
+              sku: it.sku,
+              expiryDate: it.expiryDate,
+              tagsJson: JSON.stringify(it.tags),
+              sortOrder: i,
+            }),
+          );
+        });
+      }
 
       // ---- BIT Sim 01 analytics dataset (The Daily Scoop). ----
       const ana = bitAnalyticsExport;
@@ -15292,7 +32035,7 @@ export const Actions = {
         }),
       );
 
-      // ---- Account settings (role + undo policy, as bundled). ----
+      // ---- Account settings (role + undo policy, as exported). ----
       statements.push(
         db.insert(schema.accountSettings).values({
           id: 1,
@@ -15300,6 +32043,8 @@ export const Actions = {
           policyJson: JSON.stringify(accountSettingsExport.policy),
         }),
       );
+      // Household setup: the export is null — no profile was ever
+      // stored, so there is nothing to load.
 
       // Run in chunks so no single batch is oversized.
       for (let i = 0; i < statements.length; i += 400) {
@@ -15308,8 +32053,931 @@ export const Actions = {
         if (first) await db.batch([first, ...rest]);
       }
       ctx.invalidateQueries();
-      return { imported: true, counts: await sampleDataCounts(ctx) };
+      return { imported: true, counts: await migrationCounts(ctx) };
     },
   }),
 
+  getMigrationVerification: defineAction({
+    description:
+      "Reports the live counts the Beta 0.01 handover brief (§3) verifies the migration against: HIT List total / in-stock / out-of-stock item names, cached Shopping List rows, Meal Planner meals and picks, TFS station 226 item and category counts, The Daily Scoop item count, and the analytics dataset's monthly rows. Read-only.",
+    request: z.object({}),
+    response: migrationCountsShape,
+    handler: async (ctx): Promise<z.infer<typeof migrationCountsShape>> => {
+      return await migrationCounts(ctx);
+    },
+  }),
+
+  getAppBackups: defineAction({
+    description:
+      "Lists the stored whole-app backups (Beta 0.29, Backups & safeguards in Settings), newest first: id, label, kind (manual = taken on request; safety = taken automatically right before a restore), when it was taken, file size, the headline counts it holds (tables, total rows, HIT items, shopping rows, meals, BIT businesses and items, receipt scans), and its cloud copy (provider, account, view link, when it landed, or the failure). Payloads are not included — downloadAppBackup returns one backup's file.",
+    request: z.object({}),
+    response: z.object({ backups: z.array(appBackupMetaShape) }),
+    handler: async (
+      ctx,
+    ): Promise<{ backups: AppBackupMeta[] }> => {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select({
+          id: schema.appBackups.id,
+          label: schema.appBackups.label,
+          kind: schema.appBackups.kind,
+          createdAt: schema.appBackups.createdAt,
+          byteSize: schema.appBackups.byteSize,
+          summary: schema.appBackups.summary,
+          cloudProvider: schema.appBackups.cloudProvider,
+          cloudAccount: schema.appBackups.cloudAccount,
+          cloudUrl: schema.appBackups.cloudUrl,
+          cloudBackedUpAt: schema.appBackups.cloudBackedUpAt,
+          cloudError: schema.appBackups.cloudError,
+        })
+        .from(schema.appBackups)
+        .orderBy(desc(schema.appBackups.id));
+      return { backups: rows.map(appBackupMeta) };
+    },
+  }),
+
+  createAppBackup: defineAction({
+    description:
+      "Takes a whole-app backup NOW (Beta 0.29): every app table on both sides (HIT lists and planner, every BIT business) serialized into one backup document, stored in the app's backup list (newest 12 kept) and returned as metadata. When a cloud is connected (Settings → Connect → Cloud), the backup is ALSO written to that cloud — the app's save path — and the metadata says where it went or why the cloud copy failed; a cloud failure never fails the backup. The backup file itself is fetched with downloadAppBackup. Fails cleanly, saving nothing, if any stored value can't be carried in a backup file.",
+    request: z.object({
+      label: z.string().trim().max(80).optional(),
+    }),
+    response: z.object({ backup: appBackupMetaShape }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ backup: AppBackupMeta }> => {
+      const db = ctx.db<typeof schema>();
+      const id = await storeAppBackup(
+        ctx,
+        "manual",
+        args.label?.trim() ? args.label.trim() : "Manual backup",
+      );
+      const [row] = await db
+        .select()
+        .from(schema.appBackups)
+        .where(eq(schema.appBackups.id, id));
+      if (!row) throw new Error("The backup was saved but couldn't be read back.");
+      return { backup: appBackupMeta(row) };
+    },
+  }),
+
+  downloadAppBackup: defineAction({
+    description:
+      "Returns one stored backup as a downloadable JSON file (Beta 0.29): the file name (hitbit-backup-<date>.json) and the backup document itself, exactly as stored. The user keeps the file outside the app and can restore from it later with restoreAppBackupFromFile. Reports ok:false when no backup has that id.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+      fileName: z.string().nullable(),
+      json: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: boolean;
+      error: string | null;
+      fileName: string | null;
+      json: string | null;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.appBackups)
+        .where(eq(schema.appBackups.id, args.id));
+      if (!row) {
+        return {
+          ok: false,
+          error: "That backup isn't in the list anymore.",
+          fileName: null,
+          json: null,
+        };
+      }
+      const { timeZone } = await loadAccountSettings(ctx);
+      const day = dayKeyInZone(row.createdAt, timeZone);
+      return {
+        ok: true,
+        error: null,
+        fileName: `hitbit-backup-${day}-${row.id}.json`,
+        json: row.payload,
+      };
+    },
+  }),
+
+  restoreAppBackup: defineAction({
+    description:
+      "Restores the whole app from one stored backup (Beta 0.29), replacing the current contents of every backed-up table on both sides. Safeguards: the backup is fully validated before anything changes; a safety backup of the CURRENT data is taken first (its id is returned, so the restore can itself be undone by restoring that one); afterwards every restored table's live row count is checked against the backup's counts and a mismatch is reported as a failure naming the safety backup. Restoring never touches app_backups itself or the photo files in blob storage.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: appBackupRestoreResponse,
+    handler: async (
+      ctx,
+      args,
+    ): Promise<AppBackupRestoreResult> => {
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.appBackups)
+        .where(eq(schema.appBackups.id, args.id));
+      if (!row) {
+        return {
+          ok: false,
+          error: "That backup isn't in the list anymore. Nothing was changed.",
+          safetyBackupId: null,
+          tablesRestored: 0,
+          rowsRestored: 0,
+        };
+      }
+      let payload: AppBackupPayload;
+      try {
+        payload = await validateAppBackupPayload(
+          ctx,
+          JSON.parse(row.payload) as unknown,
+        );
+      } catch (e) {
+        return {
+          ok: false,
+          error:
+            e instanceof Error
+              ? e.message
+              : "That backup couldn't be read. Nothing was changed.",
+          safetyBackupId: null,
+          tablesRestored: 0,
+          rowsRestored: 0,
+        };
+      }
+      return await performAppBackupRestore(ctx, payload);
+    },
+  }),
+
+  restoreAppBackupFromFile: defineAction({
+    description:
+      "Restores the whole app from a backup FILE the user uploads (Beta 0.29) — the JSON document downloadAppBackup produced. Same safeguards as restoreAppBackup: the file is parsed and fully validated before anything changes (a file that isn't an intact HitBit backup changes nothing and says why), a safety backup of the current data is taken first and its id returned, and restored table counts are verified against the file's counts afterwards.",
+    request: z.object({
+      json: z.string().min(2).max(60_000_000),
+    }),
+    response: appBackupRestoreResponse,
+    handler: async (
+      ctx,
+      args,
+    ): Promise<AppBackupRestoreResult> => {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(args.json) as unknown;
+      } catch {
+        return {
+          ok: false,
+          error:
+            "That file couldn't be read as a backup — it isn't valid backup data. Nothing was changed.",
+          safetyBackupId: null,
+          tablesRestored: 0,
+          rowsRestored: 0,
+        };
+      }
+      let payload: AppBackupPayload;
+      try {
+        payload = await validateAppBackupPayload(ctx, parsed);
+      } catch (e) {
+        return {
+          ok: false,
+          error:
+            e instanceof Error
+              ? e.message
+              : "That backup file couldn't be validated. Nothing was changed.",
+          safetyBackupId: null,
+          tablesRestored: 0,
+          rowsRestored: 0,
+        };
+      }
+      return await performAppBackupRestore(ctx, payload);
+    },
+  }),
+
+  deleteAppBackup: defineAction({
+    description:
+      "Deletes one stored backup from the backup list (Beta 0.29). Only the backup copy is removed — the app's live data is never touched. Reports ok:false when no backup has that id.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select({ id: schema.appBackups.id })
+        .from(schema.appBackups)
+        .where(eq(schema.appBackups.id, args.id));
+      if (!row) {
+        return { ok: false, error: "That backup isn't in the list anymore." };
+      }
+      await db
+        .delete(schema.appBackups)
+        .where(eq(schema.appBackups.id, args.id));
+      return { ok: true, error: null };
+    },
+  }),
+
+  getAppBackupCloudStatus: defineAction({
+    description:
+      "Reports the whole-app backups' cloud save path (2026-11-28): whether a cloud is connected (Settings → Connect → Cloud connects one per BIT business; the app backup uses the first connected business's cloud), and if so its provider, the connected account's label, the backup folder name and the business it belongs to — so the Backups page can say exactly where a backup will go, and can prompt to connect a cloud when none is connected.",
+    request: z.object({}),
+    response: z.object({
+      connected: z.boolean(),
+      provider: z.string().nullable(),
+      providerName: z.string().nullable(),
+      account: z.string().nullable(),
+      folderName: z.string().nullable(),
+      businessName: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+    ): Promise<{
+      connected: boolean;
+      provider: string | null;
+      providerName: string | null;
+      account: string | null;
+      folderName: string | null;
+      businessName: string | null;
+    }> => {
+      const found = await loadAppBackupCloud(ctx);
+      if (!found) {
+        return {
+          connected: false,
+          provider: null,
+          providerName: null,
+          account: null,
+          folderName: null,
+          businessName: null,
+        };
+      }
+      const { conn, businessName } = found;
+      return {
+        connected: true,
+        provider: conn.provider,
+        providerName:
+          BIT_CLOUD_PROVIDER_NAMES[conn.provider as BitCloudProviderId] ??
+          conn.provider,
+        account: conn.accountEmail,
+        folderName: conn.folderName,
+        businessName,
+      };
+    },
+  }),
+
+  retryAppBackupCloudSave: defineAction({
+    description:
+      "Saves one stored whole-app backup to the connected cloud (2026-11-28) — the retry for a backup whose cloud copy failed, and the way a backup taken before any cloud was connected gets its cloud copy. Reports ok:false when no cloud is connected or the upload fails (the failure is also recorded on the backup). The backup's updated metadata is returned.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+      backup: appBackupMetaShape.nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: boolean;
+      error: string | null;
+      backup: AppBackupMeta | null;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const outcome = await pushAppBackupToCloud(ctx, args.id);
+      const [row] = await db
+        .select()
+        .from(schema.appBackups)
+        .where(eq(schema.appBackups.id, args.id));
+      const backup = row ? appBackupMeta(row) : null;
+      if (outcome.status === "backed-up") {
+        return { ok: true, error: null, backup };
+      }
+      if (outcome.status === "not-connected") {
+        return {
+          ok: false,
+          error:
+            "No cloud is connected yet. Connect one in Settings → Connect → Cloud and the backup will save there.",
+          backup,
+        };
+      }
+      return { ok: false, error: outcome.error, backup };
+    },
+  }),
+
+  restoreAppBackupFromCloud: defineAction({
+    description:
+      "Restores the whole app from one stored backup's CLOUD copy (2026-11-28): the backup file is downloaded back from the connected cloud it was saved to, then restored with exactly the safeguards of restoreAppBackupFromFile — parsed and fully validated before anything changes (a copy that isn't an intact HitBit backup changes nothing and says why), a safety backup of the current data is taken first and its id returned, and restored table counts are verified afterwards. Reports ok:false when the backup has no cloud copy or no cloud is connected.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: appBackupRestoreResponse,
+    handler: async (
+      ctx,
+      args,
+    ): Promise<AppBackupRestoreResult> => {
+      const fail = (error: string): AppBackupRestoreResult => ({
+        ok: false,
+        error,
+        safetyBackupId: null,
+        tablesRestored: 0,
+        rowsRestored: 0,
+      });
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.appBackups)
+        .where(eq(schema.appBackups.id, args.id));
+      if (!row) {
+        return fail("That backup isn't in the list anymore. Nothing was changed.");
+      }
+      if (!row.cloudFileId || !row.cloudBackedUpAt) {
+        return fail(
+          "That backup has no copy in the cloud — restore it from the app's copy instead. Nothing was changed.",
+        );
+      }
+      const found = await loadAppBackupCloud(ctx);
+      if (!found) {
+        return fail(
+          "No cloud is connected, so the cloud copy can't be read. Connect the cloud in Settings → Connect → Cloud, or restore from the app's copy. Nothing was changed.",
+        );
+      }
+      const { conn } = found;
+      const session = await bitCloudSession(ctx, conn);
+      if ("error" in session) return fail(session.error);
+      const folder = await bitCloudEnsureFolder(ctx, conn, session);
+      if ("error" in folder) return fail(folder.error);
+      const down = await bitCloudDownloadFile(
+        conn,
+        session,
+        folder.folderRef,
+        row.cloudFileName ?? "",
+        row.cloudFileId,
+      );
+      if ("error" in down) {
+        return fail(
+          `The cloud copy couldn't be downloaded: ${down.error} Nothing was changed.`,
+        );
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(down.text) as unknown;
+      } catch {
+        return fail(
+          "The cloud copy couldn't be read as a backup — it isn't valid backup data. Nothing was changed.",
+        );
+      }
+      let payload: AppBackupPayload;
+      try {
+        payload = await validateAppBackupPayload(ctx, parsed);
+      } catch (e) {
+        return fail(
+          e instanceof Error
+            ? e.message
+            : "That cloud backup couldn't be validated. Nothing was changed.",
+        );
+      }
+      return await performAppBackupRestore(ctx, payload);
+    },
+  }),
+
+  // ---- Google Calendar clash check (HIT Meal Planner) ---------------
+  // The user's own Google Calendar, connected through the Muse
+  // google_calendar connector (declared capability: events.list,
+  // read). requestCalendarSync spawns a background task that reads
+  // the calendar through the connector and writes the events back
+  // through saveCalendarEvents; the Meal Planner reads the stored
+  // events through getCalendarState and flags meal picks a plan
+  // would negate (away days, eating out, events overlapping a
+  // meal's usual time). Any user connects their own calendar from
+  // HIT Settings → Connect — the same entry that holds the Cloud
+  // connection.
+
+  getCalendarState: defineAction({
+    description:
+      "Returns the Google Calendar connection state for the HIT Meal Planner clash check (status, connected account label, last synced time, any connect link waiting for the user) plus every synced calendar event in the current sync window, so the Meal Planner can flag meal plans a calendar plan would negate. A sync still marked running ten minutes after it started is stuck — its background task never reported back — so it is failed in place and reported as an error, which lets the planner start a fresh check instead of waiting on the dead one forever.",
+    request: z.object({}),
+    response: z.object({
+      status: z.enum([
+        "never",
+        "syncing",
+        "connected",
+        "not_connected",
+        "error",
+      ]),
+      accountLabel: z.string().nullable(),
+      note: z.string().nullable(),
+      connectUrl: z.string().nullable(),
+      lastSyncedAt: z.string().nullable(),
+      events: z.array(
+        z.object({
+          id: z.number(),
+          title: z.string(),
+          calendarName: z.string(),
+          date: z.string(),
+          endDate: z.string(),
+          allDay: z.boolean(),
+          startTime: z.string().nullable(),
+          endTime: z.string().nullable(),
+          location: z.string().nullable(),
+        }),
+      ),
+    }),
+    handler: async (ctx) => {
+      const db = ctx.db<typeof schema>();
+      let [state] = await db.select().from(schema.calendarSyncState);
+      // Stuck-sync recovery (Derek's failed phone check,
+      // 2026-11-28): a sync whose background task never called
+      // saveCalendarEvents leaves the state at "syncing"
+      // forever — no events land, no clash ever flags, and the
+      // planner's own re-check never fires for a "syncing"
+      // state, so the check silently never happens. Ten
+      // minutes is the same stuck threshold requestCalendarSync
+      // already uses before it will restart one: past it, fail
+      // the dead sync in place and report an error, so the
+      // planner's re-check-on-open (which fires for "error")
+      // starts a genuinely fresh sync.
+      if (
+        state?.status === "syncing" &&
+        Date.now() - state.updatedAt.getTime() > 10 * 60_000
+      ) {
+        await db
+          .update(schema.calendarSyncState)
+          .set({
+            status: "error",
+            note: "The last calendar check didn't finish — a fresh check will start on its own, or tap Try again.",
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.calendarSyncState.id, 1));
+        [state] = await db.select().from(schema.calendarSyncState);
+      }
+      const rows = await db
+        .select()
+        .from(schema.calendarEvents)
+        .orderBy(asc(schema.calendarEvents.date));
+      return {
+        status: (state?.status ?? "never") as
+          | "never"
+          | "syncing"
+          | "connected"
+          | "not_connected"
+          | "error",
+        accountLabel: state?.accountLabel ?? null,
+        note: state?.note ?? null,
+        connectUrl: state?.connectUrl ?? null,
+        lastSyncedAt: state?.lastSyncedAt
+          ? state.lastSyncedAt.toISOString()
+          : null,
+        events: rows.map((r) => ({
+          id: r.id,
+          title: r.title,
+          calendarName: r.calendarName,
+          date: r.date,
+          endDate: r.endDate,
+          allDay: r.allDay === 1,
+          startTime: r.startTime,
+          endTime: r.endTime,
+          location: r.location,
+        })),
+      };
+    },
+  }),
+
+  requestCalendarSync: defineAction({
+    description:
+      "Starts (or resumes) a Google Calendar sync for the Meal Planner clash check: a background task reads the user's calendars through the Google Calendar connector and saves the events via saveCalendarEvents. A sync already running, or one finished in the last 15 minutes, is not restarted. When the calendar isn't connected yet, the task saves the not-connected state (with the connect link when Google offers one) for the Connect page to show.",
+    request: z.object({}),
+    response: z.object({ started: z.boolean() }),
+    handler: async (ctx) => {
+      const db = ctx.db<typeof schema>();
+      const settings = await loadAccountSettings(ctx);
+      const tz = settings.timeZone;
+      const [state] = await db.select().from(schema.calendarSyncState);
+      const now = Date.now();
+      if (
+        state?.status === "syncing" &&
+        now - state.updatedAt.getTime() < 10 * 60_000
+      ) {
+        return { started: false };
+      }
+      if (
+        state?.status === "connected" &&
+        state.lastSyncedAt &&
+        now - state.lastSyncedAt.getTime() < 15 * 60_000
+      ) {
+        return { started: false };
+      }
+      // Sync window: a BACK search and a FORWARD search across
+      // the planner's visible range (Derek, 2026-11-28) — the
+      // fetch runs in both directions from today, month-aligned
+      // three months each way (the 1st of the month three months
+      // ago through the last day of the month three months
+      // ahead), so the plan marks and clash flags populate for
+      // the past days of the months the planner shows, not only
+      // from today forward. (The earlier window reached only a
+      // week back, so most of the current month behind today
+      // never carried a mark.) Computed in the app's zone.
+      const todayKey = todayKeyToronto(tz);
+      const [ty = 1970, tm = 1] = todayKey.split("-").map(Number);
+      const fromDate = new Date(Date.UTC(ty, tm - 1 - 3, 1));
+      const toDate = new Date(Date.UTC(ty, tm - 1 + 4, 0));
+      const isoDay = (d: Date) => d.toISOString().slice(0, 10);
+      const windowFrom = isoDay(fromDate);
+      const windowTo = isoDay(toDate);
+      const upsertState = async (
+        status: string,
+        note: string | null,
+      ): Promise<void> => {
+        if (state) {
+          await db
+            .update(schema.calendarSyncState)
+            .set({ status, note, updatedAt: new Date() })
+            .where(eq(schema.calendarSyncState.id, 1));
+        } else {
+          await db.insert(schema.calendarSyncState).values({
+            id: 1,
+            status,
+            note,
+            updatedAt: new Date(),
+          });
+        }
+      };
+      await upsertState("syncing", null);
+      // A restart past the stuck threshold is retrying a task
+      // that never reported back: give it a one-off dedupe key
+      // so a genuinely fresh task spawns instead of the dead
+      // one being resumed. Ordinary syncs keep the stable key,
+      // which resumes a live task rather than duplicating it.
+      const stuckRetry =
+        state?.status === "syncing" &&
+        now - state.updatedAt.getTime() >= 10 * 60_000;
+      const task = await ctx.agent.spawnTask(
+        [
+          "Read the user's Google Calendar for a meal-planning app, using the Google Calendar connector (the hatch_gws_cli calendar commands described in its connector doc). Do not create, change, or delete any calendar event — this is a read-only sync.",
+          "",
+          `1. Run the connector's status command first. If Google Calendar is NOT connected, get the connect_url it returns and call the saveCalendarEvents action exactly once with { status: "not_connected", connectUrl: <that URL, copied exactly>, note: "Google Calendar isn't connected yet.", events: [] } — then stop. If status itself fails, call saveCalendarEvents once with { status: "error", note: "Google Calendar couldn't be reached.", events: [] } and stop.`,
+          `2. If connected, note the connected account's display name or email for the accountLabel. List the user's calendars (calendarList list), then for EACH visible calendar list its events with events list using params {"calendarId": "<that calendar's id>", "timeMin": "${windowFrom}T00:00:00Z", "timeMax": "${windowTo}T23:59:59Z", "singleEvents": true, "orderBy": "startTime"}, following nextPageToken until none remains.`,
+          `3. Convert every event to the app's time zone, ${tz}: use each event's user_local start/end the connector returns. For each event produce: externalId "<calendarId>:<eventId>", calendarName (the calendar's summary/name), title (the event summary; "(No title)" when blank), date (yyyy-mm-dd of the local start), endDate (yyyy-mm-dd of the event's LAST day in ${tz} — for an all-day event Google's end date is exclusive, so subtract one day; for a timed event it is the local end date, or the start date when the event ends exactly at midnight), allDay (true only for date-based all-day events), startTime / endTime ("HH:MM" 24-hour local, or null for all-day events), location (or null). Skip events the user declined (their own responseStatus is declined) and skip cancelled events.`,
+          `4. Call the saveCalendarEvents action exactly once with { status: "connected", accountLabel: <the account display name or email, or null>, windowFrom: "${windowFrom}", windowTo: "${windowTo}", events: [ ...every converted event... ] }.`,
+          "Do not edit anything else.",
+        ].join("\n"),
+        {
+          expectsAction: "saveCalendarEvents",
+          dedupeKey: stuckRetry
+            ? `hit-calendar-sync-retry-${now}`
+            : "hit-calendar-sync",
+        },
+      );
+      if (!task.ok) {
+        await upsertState(
+          "error",
+          "The calendar check couldn't be started. Try again.",
+        );
+        return { started: false };
+      }
+      return { started: true };
+    },
+  }),
+
+  saveCalendarEvents: defineAction({
+    description:
+      "Saves the result of a Google Calendar sync for the Meal Planner clash check (called by the background sync task): on a connected sync it replaces the stored events inside the sync window with the events just read, so events removed from Google disappear here too, and records the connection state (status, account, last synced time, connect link when Google Calendar still needs connecting).",
+    request: z.object({
+      status: z.enum(["connected", "not_connected", "error"]),
+      accountLabel: z.string().max(200).nullable().default(null),
+      note: z.string().max(500).nullable().default(null),
+      connectUrl: z.string().max(2000).nullable().default(null),
+      windowFrom: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/)
+        .nullable()
+        .default(null),
+      windowTo: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/)
+        .nullable()
+        .default(null),
+      events: z
+        .array(
+          z.object({
+            externalId: z.string().min(1).max(500),
+            calendarName: z.string().max(200).default(""),
+            title: z.string().min(1).max(500),
+            date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+            endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+            allDay: z.boolean().default(false),
+            startTime: z
+              .string()
+              .regex(/^\d{2}:\d{2}$/)
+              .nullable()
+              .default(null),
+            endTime: z
+              .string()
+              .regex(/^\d{2}:\d{2}$/)
+              .nullable()
+              .default(null),
+            location: z.string().max(300).nullable().default(null),
+          }),
+        )
+        .max(2000)
+        .default([]),
+    }),
+    response: okResponse,
+    handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
+      const db = ctx.db<typeof schema>();
+      const now = new Date();
+      if (args.status === "connected") {
+        const from = args.windowFrom;
+        const to = args.windowTo;
+        if (from && to) {
+          await db
+            .delete(schema.calendarEvents)
+            .where(
+              and(
+                gte(schema.calendarEvents.date, from),
+                lte(schema.calendarEvents.date, to),
+              ),
+            );
+        } else {
+          await db.delete(schema.calendarEvents);
+        }
+        const seen = new Set<string>();
+        // The same event can arrive twice when it sits on two of
+        // the user's calendars (an invite copy beside the
+        // original): identical title + day + times is one plan,
+        // so it is stored once.
+        const seenShape = new Set<string>();
+        const statements: BatchItem<"sqlite">[] = [];
+        for (const e of args.events) {
+          if (seen.has(e.externalId)) continue;
+          seen.add(e.externalId);
+          const shape = `${e.title}|${e.date}|${e.endDate}|${e.allDay ? "allday" : `${e.startTime ?? ""}-${e.endTime ?? ""}`}`;
+          if (seenShape.has(shape)) continue;
+          seenShape.add(shape);
+          statements.push(
+            db.insert(schema.calendarEvents).values({
+              externalId: e.externalId,
+              calendarName: e.calendarName,
+              title: e.title,
+              date: e.date,
+              endDate: e.endDate >= e.date ? e.endDate : e.date,
+              allDay: e.allDay ? 1 : 0,
+              startTime: e.allDay ? null : e.startTime,
+              endTime: e.allDay ? null : e.endTime,
+              location: e.location,
+              fetchedAt: now,
+            }),
+          );
+        }
+        const [first, ...rest] = statements;
+        if (first) await db.batch([first, ...rest]);
+      }
+      const [state] = await db.select().from(schema.calendarSyncState);
+      const values = {
+        status: args.status,
+        accountLabel:
+          args.status === "connected"
+            ? args.accountLabel
+            : (state?.accountLabel ?? null),
+        note: args.note,
+        connectUrl:
+          args.status === "not_connected" ? args.connectUrl : null,
+        windowFrom:
+          args.status === "connected"
+            ? args.windowFrom
+            : (state?.windowFrom ?? null),
+        windowTo:
+          args.status === "connected"
+            ? args.windowTo
+            : (state?.windowTo ?? null),
+        lastSyncedAt:
+          args.status === "connected"
+            ? now
+            : (state?.lastSyncedAt ?? null),
+        updatedAt: now,
+      };
+      if (state) {
+        await db
+          .update(schema.calendarSyncState)
+          .set(values)
+          .where(eq(schema.calendarSyncState.id, 1));
+      } else {
+        await db
+          .insert(schema.calendarSyncState)
+          .values({ id: 1, ...values });
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  disconnectCalendar: defineAction({
+    description:
+      "Disconnects Google Calendar from the Meal Planner clash check as far as the app controls it: every synced calendar event is removed and the connection state is reset to not connected, so no day is flagged from calendar plans until the user connects again.",
+    request: z.object({}),
+    response: okResponse,
+    handler: async (ctx): Promise<z.infer<typeof okResponse>> => {
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.calendarEvents);
+      const [state] = await db.select().from(schema.calendarSyncState);
+      const values = {
+        status: "not_connected",
+        accountLabel: null,
+        note: null,
+        connectUrl: null,
+        windowFrom: null,
+        windowTo: null,
+        lastSyncedAt: null,
+        updatedAt: new Date(),
+      };
+      if (state) {
+        await db
+          .update(schema.calendarSyncState)
+          .set(values)
+          .where(eq(schema.calendarSyncState.id, 1));
+      } else {
+        await db
+          .insert(schema.calendarSyncState)
+          .values({ id: 1, ...values });
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  // ---- Gmail connection (HIT Settings → Connect) ---------------------
+  // Offered beside the Cloud and Google Calendar connections in the
+  // one Connect page. The connection itself is the user's own Gmail
+  // through the Muse Gmail connector: requestGmailConnect spawns a
+  // background task that runs the connector's status, and
+  // saveGmailState records the honest result — connected (with the
+  // account's display name), not connected (with the connect_url
+  // Google offers, shown in the app so the user can tap it), or an
+  // error when Google refuses the connection (e.g. access denied).
+  // No mail content is read or stored by these actions.
+
+  getGmailState: defineAction({
+    description:
+      "Returns the Gmail connection state shown in HIT Settings → Connect: status (never checked, checking, connected, not connected, or error), the connected account's label, any note (including Google refusing the connection), and the connect link when one is waiting for the user to tap.",
+    request: z.object({}),
+    response: z.object({
+      status: z.enum([
+        "never",
+        "checking",
+        "connected",
+        "not_connected",
+        "error",
+      ]),
+      accountLabel: z.string().nullable(),
+      note: z.string().nullable(),
+      connectUrl: z.string().nullable(),
+      lastCheckedAt: z.string().nullable(),
+    }),
+    handler: async (ctx) => {
+      const db = ctx.db<typeof schema>();
+      const [state] = await db.select().from(schema.gmailConnectionState);
+      return {
+        status: (state?.status ?? "never") as
+          | "never"
+          | "checking"
+          | "connected"
+          | "not_connected"
+          | "error",
+        accountLabel: state?.accountLabel ?? null,
+        note: state?.note ?? null,
+        connectUrl: state?.connectUrl ?? null,
+        lastCheckedAt: state?.lastCheckedAt
+          ? state.lastCheckedAt.toISOString()
+          : null,
+      };
+    },
+  }),
+
+  requestGmailConnect: defineAction({
+    description:
+      "Checks (and, when the user still needs to sign in, surfaces) the Gmail connection for HIT Settings → Connect: spawns a background task that runs the Gmail connector's status and saves the honest result via saveGmailState — connected with the account label, not connected with Google's connect link for the user to tap, or the error Google returned. A check already running is not restarted.",
+    request: z.object({}),
+    response: z.object({ started: z.boolean() }),
+    handler: async (ctx) => {
+      const db = ctx.db<typeof schema>();
+      const [state] = await db.select().from(schema.gmailConnectionState);
+      if (
+        state?.status === "checking" &&
+        Date.now() - state.updatedAt.getTime() < 10 * 60_000
+      ) {
+        return { started: false };
+      }
+      const upsertState = async (
+        status: string,
+        note: string | null,
+      ): Promise<void> => {
+        if (state) {
+          await db
+            .update(schema.gmailConnectionState)
+            .set({ status, note, updatedAt: new Date() })
+            .where(eq(schema.gmailConnectionState.id, 1));
+        } else {
+          await db.insert(schema.gmailConnectionState).values({
+            id: 1,
+            status,
+            note,
+            updatedAt: new Date(),
+          });
+        }
+      };
+      await upsertState("checking", null);
+      const task = await ctx.agent.spawnTask(
+        [
+          "Check whether the user's Gmail is connected, for an app's Connect page, using the Gmail connector (the hatch_gws_cli gmail commands described in its connector doc). Do not read, search, send, or change any mail — this is a connection check only.",
+          "",
+          "1. Run the connector's status command. If Gmail IS connected, also run the accounts command if needed to get the connected account's display name or email, then call the saveGmailState action exactly once with { status: \"connected\", accountLabel: <that display name or email, or null> } and stop.",
+          "2. If Gmail is NOT connected and status returns a connect_url, call saveGmailState exactly once with { status: \"not_connected\", connectUrl: <that URL, copied exactly>, note: \"Gmail isn't connected yet.\" } and stop.",
+          "3. If status fails, or Google refuses the connection (for example an access_denied error), call saveGmailState exactly once with { status: \"error\", note: <one short plain sentence saying what Google reported, e.g. \"Google refused the connection (access denied).\"> } and stop.",
+          "Do not edit anything else.",
+        ].join("\n"),
+        {
+          expectsAction: "saveGmailState",
+          dedupeKey: "hit-gmail-connect",
+        },
+      );
+      if (!task.ok) {
+        await upsertState(
+          "error",
+          "The Gmail check couldn't be started. Try again.",
+        );
+        return { started: false };
+      }
+      return { started: true };
+    },
+  }),
+
+  saveGmailState: defineAction({
+    description:
+      "Saves the result of a Gmail connection check (called by the background task requestGmailConnect spawns): the honest connection status, the connected account's label, any note such as Google refusing with access denied, and the connect link when Gmail still needs connecting.",
+    request: z.object({
+      status: z.enum(["connected", "not_connected", "error"]),
+      accountLabel: z.string().max(200).nullable().default(null),
+      note: z.string().max(500).nullable().default(null),
+      connectUrl: z.string().max(2000).nullable().default(null),
+    }),
+    response: okResponse,
+    handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
+      const db = ctx.db<typeof schema>();
+      const [state] = await db.select().from(schema.gmailConnectionState);
+      const now = new Date();
+      const values = {
+        status: args.status,
+        accountLabel:
+          args.status === "connected"
+            ? args.accountLabel
+            : (state?.accountLabel ?? null),
+        note: args.note,
+        connectUrl: args.status === "not_connected" ? args.connectUrl : null,
+        lastCheckedAt: now,
+        updatedAt: now,
+      };
+      if (state) {
+        await db
+          .update(schema.gmailConnectionState)
+          .set(values)
+          .where(eq(schema.gmailConnectionState.id, 1));
+      } else {
+        await db
+          .insert(schema.gmailConnectionState)
+          .values({ id: 1, ...values });
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  disconnectGmail: defineAction({
+    description:
+      "Disconnects Gmail from the app as far as the app controls it: the stored connection state is reset to not connected and the account label cleared, so the Connect page shows Gmail as not connected until the user connects again.",
+    request: z.object({}),
+    response: okResponse,
+    handler: async (ctx): Promise<z.infer<typeof okResponse>> => {
+      const db = ctx.db<typeof schema>();
+      const [state] = await db.select().from(schema.gmailConnectionState);
+      const values = {
+        status: "not_connected",
+        accountLabel: null,
+        note: null,
+        connectUrl: null,
+        lastCheckedAt: null,
+        updatedAt: new Date(),
+      };
+      if (state) {
+        await db
+          .update(schema.gmailConnectionState)
+          .set(values)
+          .where(eq(schema.gmailConnectionState.id, 1));
+      } else {
+        await db
+          .insert(schema.gmailConnectionState)
+          .values({ id: 1, ...values });
+      }
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
 } satisfies ActionsModule;
