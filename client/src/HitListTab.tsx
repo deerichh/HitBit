@@ -7,9 +7,62 @@ useState,
 } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type ApiResponse } from "./api";
-import { ActorTag } from "./AccountPolicy";
-import { RefreshProgress } from "./RefreshProgress";
-import { INFO_BUTTON_STYLE, useHoldInfo } from "./popupHooks";
+import {
+  enqueueOutbox,
+  hitOutboxFold,
+  mintOpId,
+  outboxPendingCount,
+  useOutbox,
+} from "./offlineOutbox";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import type { Actions } from "../../server/src/actions";
+import {
+BARCODE_VIEWFINDER,
+barcodeCameraSupported,
+digitalZoomRegion,
+startLiveBarcodeDecode,
+type BarcodeBox,
+} from "./barcodeDecode";
+import {
+CameraZoomControls,
+useCameraZoom,
+} from "./cameraZoom";
+import { fileToBase64 } from "@hatch/space-sdk/client";
+import { RingWheel } from "./RingWheel";
+import { StarterPacks } from "./StarterPacks";
+import { InfoButton, InfoText } from "./InfoButton";
+import {
+useVoiceSearch,
+VoiceMicButton,
+VoiceSearchStatus,
+} from "./VoiceSearch";
+import {
+  devicePermissionDeniedMessage,
+  devicePermissionState,
+} from "./devicePermissions";
+import {
+bestVoiceMatch,
+parseVoiceUpdate,
+VoiceUpdateConfirmCard,
+VoiceUpdateTopPopup,
+wordMatchScore,
+} from "./voiceUpdate";
+import {
+INFO_BUTTON_STYLE,
+useHoldInfo,
+useTapAwayDismiss,
+} from "./popupHooks";
+import { fmtDateDMY, todayKeyInZone } from "./dateFormat";
+import {
+  clearStocktakeRequest,
+  useStocktakeRequested,
+} from "./stocktakeRequest";
+import { FitItemName } from "./FitItemName";
+import { AnimatedDropdown } from "./AnimatedDropdown";
+import { BarcodeContributeCard } from "./BarcodeContribute";
+import { TopPopupShell } from "./TopPopup";
+
+const FIELDS = actionFields<typeof Actions>();
 
 type HitData = ApiResponse<typeof api, "getHitList">;
 type HitItem = HitData["items"][number];
@@ -67,17 +120,61 @@ function stockPill(stock: number) {
   };
 }
 
-// Item names that fit the single-line row keep the standard 14px;
-// longer names step down in size so the FULL name shows instead of
-// being ellipsized (e.g. "Jamaican Beef Patties").
-function nameFontSize(name: string): number {
-  const len = name.length;
-  if (len <= 16) return 14;
-  if (len <= 20) return 13;
-  if (len <= 24) return 12;
-  if (len <= 28) return 11;
-  return 10.5;
+/**
+ * The pending-delta chip on an item's row ("+2" / "−1"): it
+ * pops up when stock is changed from the items list / search
+ * dropdown steppers. While a press flash is active (see
+ * flashPress in HitListTab) it shows that press's change — a
+ * plus number for + presses, a negative number for − presses;
+ * otherwise it shows how much is waiting for the sheet to
+ * catch up. Derek's request: the number fades away after
+ * five seconds. The fade is visual only — the pending change
+ * itself still stands and still syncs; a new change to the
+ * item brings the chip back and restarts the five seconds.
+ *
+ * The fade itself is the pure CSS animation .pending-delta-chip
+ * (theme.css): Derek reported the earlier JS-timer + opacity
+ * version never faded on his phone, so the visual fade no
+ * longer depends on a timer or a state flip. The timer below
+ * only cleans up afterwards — it unmounts the chip just after
+ * the animation ends (and is the removal path under
+ * prefers-reduced-motion, where the animation is off). The
+ * parent keys the chip by its delta, so a new change remounts
+ * it and both the animation and the timer restart.
+ */
+function PendingDeltaChip({
+  delta,
+  title,
+}: {
+  delta: number;
+  title: string;
+}) {
+  const [gone, setGone] = useState(false);
+  useEffect(() => {
+    setGone(false);
+    const t = window.setTimeout(() => setGone(true), 5100);
+    return () => window.clearTimeout(t);
+  }, [delta]);
+  if (gone) return null;
+  return (
+    <span
+      className="pending-delta-chip shrink-0 rounded-full px-1.5 py-0.5 text-[13px] font-bold leading-none"
+      style={{
+        backgroundColor: "var(--amber-soft)",
+        color: "var(--amber)",
+      }}
+      title={title}
+    >
+      {delta > 0 ? `+${delta}` : delta}
+    </span>
+  );
 }
+
+// Item names are sized to their row via FitItemName
+// (FitItemName.tsx): the name shares its line with the store
+// label and its font grows up to 18px (a bit under the category font size)
+// at most, shrinking when needed so it always fits the width
+// it's given in full — never truncated (Derek's request).
 
 // Store names get the same shrink-to-fit treatment as item names:
 // the standard size is 13px (the row's text-xs), and longer store
@@ -120,15 +217,15 @@ function textWidth(text: string, font: string): number {
 }
 
 /**
- * The row's store label. Starts at the length-based tier above,
- * then measures the row's left-hand group (item name + any chips +
- * this label) against the space the flex row actually gives it and
- * steps the font down in half-pixel decrements until the whole
- * group fits — so the complete store name is always visible on the
- * one line, never ellipsized and never spilling under the star /
- * stock stepper on the right. Re-fits when the group resizes (e.g.
- * the stocktake controls change the space available). 6.5px is the
- * floor: below that the label would be unreadable.
+ * The row's store label. It sits on the item name's line, in a
+ * box capped at half that line (the name takes the rest).
+ * Starts at the length-based tier above, then measures the label
+ * against the space its box actually gives it and steps the font
+ * down in half-pixel decrements until it fits — so the complete
+ * store name is always visible on the one line, never ellipsized
+ * and never spilling over the item name beside it. Re-fits when
+ * the box resizes. 6.5px is the floor: below that the label
+ * would be unreadable.
  *
  * If the name STILL cannot fit at the 6.5px floor (the extreme
  * corner: a very long item name plus chips plus the longest store
@@ -168,8 +265,10 @@ function StoreName({ store, fitKey }: { store: string; fitKey: string }) {
   const [shown, setShown] = useState(store.length);
   const [fbSize, setFbSize] = useState(FALLBACK_SIZES[0] ?? 12);
   const acronym = storeAcronym(store);
-  // Full-name popup: hold-to-show on the info button beside the
-  // label (Beta 0.04, audit #6 — see popupHooks).
+  // Full-name popup: the app's one info-popup spec on the info
+  // button beside the label (popupHooks) — a one-line name
+  // latches open on a tap; a name long enough to wrap past two
+  // rows is hold-to-show.
   const hold = useHoldInfo();
 
   const infoButton = (
@@ -182,12 +281,12 @@ function StoreName({ store, fitKey }: { store: string; fitKey: string }) {
       style={{
         width: 18,
         height: 18,
-        // Overrides the global 2rem button minimum in theme.css so
+        // Overrides the global 3rem button minimum in theme.css so
         // the button stays small enough to live inside the label's
         // existing space. The visible box — and so the label-fit
         // measurement, which includes this button — stays 18×18;
-        // the .hit24 overlay (theme.css, audit #10) grows the
-        // tappable area to 24×24 without touching the layout, so
+        // the .hit24 overlay (theme.css) grows the tappable area
+        // to the 48px standard without touching the layout, so
         // the row stays one line at the same height.
         minHeight: 18,
         padding: 0,
@@ -203,9 +302,10 @@ function StoreName({ store, fitKey }: { store: string; fitKey: string }) {
 
   const fullNamePopup = hold.visible ? (
     <span
+      ref={hold.popupRef}
       role="tooltip"
       data-store-full-name=""
-      className="pointer-events-none absolute bottom-full left-0 z-50 mb-1 whitespace-nowrap rounded-lg border px-2.5 py-1.5 font-semibold shadow-lg"
+      className="info-popover pointer-events-none absolute bottom-full left-0 z-50 mb-1 max-w-[calc(100vw-2rem)] rounded-lg border px-2.5 py-1.5 font-semibold break-words shadow-lg"
       style={{
         backgroundColor: "var(--surface)",
         color: "var(--text)",
@@ -380,18 +480,6 @@ function StoreName({ store, fitKey }: { store: string; fitKey: string }) {
   );
 }
 
-function formatSynced(iso: string | null): string {
-  if (!iso) return "Not synced yet";
-  const d = new Date(iso);
-  return `Synced ${d.toLocaleDateString("en-CA", {
-    month: "short",
-    day: "numeric",
-  })} · ${d.toLocaleTimeString("en-CA", {
-    hour: "numeric",
-    minute: "2-digit",
-  })}`;
-}
-
 function formatMoney(cents: number): string {
   return `$${(cents / 100).toFixed(2)}`;
 }
@@ -403,12 +491,9 @@ function formatMoney(cents: number): string {
 function daysUntilExpiry(dateKey: string): number {
   const [y = 1970, m = 1, d = 1] = dateKey.split("-").map(Number);
   const target = new Date(y, m - 1, d).getTime();
-  const now = new Date();
-  const today = new Date(
-    now.getFullYear(),
-    now.getMonth(),
-    now.getDate(),
-  ).getTime();
+  // "Today" is the app zone's today (the one app-wide clock).
+  const [ty = 1970, tm = 1, td = 1] = todayKeyInZone().split("-").map(Number);
+  const today = new Date(ty, tm - 1, td).getTime();
   return Math.round((target - today) / 86_400_000);
 }
 
@@ -441,14 +526,11 @@ function expiryChip(
   return null;
 }
 
-/** "2026-11-20" -> "Nov 20, 2026" for the Expiring soon panel. */
+/** "2026-11-20" -> "[20/11/26]" (the app's date setup) for the
+    Expiring soon panel. */
 function formatExpiryDate(dateKey: string): string {
   const [y = 1970, m = 1, d = 1] = dateKey.split("-").map(Number);
-  return new Date(y, m - 1, d).toLocaleDateString("en-CA", {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-  });
+  return fmtDateDMY(new Date(y, m - 1, d));
 }
 
 const recheckButtonClass =
@@ -563,11 +645,15 @@ const fieldInputStyle = {
 function AddItemForm({
   categories,
   stores,
+  existingItems,
   onClose,
   onAdded,
 }: {
   categories: string[];
   stores: string[];
+  /** The items already on the HIT List, for the manual-entry
+      back search (see backSearchMatches below). */
+  existingItems: HitItem[];
   onClose: () => void;
   onAdded: (category: string) => void;
 }) {
@@ -591,10 +677,18 @@ function AddItemForm({
   // resolves to a product pre-fills the formal name; an unresolved
   // code still lands in the SKU field for a manual name. A scan
   // never saves anything by itself.
+  //
+  // The camera scan is NUMBERS-FOCUSED (Derek, 2026-11-19):
+  // decoding the bars kept failing to lock on on his phone, so
+  // the camera now reads the digits printed UNDER the barcode
+  // instead — a captured frame (or a picked photo) goes to
+  // scanHitBarcodePhoto, which reads the digit strip, and the
+  // digits are used only when they pass the barcode check
+  // digit, so a misread digit can't become a wrong lookup.
   type ScanState =
     | { kind: "pending"; code: string }
     | { kind: "existing"; item: string }
-    | { kind: "found"; formalName: string }
+    | { kind: "found"; formalName: string; note: string | null }
     | { kind: "unresolved" }
     | { kind: "failed"; message: string };
   const [barcode, setBarcode] = useState("");
@@ -603,7 +697,46 @@ function AddItemForm({
   const [cameraOn, setCameraOn] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const detectTimerRef = useRef<number | null>(null);
+  // Pattern locator (Derek's direction, 2026-11-19): while
+  // the camera is up, the shared live decoder scans the WHOLE
+  // view for a barcode pattern — the phone stays at a normal,
+  // focusable distance instead of being pushed close to fit
+  // the small guide frame. When a pattern is located, its box
+  // (display fractions) shows as the lock-on highlight, and
+  // once it has held for the decoder's lock-on moment the
+  // numbers read fires on its own, cropped to the located
+  // pattern plus the digit strip under it. The decoded bars
+  // themselves are never used here — the numbers read stays
+  // the read, exactly as established; the locator only aims
+  // it. The manual "Read the numbers" button remains for a
+  // label the locator keeps missing.
+  const [locatedBox, setLocatedBox] = useState<BarcodeBox | null>(
+    null,
+  );
+  const locatedBoxRef = useRef<BarcodeBox | null>(null);
+  const locatorStopRef = useRef<(() => void) | null>(null);
+  const autoReadRef = useRef(false);
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
+  // Camera zoom (Derek, 2026-11-19): pinch on the viewfinder
+  // or the slider under it; the camera's own zoom where the
+  // device offers it, digital centre-zoom otherwise — and
+  // the captured frame is cropped to the framed, zoomed
+  // region, so the zoomed view is what gets read.
+  const zoomCtl = useCameraZoom();
+  // The camera block, scrolled into view when the camera
+  // opens (Derek, 2026-11-19) so the capture area is on
+  // screen without hunting for it.
+  const finderRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!cameraOn) return;
+    const t = window.setTimeout(() => {
+      finderRef.current?.scrollIntoView({
+        behavior: "smooth",
+        block: "center",
+      });
+    }, 80);
+    return () => window.clearTimeout(t);
+  }, [cameraOn]);
 
   const lookup = useMutation({
     mutationFn: async (code: string) =>
@@ -643,7 +776,7 @@ function AddItemForm({
         setScan({ kind: "existing", item: d.matchedItem });
       } else if (d.formalName) {
         setFormalName(d.formalName);
-        setScan({ kind: "found", formalName: d.formalName });
+        setScan({ kind: "found", formalName: d.formalName, note: d.note });
       } else {
         setScan({ kind: "unresolved" });
       }
@@ -657,36 +790,127 @@ function AddItemForm({
     }
   }, [pendingCode, barcodeResult.data]);
 
-  const bumpExisting = useMutation({
-    mutationFn: async (item: string) =>
-      await api.adjustStock({ item, delta: 1 }),
-    onSuccess: () => {
+  // The barcode stock-bump (+1 to an item already on the
+  // list): online it lands at once; with no connection the +1
+  // is recorded in the on-device outbox under the op id minted
+  // for the attempt and syncs when the connection returns —
+  // the bump counts either way, so the "Added 1" state shows
+  // the same. A server refusal (the item is gone) shows
+  // nothing, as before.
+  const [bumpBusy, setBumpBusy] = useState(false);
+  const bumpExistingItem = (item: string, after?: () => void) => {
+    const opId = mintOpId();
+    const queueBump = () =>
+      enqueueOutbox({
+        id: opId,
+        kind: "hitStock",
+        via: "adjust",
+        item,
+        delta: 1,
+        viaVoice: false,
+        label: `${item} +1 — count`,
+      });
+    const done = () => {
       setBumped(true);
+      if (after) after();
       queryClient.invalidateQueries({ queryKey: ["hit"] });
-    },
-  });
+      // A +1 restock can lift the item out of the Shopping
+      // List's Out of Stock section — refresh the list too.
+      queryClient.invalidateQueries({ queryKey: ["list"] });
+    };
+    if (navigator.onLine === false || outboxPendingCount() > 0) {
+      queueBump();
+      done();
+      return;
+    }
+    setBumpBusy(true);
+    void api
+      .adjustStock({ item, delta: 1, clientOpId: opId })
+      .then((res) => {
+        if (res.ok) done();
+      })
+      .catch(() => {
+        queueBump();
+        done();
+      })
+      .finally(() => setBumpBusy(false));
+  };
+
+  // Back search (Derek, 2026-11-19): when a scan missed and
+  // the item's details are being typed in by hand, what was
+  // typed is searched back against the HIT List before
+  // anything is added. If the typed name matches an item
+  // already on the list (the same every-word matching the
+  // list's own search uses, against the item's name and its
+  // formal product name), or a corrected SKU now matches one
+  // exactly, the scan most likely just misread the barcode —
+  // the existing item is offered with its stock bump instead
+  // of a duplicate being added. Only runs in the unresolved
+  // (scan-missed) state; a plain manual add with no scan
+  // behind it is untouched.
+  const [backBumped, setBackBumped] = useState<string | null>(null);
+  const backSearchMatches = useMemo(() => {
+    if (scan?.kind !== "unresolved") return [];
+    type Hit = { item: HitItem; skuExact: boolean };
+    const found = new Map<string, Hit>();
+    const typedSku = sku.trim().toLowerCase();
+    if (typedSku) {
+      for (const it of existingItems) {
+        if ((it.sku ?? "").trim().toLowerCase() === typedSku)
+          found.set(it.item, { item: it, skuExact: true });
+      }
+    }
+    const q = itemName.trim().toLowerCase();
+    if (q.length >= 3) {
+      const words = q.split(/\s+/).filter(Boolean);
+      const scored = existingItems
+        .filter((it) => !found.has(it.item))
+        .map((it) => ({
+          it,
+          score: Math.max(
+            wordMatchScore(q, it.item),
+            it.formalName ? wordMatchScore(q, it.formalName) : 0,
+          ),
+        }))
+        .filter((s) => s.score >= words.length)
+        .sort((a, b) => b.score - a.score);
+      for (const s of scored.slice(0, 3))
+        found.set(s.it.item, { item: s.it, skuExact: false });
+    }
+    return [...found.values()].slice(0, 3);
+  }, [scan, itemName, sku, existingItems]);
+
+  // An unresolved code's contribution now lives in the shared
+  // BarcodeContributeCard (client/src/BarcodeContribute.tsx),
+  // rendered in the unresolved block below: the user is the
+  // authority on the product in their hand (Derek, 2026-11-19 —
+  // his Purell hand sanitizer, code 073852043433, is a Canadian
+  // product the crowdsourced library doesn't carry and no
+  // Canadian page lists by code, so neither confirmation source
+  // could ever name it). The card saves the contribution through
+  // confirmBarcodeProduct, and its onSaved turns this scan into
+  // the "found" state with the contributed name.
 
   const stopCamera = () => {
-    if (detectTimerRef.current != null) {
-      window.clearInterval(detectTimerRef.current);
-      detectTimerRef.current = null;
-    }
+    locatorStopRef.current?.();
+    locatorStopRef.current = null;
+    locatedBoxRef.current = null;
+    setLocatedBox(null);
+    autoReadRef.current = false;
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
+    zoomCtl.detach();
     setCameraOn(false);
   };
   useEffect(() => stopCamera, []);
 
   const startCamera = async () => {
-    type Detector = new () => {
-      detect: (
-        source: HTMLVideoElement,
-      ) => Promise<{ rawValue?: string }[]>;
-    };
-    const BarcodeDetectorCtor = (
-      window as unknown as { BarcodeDetector?: Detector }
-    ).BarcodeDetector;
-    if (!BarcodeDetectorCtor || !navigator.mediaDevices?.getUserMedia) {
+    // Only a device with no camera API at all is truly
+    // unavailable: the camera just has to show the barcode's
+    // numbers — reading them happens from a captured frame
+    // (scanHitBarcodePhoto), not from decoding the bars, so no
+    // platform barcode support is needed at all.
+    if (!barcodeCameraSupported()) {
       setScan({
         kind: "failed",
         message:
@@ -694,45 +918,300 @@ function AddItemForm({
       });
       return;
     }
+    // Camera permission is ask-once-and-remember (Derek,
+    // 2026-11-28): a grant already in place opens the camera
+    // with no prompt at all (getUserMedia just returns the
+    // stream), and a never-asked permission gets the
+    // platform's own one-time prompt below. Only a grant
+    // revoked in the phone's settings is stopped here, with
+    // the reason said plainly instead of a generic failure.
+    if ((await devicePermissionState("camera")) === "denied") {
+      setScan({
+        kind: "failed",
+        message: devicePermissionDeniedMessage(
+          "camera",
+          "type or paste the code instead",
+        ),
+      });
+      return;
+    }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: "environment" },
+        video: {
+          facingMode: "environment",
+          // Ask for the camera's higher resolutions: pattern
+          // detection now reads the whole view from a normal
+          // holding distance, so the label's pixels come from
+          // the sensor, not from moving in close.
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+        },
       });
       streamRef.current = stream;
+      // The stream is attached by the effect below once the
+      // viewfinder has mounted — not from here.
       setCameraOn(true);
-      window.requestAnimationFrame(() => {
-        void (async () => {
-          const video = videoRef.current;
-          if (!video) {
-            stopCamera();
-            return;
-          }
-          video.srcObject = stream;
-          await video.play().catch(() => undefined);
-          const detector = new BarcodeDetectorCtor();
-          detectTimerRef.current = window.setInterval(() => {
-            void (async () => {
-              try {
-                const codes = await detector.detect(video);
-                const code = codes[0]?.rawValue;
-                if (code) {
-                  stopCamera();
-                  setBarcode(code);
-                  lookup.mutate(code);
-                }
-              } catch {
-                // Keep trying on the next tick.
-              }
-            })();
-          }, 400);
-        })();
+    } catch (e) {
+      setScan({
+        kind: "failed",
+        message:
+          e instanceof DOMException && e.name === "NotAllowedError"
+            ? devicePermissionDeniedMessage(
+                "camera",
+                "type or paste the code instead",
+              )
+            : "The camera couldn't be opened — type or paste the code instead.",
       });
-    } catch {
+    }
+  };
+
+  // Attach the stream once the viewfinder is on screen. This
+  // effect runs after the <video> element has mounted, so the
+  // element is always there to receive the stream. The first
+  // version attached from a requestAnimationFrame callback in
+  // startCamera instead: the frame could fire before the
+  // element mounted — most reliably on the first ever run,
+  // while the phone was still coming back from the system
+  // camera-permission prompt — and the attach then found no
+  // element and silently stopped the camera it had just
+  // started, so after permission was granted "Scan with
+  // camera" appeared to do nothing at all (Derek's phone
+  // report). If the element or stream is somehow missing
+  // here, the failure is said out loud, never silent.
+  useEffect(() => {
+    if (!cameraOn) return;
+    const video = videoRef.current;
+    const stream = streamRef.current;
+    if (!video || !stream) {
+      stopCamera();
       setScan({
         kind: "failed",
         message:
           "The camera couldn't be opened — type or paste the code instead.",
       });
+      return;
+    }
+    video.srcObject = stream;
+    zoomCtl.attachStream(stream);
+    void video.play().catch(() => undefined);
+    // Start the pattern locator over the whole view: it
+    // reports the located pattern's box for the highlight,
+    // and once a pattern has held for its lock-on moment it
+    // fires the numbers read cropped to that pattern (the
+    // decoded code itself is deliberately not used — see the
+    // locator state above). captureNumbersFrame and
+    // stopCamera are component-scope closures; the locator
+    // starts once per camera opening.
+    locatorStopRef.current = startLiveBarcodeDecode(
+      video,
+      () => {
+        if (autoReadRef.current) return;
+        autoReadRef.current = true;
+        void captureNumbersFrame(locatedBoxRef.current);
+      },
+      (box) => {
+        locatedBoxRef.current = box;
+        setLocatedBox(box);
+      },
+      { getDigitalZoom: () => zoomCtl.digitalZoom },
+    );
+    return () => {
+      locatorStopRef.current?.();
+      locatorStopRef.current = null;
+    };
+    // zoomCtl is the camera-zoom hook object; attachStream is
+    // stable across renders.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cameraOn]);
+
+  // The numbers read itself: a captured frame or a picked photo
+  // goes to the server, which reads the digit strip under the
+  // barcode. A code comes back only when the digits pass the
+  // barcode check digit — then the usual lookup runs on it.
+  // Digits that fail the check land in the code box, shown with
+  // the failure, so a misread digit can be fixed by hand.
+  const readNumbers = useMutation({
+    mutationFn: async (image: {
+      dataBase64: string;
+      mimeType: string;
+    }) => await api.scanHitBarcodePhoto({ image }),
+    onSuccess: (res) => {
+      if (!res.ok) {
+        setScan({
+          kind: "failed",
+          message:
+            res.error ?? "The barcode numbers couldn't be read.",
+        });
+        return;
+      }
+      if (res.code) {
+        stopCamera();
+        setBarcode(res.code);
+        lookup.mutate(res.code);
+        return;
+      }
+      if (res.digitsRead) setBarcode(res.digitsRead);
+      setScan({
+        kind: "failed",
+        message: `The numbers read as ${res.digitsRead ?? "—"}, but they don't pass the barcode check digit — a digit was likely misread. Fix the code in the box above, or line the numbers up and read them again.`,
+      });
+    },
+    onError: () =>
+      setScan({
+        kind: "failed",
+        message:
+          "The numbers couldn't be read — try again, or type the code.",
+      }),
+  });
+
+  /** The capture region for a located barcode pattern: the
+      pattern's box widened a little and extended downward,
+      because the digits the read needs are printed directly
+      UNDER the bars — the crop has to carry the bars and the
+      digit strip together. Display fractions, clamped to the
+      frame. */
+  const numbersRegionForBox = (box: BarcodeBox): BarcodeBox => {
+    const x = Math.max(0, box.x - box.w * 0.08);
+    const y = Math.max(0, box.y - box.h * 0.2);
+    const right = Math.min(1, box.x + box.w * 1.08);
+    const bottom = Math.min(1, box.y + box.h * 2.3);
+    return { x, y, w: right - x, h: bottom - y };
+  };
+
+  /** Capture the current camera frame as a JPEG for the
+      numbers read: only the relevant region is captured, at
+      up to 1600px wide — the located pattern's region (see
+      numbersRegionForBox) when the locator found one, mapped
+      through the current zoom, or the guide frame's region
+      for a manual read. (With the camera's own zoom the
+      frame arrives zoomed and the digital factor is 1, so
+      the same crop is just the framed area.) */
+  const captureNumbersFrame = async (
+    located?: BarcodeBox | null,
+  ) => {
+    const video = videoRef.current;
+    if (!video) {
+      setScan({
+        kind: "failed",
+        message:
+          "The camera isn't ready yet — give it a moment and try again.",
+      });
+      return;
+    }
+    // Nothing in here may fail silently (Derek's phone report,
+    // 2026-11-19: the read simply never happened): a capture
+    // that throws says so, like every other failure here.
+    try {
+      // A view the webview left paused (it can refuse the
+      // attach effect's play call, which isn't tied to a tap)
+      // would capture a frozen or black frame — nudge it
+      // playing from this tap, a real user gesture, and give
+      // a stream that has only just opened a moment to deliver
+      // its first frame before its size is read.
+      await video.play().catch(() => undefined);
+      if (video.videoWidth === 0) {
+        await new Promise((resolve) => window.setTimeout(resolve, 350));
+      }
+      if (video.videoWidth === 0) {
+        setScan({
+          kind: "failed",
+          message:
+            "The camera isn't ready yet — give it a moment and try again.",
+        });
+        return;
+      }
+      const region = digitalZoomRegion(
+        located ? numbersRegionForBox(located) : BARCODE_VIEWFINDER,
+        zoomCtl.digitalZoom,
+      );
+      const sx = region.x * video.videoWidth;
+      const sy = region.y * video.videoHeight;
+      const sw = region.w * video.videoWidth;
+      const sh = region.h * video.videoHeight;
+      const scale = Math.min(1, 1600 / sw);
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(sw * scale));
+      canvas.height = Math.max(1, Math.round(sh * scale));
+      const ctx2d = canvas.getContext("2d");
+      if (!ctx2d) {
+        setScan({
+          kind: "failed",
+          message:
+            "The photo couldn't be taken — try again, or type the code.",
+        });
+        return;
+      }
+      ctx2d.drawImage(
+        video,
+        sx,
+        sy,
+        sw,
+        sh,
+        0,
+        0,
+        canvas.width,
+        canvas.height,
+      );
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob(resolve, "image/jpeg", 0.85),
+      );
+      if (!blob) {
+        setScan({
+          kind: "failed",
+          message:
+            "The photo couldn't be taken — try again, or type the code.",
+        });
+        return;
+      }
+      readNumbers.mutate(await fileToBase64(blob));
+    } catch {
+      setScan({
+        kind: "failed",
+        message:
+          "The photo couldn't be taken — try again, or type the code.",
+      });
+    }
+  };
+
+  /** A picked photo for the numbers read, downscaled before
+      upload (phone photos are several megabytes; the reader
+      needs the digits legible, not the full resolution). */
+  const readNumbersFromPhoto = async (file: File) => {
+    try {
+      const bitmap = await createImageBitmap(file);
+      const scale = Math.min(
+        1,
+        2000 / Math.max(bitmap.width, bitmap.height),
+      );
+      if (scale >= 1 && file.type === "image/jpeg") {
+        bitmap.close();
+        readNumbers.mutate(await fileToBase64(file));
+        return;
+      }
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(bitmap.width * scale);
+      canvas.height = Math.round(bitmap.height * scale);
+      const ctx2d = canvas.getContext("2d");
+      if (!ctx2d) throw new Error("no 2d context");
+      ctx2d.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      bitmap.close();
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob(resolve, "image/jpeg", 0.85),
+      );
+      if (!blob) throw new Error("encode failed");
+      readNumbers.mutate(await fileToBase64(blob));
+    } catch {
+      // A photo that can't be resized still gets its read from
+      // the original bytes when they're a supported type.
+      if (file.type === "image/jpeg" || file.type === "image/png") {
+        readNumbers.mutate(await fileToBase64(file));
+      } else {
+        setScan({
+          kind: "failed",
+          message:
+            "That photo couldn't be used — pick a JPEG or PNG photo of the barcode numbers.",
+        });
+      }
     }
   };
 
@@ -779,7 +1258,13 @@ function AddItemForm({
       }}
       onSubmit={(e) => {
         e.preventDefault();
-        if (valid && !add.isPending) add.mutate();
+        if (!valid) {
+          setError(
+            "Add a category, an item name, a store and a stock count (a whole number from 0 to 9999) first.",
+          );
+          return;
+        }
+        if (!add.isPending) add.mutate();
       }}
     >
       <div className="flex items-center justify-between gap-3">
@@ -803,6 +1288,7 @@ function AddItemForm({
         <p className={fieldLabelClass}>Scan a barcode</p>
         <div className="mt-2 flex flex-wrap gap-2">
           <input
+            {...FIELDS.lookupBarcode.code}
             type="text"
             inputMode="numeric"
             value={barcode}
@@ -830,7 +1316,7 @@ function AddItemForm({
           </button>
           <button
             type="button"
-            aria-label={cameraOn ? "Stop the barcode camera" : "Scan a barcode with the camera"}
+            aria-label={cameraOn ? "Stop the barcode camera" : "Scan the barcode numbers with the camera"}
             onClick={() => (cameraOn ? stopCamera() : void startCamera())}
             className="rounded-full px-4 py-1 text-sm font-bold"
             style={{
@@ -839,34 +1325,194 @@ function AddItemForm({
               border: "1.5px solid var(--accent)",
             }}
           >
-            {cameraOn ? "Stop camera" : "Scan with camera"}
+            {cameraOn ? "Stop camera" : "Scan the numbers"}
           </button>
+          <button
+            type="button"
+            aria-label="Read the barcode numbers from a photo"
+            onClick={() => photoInputRef.current?.click()}
+            disabled={readNumbers.isPending}
+            className="rounded-full px-4 py-1 text-sm font-bold disabled:opacity-50"
+            style={{
+              backgroundColor: "var(--surface)",
+              color: "var(--accent)",
+              border: "1.5px solid var(--accent)",
+            }}
+          >
+            {readNumbers.isPending ? "Reading…" : "Photo of the numbers"}
+          </button>
+          <input
+            ref={photoInputRef}
+            type="file"
+            accept="image/*"
+            aria-label="Photo of the barcode numbers"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              if (file) void readNumbersFromPhoto(file);
+            }}
+          />
         </div>
         {cameraOn && (
-          <video
-            ref={videoRef}
-            muted
-            playsInline
-            aria-label="Barcode camera view — hold the barcode in front of the camera"
-            className="mt-2 w-full rounded-xl"
-          />
+          <div className="mt-2" ref={finderRef}>
+            <div
+              className="relative overflow-hidden rounded-xl"
+              style={{ touchAction: "none" }}
+              {...zoomCtl.pinchProps}
+            >
+              <video
+                ref={videoRef}
+                muted
+                playsInline
+                aria-label="Barcode camera view — hold the barcode anywhere in the view; the camera finds its pattern and reads the numbers under it"
+                className="block w-full"
+                style={zoomCtl.videoStyle}
+              />
+              {/* Viewfinder: the guide frame. While the camera
+                  is looking it pulses in the vivid orange
+                  .scanner-looking-frame (theme.css) — the old
+                  looking colour was the muted --amber token,
+                  which vanished against the live feed on
+                  Derek's phone. The frame is a guide only:
+                  detection scans the whole view, and when a
+                  pattern is located the green highlight below
+                  locks onto the pattern itself, wherever it
+                  sits, and the numbers read fires from there. */}
+              <div
+                aria-hidden="true"
+                className="scanner-looking-frame pointer-events-none absolute rounded-lg border-[3px]"
+                style={{
+                  left: `${BARCODE_VIEWFINDER.x * 100}%`,
+                  top: `${BARCODE_VIEWFINDER.y * 100}%`,
+                  width: `${BARCODE_VIEWFINDER.w * 100}%`,
+                  height: `${BARCODE_VIEWFINDER.h * 100}%`,
+                }}
+              />
+              {/* The lock-on highlight around the located
+                  pattern. */}
+              {locatedBox && (
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute rounded-md"
+                  style={{
+                    left: `${locatedBox.x * 100}%`,
+                    top: `${locatedBox.y * 100}%`,
+                    width: `${locatedBox.w * 100}%`,
+                    height: `${locatedBox.h * 100}%`,
+                    border: "3px solid #4ade80",
+                    boxShadow: "0 0 0 2px rgba(0, 0, 0, 0.35)",
+                  }}
+                />
+              )}
+              {/* The looking / found state, said on the view
+                  itself so it can't be missed. */}
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute left-1/2 top-2 -translate-x-1/2 whitespace-nowrap rounded-full px-3 py-1 text-xs font-bold"
+                style={{
+                  backgroundColor: locatedBox ? "#4ade80" : "#ff9f0a",
+                  color: "#1a1200",
+                }}
+              >
+                {readNumbers.isPending
+                  ? "Reading the numbers…"
+                  : locatedBox
+                    ? "Barcode found — reading its numbers…"
+                    : "Looking for a barcode…"}
+              </div>
+            </div>
+            <CameraZoomControls ctl={zoomCtl} />
+            <p
+              className="mt-1.5 text-xs font-semibold text-[var(--dim)]"
+              role="status"
+            >
+              {readNumbers.isPending
+                ? "Reading the numbers…"
+                : locatedBox
+                  ? "Barcode found — reading the numbers printed under it…"
+                  : "Hold the barcode anywhere in the view, at a comfortable distance — the camera looks for its pattern across the whole view and reads the numbers under it on its own when it locks on. It opens zoomed in so the label is big without moving close; pinch or use the slider to adjust, and tap the view to refocus. Or line the numbers up in the frame and tap Read the numbers."}
+            </p>
+            <button
+              type="button"
+              aria-label="Read the numbers in the frame"
+              disabled={readNumbers.isPending}
+              onClick={() =>
+                void captureNumbersFrame(locatedBoxRef.current)
+              }
+              className="mt-1 rounded-full px-4 py-1.5 text-sm font-bold disabled:opacity-50"
+              style={{
+                backgroundColor: "var(--accent)",
+                color: "var(--accent-text)",
+              }}
+            >
+              {readNumbers.isPending
+                ? "Reading the numbers…"
+                : "Read the numbers"}
+            </button>
+          </div>
         )}
         {scan?.kind === "pending" && (
           <p className="mt-2 text-xs text-[var(--dim)]">
-            Looking that code up…
+            Looking that code up — the crowdsourced barcode library
+            (Canadian products) first, then Canadian websites only…
           </p>
         )}
         {scan?.kind === "found" && (
           <p className="mt-2 text-xs font-semibold" style={{ color: "var(--ok-text)" }}>
             Found: {scan.formalName} — filled in below. Check it over,
             then add.
+            {scan.note ? (
+              <span className="block font-normal text-[var(--dim)]">
+                {scan.note}
+              </span>
+            ) : null}
           </p>
         )}
         {scan?.kind === "unresolved" && (
-          <p className="mt-2 text-xs text-[var(--dim)]">
-            That code didn&rsquo;t match a known product. It&rsquo;s in
-            the SKU field — just name the item below.
-          </p>
+          <div className="mt-2">
+            <p className="text-xs font-bold text-[var(--text)]">
+              Not in the database
+            </p>
+            <p className="mt-0.5 text-xs text-[var(--dim)]">
+              That code didn&rsquo;t match a product confirmed as
+              Canadian — checked in the crowdsourced barcode library
+              and on Canadian websites only. No problem: add it to
+              the inventory yourself. The code is already in the SKU
+              field below — just fill in the item&rsquo;s details
+              by hand and tap Add to HIT List.
+            </p>
+            <button
+              type="button"
+              aria-label="Add this item to the inventory manually — go to the item details below"
+              onClick={() => {
+                const el = document.getElementById("add-item");
+                el?.scrollIntoView({ behavior: "smooth", block: "center" });
+                el?.focus({ preventScroll: true });
+              }}
+              className="mt-1.5 rounded-full px-3 py-1.5 text-xs font-bold"
+              style={{
+                backgroundColor: "var(--accent)",
+                color: "var(--accent-text)",
+              }}
+            >
+              Add to inventory manually — fill in the details below
+            </button>
+            {sku.trim() && (
+              <BarcodeContributeCard
+                code={sku.trim()}
+                initialName={formalName.trim() || itemName.trim() || undefined}
+                onSaved={(savedName) => {
+                  setFormalName(savedName);
+                  setScan({
+                    kind: "found",
+                    formalName: savedName,
+                    note: "Contributed by you as a Canadian product — saved to HitBit's barcode database for future scans.",
+                  });
+                }}
+              />
+            )}
+          </div>
         )}
         {scan?.kind === "existing" && (
           <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -882,8 +1528,8 @@ function AddItemForm({
               <button
                 type="button"
                 aria-label={`Add one to the stock of ${scan.item} instead of adding a duplicate`}
-                disabled={bumpExisting.isPending}
-                onClick={() => bumpExisting.mutate(scan.item)}
+                disabled={bumpBusy}
+                onClick={() => bumpExistingItem(scan.item)}
                 className="rounded-full px-3 py-0.5 text-xs font-bold disabled:opacity-50"
                 style={{
                   backgroundColor: "var(--accent)",
@@ -923,6 +1569,7 @@ function AddItemForm({
           </select>
           {categoryChoice === NEW_OPTION && (
             <input
+              {...FIELDS.addHitItem.category}
               type="text"
               value={newCategory}
               onChange={(e) => setNewCategory(e.target.value)}
@@ -939,6 +1586,7 @@ function AddItemForm({
             Item name
           </label>
           <input
+            {...FIELDS.addHitItem.item}
             id="add-item"
             type="text"
             value={itemName}
@@ -954,12 +1602,10 @@ function AddItemForm({
             Stock count
           </label>
           <input
+            {...FIELDS.addHitItem.stock}
             id="add-stock"
             type="number"
             inputMode="numeric"
-            min={0}
-            max={9999}
-            step={1}
             value={stockText}
             onChange={(e) => setStockText(e.target.value)}
             className={fieldInputClass}
@@ -987,6 +1633,7 @@ function AddItemForm({
           </select>
           {storeChoice === NEW_OPTION && (
             <input
+              {...FIELDS.addHitItem.store}
               type="text"
               value={newStore}
               onChange={(e) => setNewStore(e.target.value)}
@@ -1003,6 +1650,7 @@ function AddItemForm({
             Formal item name <span className="normal-case">(optional)</span>
           </label>
           <input
+            {...FIELDS.addHitItem.formalName}
             id="add-formal"
             type="text"
             value={formalName}
@@ -1018,6 +1666,7 @@ function AddItemForm({
             SKU <span className="normal-case">(if available)</span>
           </label>
           <input
+            {...FIELDS.addHitItem.sku}
             id="add-sku"
             type="text"
             value={sku}
@@ -1028,6 +1677,78 @@ function AddItemForm({
           />
         </div>
       </div>
+
+      {backSearchMatches.length > 0 && (
+        <div
+          className="mt-3 rounded-xl border px-3 py-2"
+          style={{
+            borderColor: "var(--amber)",
+            backgroundColor: "var(--amber-soft)",
+          }}
+        >
+          <p className="text-xs font-bold">
+            Wait — this may already be on your HIT List
+          </p>
+          <p className="mt-0.5 text-xs">
+            What you typed matches{" "}
+            {backSearchMatches.length === 1 ? "an item" : "items"}{" "}
+            already on the list — the scan may have just misread
+            the barcode. Add to the existing item instead of
+            adding a duplicate:
+          </p>
+          <div className="mt-1.5 flex flex-col gap-1">
+            {backSearchMatches.map(({ item, skuExact }) => (
+              <div
+                key={item.item}
+                className="flex flex-wrap items-center gap-2 rounded-lg border px-2 py-1.5"
+                style={{
+                  borderColor: "var(--border)",
+                  backgroundColor: "var(--surface)",
+                }}
+              >
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-sm font-semibold leading-tight">
+                    {item.item}
+                  </span>
+                  <span className="block text-xs text-[var(--dim)]">
+                    {item.category}
+                    {item.sku ? ` · SKU ${item.sku}` : ""}
+                    {skuExact
+                      ? " · the SKU you typed matches this item exactly"
+                      : ""}
+                  </span>
+                </span>
+                {backBumped === item.item ? (
+                  <span
+                    className="shrink-0 text-xs font-semibold"
+                    style={{ color: "var(--ok-text)" }}
+                  >
+                    Added 1 to its stock
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    aria-label={`Add one to the stock of ${item.item} instead of adding a duplicate`}
+                    disabled={bumpBusy}
+                    onClick={() =>
+                      bumpExistingItem(item.item, () =>
+                        setBackBumped(item.item),
+                      )
+                    }
+                    className="shrink-0 rounded-full px-3 py-1.5 text-xs font-bold disabled:opacity-50"
+                    style={{
+                      backgroundColor: "var(--accent)",
+                      color: "var(--accent-text)",
+                    }}
+                  >
+                    Add 1 to its stock instead
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {error && (
         <p className="mt-3 text-sm" style={{ color: "var(--red)" }}>
@@ -1046,9 +1767,13 @@ function AddItemForm({
       >
         {add.isPending ? "Adding…" : "Add to HIT List"}
       </button>
-      <p className="mt-2 text-center text-xs text-[var(--dim)]">
-        The item appears right away, a price check starts automatically,
-        and it will also appear in the shared household copy.
+      <p className="mt-2 text-center">
+        <InfoButton ariaLabel="About adding an item">
+          <InfoText>
+            The item appears right away and a price check starts
+            automatically.
+          </InfoText>
+        </InfoButton>
       </p>
     </form>
   );
@@ -1078,7 +1803,7 @@ function fractionBoxStyle(inStock: number, total: number) {
 }
 
 /** The counted-last stamp (audit #16) for the HIT List page:
-    "Last counted: Sat Nov 15 · today" / "· yesterday" /
+    "Last counted: [15/11/26] · today" / "· yesterday" /
     "· 3 days ago", from the most recent daily stock snapshot
     date ("YYYY-MM-DD"); "Not counted yet" when no snapshot
     exists yet. */
@@ -1094,46 +1819,754 @@ function hitCountedLabel(dateKey: string | null): string {
   );
   const rel =
     days <= 0 ? "today" : days === 1 ? "yesterday" : `${days} days ago`;
-  const label = date.toLocaleDateString("en-CA", {
-    weekday: "short",
-    month: "short",
-    day: "numeric",
-  });
-  return `Last counted: ${label} · ${rel}`;
+  return `Last counted: ${fmtDateDMY(date)} · ${rel}`;
 }
 
-export function HitListTab({
-  addItemSignal = 0,
-  onAddItemSignalHandled,
+/**
+ * Count stock as a Settings Refresh item (Derek, 2026-11-28):
+ * the HIT List stocktake counts as a refresh-type action, so
+ * it lives in HIT Settings → Refresh beside the sales
+ * Refresh and the Calendar refresh, in the same bordered-box
+ * shape — and it is the ONLY Count stock control now: the
+ * HIT List header's own Count stock button and counted-last
+ * stamp were removed later the same day at Derek's ask, now
+ * that this item is set up. The stocktake itself is HIT List tab state, so this
+ * button goes through onCountStock: the App raises the shared
+ * stocktake request (stocktakeRequest.ts), closes Settings,
+ * and jumps to the HIT List tab, which starts the stocktake
+ * on arrival. The stamp underneath is the counted-last line
+ * that used to sit under the header's Count stock button,
+ * from the same ["hit"] query.
+ */
+export function CountStockItem({
+  onCountStock,
 }: {
-  // Bumped by the App when a leftover receipt line's Add button
-  // is tapped over in the Shopping List tab: this tab opens its
-  // Add item form — the same form its own "Add item" button
-  // opens — and reports the signal handled so it fires once.
-  addItemSignal?: number;
-  onAddItemSignalHandled?: () => void;
+  /** Closes Settings, jumps to the HIT List tab, and raises
+      the stocktake request the tab consumes on arrival. */
+  onCountStock: () => void;
 }) {
+  const hit = useQuery({
+    queryKey: ["hit"],
+    queryFn: () => api.getHitList({}),
+  });
+  return (
+    <div>
+      <div className="flex w-full items-center justify-between gap-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-1.5">
+        <span className="text-base font-semibold text-[var(--text)]">
+          Count stock
+        </span>
+        <button
+          type="button"
+          aria-label="Count stock — go to the HIT List and start a stocktake of the whole list"
+          onClick={onCountStock}
+          className="shrink-0 rounded-full px-3 py-1.5 text-sm font-bold whitespace-nowrap"
+          style={{
+            backgroundColor: "var(--surface)",
+            color: "var(--accent)",
+            border: "1.5px solid var(--accent)",
+          }}
+        >
+          Start
+        </button>
+      </div>
+      <p className="px-1 pt-1.5 text-sm text-[var(--dim)]">
+        {hitCountedLabel(hit.data?.lastCountedDate ?? null)}
+      </p>
+    </div>
+  );
+}
+
+/**
+ * The edit-item pop-up (Derek's request): every item listed in
+ * the HIT inventory — its category-group rows and the rows of
+ * the search dropdown — carries a small Edit button that opens
+ * this form, so the item's own contents can be fixed in place:
+ * category, store, formal product name and SKU. Saving calls
+ * updateHitItem (app-added items are updated on their own
+ * record; sheet items keep the edit in the app, applied over
+ * the sheet on every read). The item's name and stock are not
+ * here — stock has its own steppers and the stocktake.
+ *
+ * The SKU field also carries a "Find the SKU in the barcode
+ * library" search (Derek, 2026-11-28): for an item with no SKU
+ * recorded, the user searches the barcode libraries by name
+ * (searchBarcodeLibraryByName — Canadian products only, the
+ * scanner's rule), taps a candidate to see its picture and
+ * details, and confirming fills the SKU field; this same Save
+ * changes then applies it. The search narrows with the item's
+ * picked store when there is one (name + store searched
+ * together) and broadens in steps — name alone, then its word
+ * groups — until at least three candidates show (Derek,
+ * 2026-11-28).
+ *
+ * The pop-up shows at the TOP of the screen (Derek's standing
+ * rule for pop-ups, 2026-11-18: any pop-up created from now on
+ * opens at the top, this one included — it used to be a bottom
+ * sheet). It also carries the Delete option: "Delete item"
+ * swaps the card to an "are you sure" confirmation, in the
+ * same top-of-screen pop-up, and only confirming there calls
+ * deleteHitItem.
+ */
+function EditHitItemPopup({
+  item,
+  categories,
+  stores,
+  onClose,
+}: {
+  item: HitItem;
+  categories: string[];
+  stores: string[];
+  onClose: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const [category, setCategory] = useState(item.category);
+  const [store, setStore] = useState(item.store);
+  const [formalName, setFormalName] = useState(item.formalName ?? "");
+  const [sku, setSku] = useState(item.sku ?? "");
+  const [error, setError] = useState<string | null>(null);
+  // Delete flow: "Delete item" first swaps the card to its
+  // "are you sure" confirmation; only the confirmation's Delete
+  // button calls deleteHitItem.
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const remove = useMutation({
+    mutationFn: async () => await api.deleteHitItem({ item: item.item }),
+    onSuccess: (res) => {
+      if (res.ok) {
+        void queryClient.invalidateQueries({ queryKey: ["hit"] });
+        onClose();
+      } else {
+        setDeleteError(res.error ?? "That item couldn't be deleted.");
+      }
+    },
+    onError: () => setDeleteError("That item couldn't be deleted. Try again."),
+  });
+  const save = useMutation({
+    mutationFn: async () =>
+      await api.updateHitItem({
+        item: item.item,
+        category: category.trim(),
+        store: store.trim(),
+        formalName: formalName.trim() ? formalName.trim() : null,
+        sku: sku.trim() ? sku.trim() : null,
+      }),
+    onSuccess: (res) => {
+      if (res.ok) {
+        void queryClient.invalidateQueries({ queryKey: ["hit"] });
+        onClose();
+      } else {
+        setError(res.error ?? "That item couldn't be saved.");
+      }
+    },
+    onError: () => setError("That item couldn't be saved. Try again."),
+  });
+  const canSave =
+    category.trim().length > 0 &&
+    store.trim().length > 0 &&
+    !save.isPending;
+  // Find-the-SKU search (Derek, 2026-11-28): an item with no
+  // SKU recorded can be searched by name in the barcode
+  // libraries from here; a candidate (Canadian products only —
+  // the scanner's rule, enforced server-side) shows its
+  // picture and details for confirmation, and confirming fills
+  // the SKU field above — the item's own Save changes then
+  // applies it like any typed SKU.
+  type SkuCandidate =
+    ApiResponse<typeof api, "searchBarcodeLibraryByName">["candidates"][number];
+  const [skuSearchOpen, setSkuSearchOpen] = useState(false);
+  const [skuQuery, setSkuQuery] = useState(item.formalName ?? item.item);
+  const [skuResults, setSkuResults] = useState<SkuCandidate[] | null>(
+    null,
+  );
+  // The searches the server actually ran for the results on
+  // show, in order — more than one means the first search
+  // didn't fill the list and the search broadened in steps.
+  const [skuSearchedQueries, setSkuSearchedQueries] = useState<
+    string[]
+  >([]);
+  const [skuSearchError, setSkuSearchError] = useState<string | null>(
+    null,
+  );
+  const [skuPick, setSkuPick] = useState<SkuCandidate | null>(null);
+  const [skuAppliedNote, setSkuAppliedNote] = useState<string | null>(
+    null,
+  );
+  const skuSearch = useMutation({
+    mutationFn: async (args: { query: string; store: string }) =>
+      await api.searchBarcodeLibraryByName({
+        query: args.query,
+        store: args.store,
+      }),
+    onSuccess: (res) => {
+      setSkuResults(res.candidates);
+      setSkuSearchedQueries(res.searchedQueries);
+      setSkuPick(null);
+    },
+    onError: () =>
+      setSkuSearchError("That search couldn't run just now. Try again."),
+  });
+  const runSkuSearch = () => {
+    if (skuQuery.trim().length < 2 || skuSearch.isPending) return;
+    setSkuSearchError(null);
+    setSkuResults(null);
+    setSkuSearchedQueries([]);
+    setSkuPick(null);
+    // The store picked in this same pop-up rides along so the
+    // server can narrow the search with it (Derek, 2026-11-28).
+    skuSearch.mutate({ query: skuQuery.trim(), store: store.trim() });
+  };
+  const fieldCls =
+    "mt-1 w-full rounded-lg border px-3 py-2 text-sm text-[var(--text)]";
+  const fieldStyle = {
+    borderColor: "var(--border)",
+    backgroundColor: "var(--surface)",
+  } as const;
+  const labelCls = "mt-2 block text-sm font-bold text-[var(--text)]";
+  return (
+    <>
+    <TopPopupShell label={`Edit ${item.item}`} onBackdropClick={onClose}>
+      <div
+        className="w-full max-w-sm rounded-2xl border p-4"
+        style={{
+          borderColor: "var(--border)",
+          backgroundColor: "var(--surface)",
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-2">
+          <h3 className="text-base font-bold text-[var(--text)]">
+            Edit item
+          </h3>
+          {/* Small ✕ in the pop-up's top-right corner (Derek's
+              request): closes the pop-up, same as Cancel or a
+              tap outside. */}
+          <button
+            type="button"
+            aria-label={`Close the edit pop-up for ${item.item}`}
+            onClick={onClose}
+            className="flex shrink-0 items-center justify-center rounded-full text-sm leading-none font-bold"
+            style={{
+              width: 32,
+              height: 32,
+              backgroundColor: "var(--surface-alt)",
+              color: "var(--text)",
+            }}
+          >
+            ✕
+          </button>
+        </div>
+        <p className="mt-1 text-sm font-semibold text-[var(--text)]">
+          {item.item}
+        </p>
+        <div>
+          <label htmlFor="edit-hit-category" className={labelCls}>
+            Category
+          </label>
+          <input
+            {...FIELDS.updateHitItem.category}
+            id="edit-hit-category"
+            type="text"
+            value={category}
+            onChange={(e) => setCategory(e.target.value)}
+            className={fieldCls}
+            style={fieldStyle}
+            autoComplete="off"
+            list="edit-hit-categories"
+          />
+          <datalist id="edit-hit-categories">
+            {categories.map((c) => (
+              <option key={c} value={c} />
+            ))}
+          </datalist>
+        </div>
+        <div>
+          <label htmlFor="edit-hit-store" className={labelCls}>
+            Store
+          </label>
+          <input
+            {...FIELDS.updateHitItem.store}
+            id="edit-hit-store"
+            type="text"
+            value={store}
+            onChange={(e) => setStore(e.target.value)}
+            className={fieldCls}
+            style={fieldStyle}
+            autoComplete="off"
+            list="edit-hit-stores"
+          />
+          <datalist id="edit-hit-stores">
+            {stores.map((s) => (
+              <option key={s} value={s} />
+            ))}
+          </datalist>
+        </div>
+        <div>
+          <label htmlFor="edit-hit-formal" className={labelCls}>
+            Formal product name
+          </label>
+          <input
+            {...FIELDS.updateHitItem.formalName}
+            id="edit-hit-formal"
+            type="text"
+            value={formalName}
+            onChange={(e) => setFormalName(e.target.value)}
+            className={fieldCls}
+            style={fieldStyle}
+            autoComplete="off"
+          />
+        </div>
+        <div>
+          <label htmlFor="edit-hit-sku" className={labelCls}>
+            SKU
+          </label>
+          <input
+            {...FIELDS.updateHitItem.sku}
+            id="edit-hit-sku"
+            type="text"
+            value={sku}
+            onChange={(e) => setSku(e.target.value)}
+            className={fieldCls}
+            style={fieldStyle}
+            autoComplete="off"
+          />
+        </div>
+        {skuAppliedNote && (
+          <p className="mt-2 text-sm font-semibold text-[var(--accent)]">
+            {skuAppliedNote}
+          </p>
+        )}
+        <button
+          type="button"
+          aria-expanded={skuSearchOpen}
+          aria-label={`Search the barcode library for the SKU of ${item.item}`}
+          onClick={() => setSkuSearchOpen((v) => !v)}
+          className="mt-2 w-full rounded-full px-3 py-2 text-sm font-bold"
+          style={{
+            backgroundColor: "var(--surface-alt)",
+            color: "var(--accent)",
+            border: "1px solid var(--border)",
+          }}
+        >
+          {skuSearchOpen ? "Close the SKU search" : "Find the SKU in the barcode library"}
+        </button>
+        {skuSearchOpen && (
+          <div className="mt-2 rounded-xl border p-2" style={fieldStyle}>
+            <label htmlFor="edit-hit-sku-search" className="block text-sm font-bold text-[var(--text)]">
+              Search the barcode library
+            </label>
+            <div className="mt-1 flex gap-2">
+              <input
+                {...FIELDS.searchBarcodeLibraryByName.query}
+                id="edit-hit-sku-search"
+                type="text"
+                value={skuQuery}
+                onChange={(e) => setSkuQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    runSkuSearch();
+                  }
+                }}
+                className="min-w-0 flex-1 rounded-lg border px-3 py-2 text-sm text-[var(--text)]"
+                style={fieldStyle}
+                autoComplete="off"
+              />
+              <button
+                type="button"
+                aria-label="Search the barcode library by that name"
+                disabled={skuQuery.trim().length < 2 || skuSearch.isPending}
+                onClick={runSkuSearch}
+                className="shrink-0 rounded-full px-3 py-2 text-sm font-bold disabled:opacity-50"
+                style={{
+                  backgroundColor: "var(--accent)",
+                  color: "var(--accent-text)",
+                }}
+              >
+                {skuSearch.isPending ? "Searching…" : "Search"}
+              </button>
+            </div>
+            <p className="mt-1 text-sm text-[var(--dim)]">
+              Canadian products only — the same rule the scanner follows.
+            </p>
+            {store.trim() && (
+              <p className="mt-1 text-sm text-[var(--dim)]">
+                The store “{store.trim()}” is added to the search to
+                narrow it; if too little matches, the search broadens
+                step by step until at least three candidates show.
+              </p>
+            )}
+            {skuSearchError && (
+              <p className="mt-2 text-sm font-semibold text-[var(--red)]">
+                {skuSearchError}
+              </p>
+            )}
+            {skuSearch.isPending && (
+              <p className="mt-2 text-sm text-[var(--dim)]">
+                Searching the barcode libraries…
+              </p>
+            )}
+            {skuResults != null &&
+              !skuPick &&
+              skuSearchedQueries.length > 1 && (
+                <p className="mt-2 text-sm text-[var(--dim)]">
+                  The first search didn’t fill the list, so it
+                  broadened — it also tried{" "}
+                  {skuSearchedQueries
+                    .slice(1)
+                    .map((q) => `“${q}”`)
+                    .join(", ")}
+                  .
+                </p>
+              )}
+            {skuPick ? (
+              <div className="mt-2">
+                {skuPick.imageUrl && (
+                  <img
+                    src={skuPick.imageUrl}
+                    alt={`Product photo of ${skuPick.formalName}`}
+                    className="h-36 w-full rounded-lg object-contain"
+                    style={{ backgroundColor: "var(--surface-alt)" }}
+                  />
+                )}
+                <p className="mt-2 text-sm font-bold text-[var(--text)]">
+                  {skuPick.formalName}
+                </p>
+                {skuPick.brand && (
+                  <p className="text-sm text-[var(--dim)]">
+                    Brand: {skuPick.brand}
+                  </p>
+                )}
+                {skuPick.quantity && (
+                  <p className="text-sm text-[var(--dim)]">
+                    Size: {skuPick.quantity}
+                  </p>
+                )}
+                {skuPick.categories && (
+                  <p className="text-sm text-[var(--dim)]">
+                    {skuPick.categories}
+                  </p>
+                )}
+                <p className="mt-1 text-sm text-[var(--text)]">
+                  Barcode / SKU:{" "}
+                  <span className="font-bold">{skuPick.code}</span>
+                </p>
+                <p className="text-sm text-[var(--dim)]">
+                  {skuPick.source} · sold in Canada
+                </p>
+                <p className="mt-2 text-sm text-[var(--text)]">
+                  Is this your item? Using it fills in the SKU above —
+                  tap Save changes to keep it.
+                </p>
+                <div className="mt-2 flex gap-2">
+                  <button
+                    type="button"
+                    aria-label={`Use barcode ${skuPick.code} as the SKU for ${item.item}`}
+                    onClick={() => {
+                      setSku(skuPick.code);
+                      setSkuAppliedNote(
+                        `SKU filled in from “${skuPick.formalName}” — tap Save changes to keep it.`,
+                      );
+                      setSkuPick(null);
+                      setSkuSearchOpen(false);
+                    }}
+                    className="flex-1 rounded-full px-3 py-2 text-sm font-bold"
+                    style={{
+                      backgroundColor: "var(--accent)",
+                      color: "var(--accent-text)",
+                    }}
+                  >
+                    Use this SKU
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Go back to the SKU search results"
+                    onClick={() => setSkuPick(null)}
+                    className="flex-1 rounded-full px-3 py-2 text-sm font-bold"
+                    style={{
+                      backgroundColor: "var(--surface-alt)",
+                      color: "var(--text)",
+                    }}
+                  >
+                    Not this one
+                  </button>
+                </div>
+              </div>
+            ) : skuResults != null ? (
+              skuResults.length === 0 ? (
+                <p className="mt-2 text-sm text-[var(--dim)]">
+                  No Canadian product in the barcode libraries matches
+                  that search.
+                </p>
+              ) : (
+                <div className="mt-2 flex flex-col gap-2">
+                  {skuResults.map((c) => (
+                    <button
+                      key={c.code}
+                      type="button"
+                      aria-label={`Check the match ${c.formalName}, barcode ${c.code}`}
+                      onClick={() => setSkuPick(c)}
+                      className="flex items-center gap-2 rounded-lg border px-2 py-2 text-left"
+                      style={fieldStyle}
+                    >
+                      {c.imageUrl ? (
+                        <img
+                          src={c.imageUrl}
+                          alt=""
+                          className="h-12 w-12 shrink-0 rounded object-contain"
+                          style={{ backgroundColor: "var(--surface-alt)" }}
+                        />
+                      ) : null}
+                      <span className="min-w-0">
+                        <span className="block text-sm font-bold break-words text-[var(--text)]">
+                          {c.formalName}
+                        </span>
+                        <span className="block text-sm text-[var(--dim)]">
+                          Barcode: {c.code}
+                        </span>
+                        <span className="block text-sm text-[var(--dim)]">
+                          {c.source} · sold in Canada
+                        </span>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )
+            ) : null}
+          </div>
+        )}
+        {error && (
+          <p className="mt-2 text-sm font-semibold text-[var(--red)]">
+            {error}
+          </p>
+        )}
+        <div className="mt-4 flex gap-2">
+          <button
+            type="button"
+            className="flex-1 rounded-full px-3 py-2 text-sm font-bold"
+            style={{
+              backgroundColor: "var(--surface-alt)",
+              color: "var(--text)",
+            }}
+            onClick={onClose}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="flex-1 rounded-full px-3 py-2 text-sm font-bold disabled:opacity-50"
+            style={{
+              backgroundColor: "var(--accent)",
+              color: "var(--accent-text)",
+            }}
+            disabled={!canSave}
+            onClick={() => save.mutate()}
+          >
+            {save.isPending ? "Saving…" : "Save changes"}
+          </button>
+        </div>
+        <button
+          type="button"
+          className="mt-3 w-full rounded-full px-3 py-2 text-sm font-bold"
+          style={{
+            backgroundColor: "transparent",
+            color: "var(--red)",
+            border: "1px solid var(--red)",
+          }}
+          onClick={() => {
+            setDeleteError(null);
+            setConfirmingDelete(true);
+          }}
+        >
+          Delete item
+        </button>
+      </div>
+    </TopPopupShell>
+    {confirmingDelete && (
+      <TopPopupShell
+        label={`Delete ${item.item}`}
+        role="alertdialog"
+        zIndex={60}
+        onBackdropClick={() => setConfirmingDelete(false)}
+      >
+        <div
+          className="w-full max-w-sm rounded-2xl border p-4"
+          style={{
+            borderColor: "var(--border)",
+            backgroundColor: "var(--surface)",
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="flex items-start justify-between gap-2">
+            <h3 className="text-base font-bold text-[var(--text)]">
+              Delete this item?
+            </h3>
+            <button
+              type="button"
+              aria-label={`Close the delete confirmation for ${item.item}`}
+              onClick={() => setConfirmingDelete(false)}
+              className="flex shrink-0 items-center justify-center rounded-full text-sm leading-none font-bold"
+              style={{
+                width: 32,
+                height: 32,
+                backgroundColor: "var(--surface-alt)",
+                color: "var(--text)",
+              }}
+            >
+              ✕
+            </button>
+          </div>
+          <p className="mt-1 text-sm text-[var(--text)]">
+            Are you sure you want to delete{" "}
+            <span className="font-bold">{item.item}</span> from your
+            HIT List? It comes off the list right away — adding it
+            again later brings it back.
+          </p>
+          {deleteError && (
+            <p className="mt-2 text-sm font-semibold text-[var(--red)]">
+              {deleteError}
+            </p>
+          )}
+          <div className="mt-4 flex gap-2">
+            <button
+              type="button"
+              className="flex-1 rounded-full px-3 py-2 text-sm font-bold"
+              style={{
+                backgroundColor: "var(--surface-alt)",
+                color: "var(--text)",
+              }}
+              onClick={() => setConfirmingDelete(false)}
+            >
+              Keep item
+            </button>
+            <button
+              type="button"
+              className="flex-1 rounded-full px-3 py-2 text-sm font-bold disabled:opacity-50"
+              style={{
+                backgroundColor: "var(--red)",
+                color: "#ffffff",
+              }}
+              disabled={remove.isPending}
+              onClick={() => remove.mutate()}
+            >
+              {remove.isPending ? "Deleting…" : "Delete"}
+            </button>
+          </div>
+        </div>
+      </TopPopupShell>
+    )}
+    </>
+  );
+}
+
+export function HitListTab() {
   const [query, setQuery] = useState("");
-  const [showLowOnly, setShowLowOnly] = useState(false);
+  // Search dropdown + voice search (Derek's request): the same
+  // option BIT Inventory Checks has, brought to the HIT List
+  // search — a microphone button beside the bar (tap to talk
+  // where speech recognition exists; in the in-app view the tap
+  // focuses the bar and its placeholder switches to "Activate
+  // mic on keyboard (bottom right)"), and the matches populate
+  // LIVE in a dropdown from the search bar as each word lands,
+  // typed or dictated, while the category groups stay put
+  // underneath. Enter or the arrow button commits the search:
+  // the dropdown closes, the keyboard closes, and the first
+  // match in the groups below scrolls into view, with a
+  // match-count line under the bar.
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchSubmittedFor, setSearchSubmittedFor] = useState<
+    string | null
+  >(null);
+  // Voice update (Derek's request): when the search text reads
+  // as an item + an amount ("green box bags plus two"), a
+  // confirmation card proposes the edit and NOTHING changes
+  // until Confirm is tapped. voiceOrigin records how the text
+  // arrived — true when it came through the microphone
+  // (recognition, or keyboard dictation after the mic button
+  // armed the hint) — so the confirmed entry is logged as a
+  // "Voice entry"; typed text confirms as a "Manual entry".
+  const [voiceOrigin, setVoiceOrigin] = useState(false);
+  const [voiceDismissedFor, setVoiceDismissedFor] = useState<
+    string | null
+  >(null);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  // "Did you mean…?": when the item words don't match one
+  // item unambiguously, the closest items are offered as
+  // suggestions; picking one aims the proposal (and its
+  // confirmation card) at that item for this exact text.
+  const [voicePicked, setVoicePicked] = useState<{
+    text: string;
+    item: string;
+  } | null>(null);
+  // The item whose Edit pop-up is open (Derek's request):
+  // picked from an Edit button on the item's group row or on
+  // its row in the search dropdown.
+  const [editItem, setEditItem] = useState<HitItem | null>(null);
+  const scrollToFirstHitMatch = () => {
+    requestAnimationFrame(() => {
+      document
+        .querySelector("[data-hit-first-match='true']")
+        ?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  };
+  const voice = useVoiceSearch({
+    onText: (text) => {
+      setVoiceOrigin(true);
+      setQuery(text);
+      setSearchOpen(true);
+      setSearchSubmittedFor(null);
+    },
+    onCommit: (text) => {
+      setSearchSubmittedFor(text);
+      setSearchOpen(false);
+      scrollToFirstHitMatch();
+    },
+  });
+  const runHitSearch = () => {
+    const text = query.trim();
+    setSearchSubmittedFor(text ? text : null);
+    setSearchOpen(false);
+    voice.inputRef.current?.blur();
+    if (text) scrollToFirstHitMatch();
+  };
+  // End the voice session completely (Derek, 2026-11-28):
+  // stop the recognizer where this view has one — the hook's
+  // stop also freezes the bar's text, discarding any dictation
+  // still in flight — and blur the search bar, which is what
+  // ends the phone keyboard's own dictation in the in-app view
+  // (dictation only writes into the focused bar). Derek's
+  // report: the confirmation pop-up appeared while dictation
+  // was still live, so it kept listening and kept searching
+  // what he said, Cancel only dismissed the pop-up for the
+  // text as it stood that instant, and the next dictated words
+  // brought it straight back — he couldn't get out of it. The
+  // still-focused bar was also why the pop-up's scroll stuck
+  // with the keyboard open: the phone keeps a focused bar in
+  // view and fights the pop-up layer's own scrolling. Popping
+  // the voice off ends both. This full end runs on the
+  // pop-up's own Confirm / Cancel — the pop-up's APPEARANCE
+  // pops the voice off without the blur (see the effect at
+  // voicePopupShown): blurring mid-dictation kills the
+  // dictation session before its text commits, which is why
+  // the first version of this fix left the bar empty on a
+  // fresh mic press (Derek's retest, 2026-11-28).
+  const endVoiceSession = () => {
+    voice.stop();
+    voice.inputRef.current?.blur();
+  };
   const [showForm, setShowForm] = useState(false);
-  useEffect(() => {
-    if (addItemSignal > 0) {
-      setShowForm(true);
-      onAddItemSignalHandled?.();
-    }
-    // onAddItemSignalHandled is the App's reset for the signal;
-    // only the signal's arrival drives this.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [addItemSignal]);
-  const [refreshingSince, setRefreshingSince] = useState<string | null>(null);
-  const [refreshFailed, setRefreshFailed] = useState(false);
-  // When the in-flight refresh started, for the timeout below.
-  const refreshStartedAtRef = useRef<number | null>(null);
+  // Every way the Add item form closes goes through here — its
+  // Cancel button, the "Close" toggle above it, or a saved
+  // item. (The "added" argument used to report the close to
+  // the App for the receipt-line detour's return trip; receipt
+  // items are added as counts in place now, so nothing outside
+  // this tab needs the word any more.)
+  const closeAddForm = (_added: boolean) => {
+    setShowForm(false);
+  };
   // Categories start collapsed; this set holds the ones the user has
   // manually expanded. While a search is active, any category with a
   // matching item is force-expanded regardless of this set.
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
-  const [activityOpen, setActivityOpen] = useState(false);
   const [expiringOpen, setExpiringOpen] = useState(false);
   // Stocktake mode: while on, each row shows an editable counted
   // value (drafts keyed by item name, seeded from effective stock
@@ -1147,12 +2580,6 @@ export function HitListTab({
   const [stocktakeError, setStocktakeError] = useState<string | null>(
     null,
   );
-  // Stocktake is part of Refresh now: when a refresh started from
-  // the Refresh button completes successfully, this counter bumps
-  // and an effect below starts the stocktake, seeded from the
-  // freshly refreshed stock. A timed-out / failed refresh never
-  // bumps it, so no stocktake opens on failure.
-  const [stocktakeKick, setStocktakeKick] = useState(0);
   // Add-expiry row in the Expiring soon panel.
   const [newExpiryItem, setNewExpiryItem] = useState("");
   const [newExpiryDate, setNewExpiryDate] = useState("");
@@ -1172,64 +2599,359 @@ export function HitListTab({
   const hit = useQuery({
     queryKey: ["hit"],
     queryFn: () => api.getHitList({}),
-    // Poll while a sheet refresh is in flight, and while any added
-    // item's automatic price check is still running.
+    // Poll while any added item's automatic price check is still
+    // running.
     refetchInterval: (queryArg) => {
       const pricePending = (queryArg.state.data?.items ?? []).some(
         (i) => i.priceInfo?.status === "pending",
       );
-      return refreshingSince || pricePending ? 4000 : false;
-    },
-  });
-
-  const refreshedAt = hit.data?.refreshedAt ?? null;
-  useEffect(() => {
-    if (refreshingSince && refreshedAt && refreshedAt !== refreshingSince) {
-      setRefreshingSince(null);
-      refreshStartedAtRef.current = null;
-      // The refresh landed: flow straight into a stocktake.
-      setStocktakeKick((k) => k + 1);
-    }
-  }, [refreshingSince, refreshedAt]);
-
-  // A background refresh that never lands (the task failed, or the
-  // sheet read stalled) must not spin "Refreshing…" forever: after
-  // ~75 seconds the refreshing state ends with a plain failure note.
-  useEffect(() => {
-    if (!refreshingSince) return;
-    const startedAt = refreshStartedAtRef.current ?? Date.now();
-    const remaining = Math.max(0, 75_000 - (Date.now() - startedAt));
-    const timer = window.setTimeout(() => {
-      setRefreshingSince(null);
-      refreshStartedAtRef.current = null;
-      setRefreshFailed(true);
-    }, remaining);
-    return () => window.clearTimeout(timer);
-  }, [refreshingSince]);
-
-  const refresh = useMutation({
-    mutationFn: async () => await api.refreshHitList({}),
-    onSuccess: (res) => {
-      if (res.started) {
-        refreshStartedAtRef.current = Date.now();
-        setRefreshFailed(false);
-        setRefreshingSince(refreshedAt ?? "pending");
-      }
+      return pricePending ? 4000 : false;
     },
   });
 
   const queryClient = useQueryClient();
-  // Quick stock +/−: changes the effective count here right away and
-  // records a pending adjustment for the auto-scan to write to the
-  // sheet.
-  const adjust = useMutation({
-    mutationFn: async (args: { item: string; delta: number }) =>
-      await api.adjustStock(args),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["hit"] });
-      queryClient.invalidateQueries({ queryKey: ["planner"] });
+  // Starter-pack confirmation (Smoother Inventory Input, slice
+  // S1): the empty state offers starter packs; when one is added
+  // the empty state gives way to the new list, so the "added /
+  // skipped" confirmation is lifted here and stays visible above
+  // the inventory until dismissed.
+  const [packNote, setPackNote] = useState<string | null>(null);
+  // Batched stock steppers (Derek's request): − / + taps no
+  // longer save one at a time, one Activity log entry per tap.
+  // Taps accumulate in a per-item queue — the count on the row
+  // moves with every tap — and the whole run commits as ONE
+  // stock update (a single Activity log entry) once the
+  // tapping pauses. A run that nets to zero commits nothing
+  // and logs nothing.
+  // Offline counting (2026-11-27 build): counts that can't
+  // reach the server wait in the on-device outbox. The count
+  // shown on every row folds the waiting entries over the
+  // server's number, so a count made with no connection is
+  // simply the count — here, in the stocktake, in the voice
+  // proposal — until it syncs and the server's number becomes
+  // the same number.
+  const outbox = useOutbox();
+  const outboxFold = useMemo(
+    () => hitOutboxFold(outbox.entries),
+    [outbox.entries],
+  );
+  const effectiveStockOf = (i: HitItem): number => {
+    const f = outboxFold.get(i.item.trim().toLowerCase());
+    return f ? (f.base ?? i.stock) + f.delta : i.stock;
+  };
+  const BATCH_COMMIT_MS = 1600;
+  const [queuedDeltas, setQueuedDeltas] = useState<
+    Record<string, number>
+  >({});
+  const queuedRef = useRef<Record<string, number>>({});
+  const commitTimersRef = useRef<Record<string, number>>({});
+  // Mirror of each item's saved stock, read by pressAdjust to
+  // keep a queued run from going below zero (filled in by the
+  // allItems effect below, beside pendingByItemRef).
+  const stockByItemRef = useRef<ReadonlyMap<string, number>>(
+    new Map(),
+  );
+  const [batchError, setBatchError] = useState<string | null>(null);
+  const commitQueuedRef = useRef<(item: string) => void>(() => {});
+  const scheduleCommit = (
+    item: string,
+    delay: number = BATCH_COMMIT_MS,
+  ) => {
+    const timers = commitTimersRef.current;
+    if (timers[item] != null) window.clearTimeout(timers[item]);
+    timers[item] = window.setTimeout(() => {
+      delete timers[item];
+      commitQueuedRef.current(item);
+    }, delay);
+  };
+  // The ONE commit for a whole run of taps (or one direct
+  // number edit, or one confirmed voice update): online, the
+  // delta goes straight to applyStockUpdate, which applies it
+  // at once and records it as a single 'quick-adjust' audit
+  // entry — the Activity log's "Manual entry" (a voice update
+  // records "Voice entry"). With no connection — or a send
+  // that dies on the way — the SAME action is recorded in the
+  // on-device outbox under the op id minted for this attempt
+  // and replays when the connection returns; the rows keep
+  // showing the count because the display folds the outbox in
+  // (see effectiveStockOf above), and the sync bar at the
+  // bottom of the screen says it's saved on this device. A
+  // server refusal (the item is gone, the count would go below
+  // zero) is reported and never queued — replaying a refusal
+  // would only be refused again.
+  type StockCommitResult =
+    | { status: "done" }
+    | { status: "queued" }
+    | { status: "refused"; error: string };
+  const commitStockCount = async (
+    item: string,
+    delta: number,
+    viaVoice: boolean,
+  ): Promise<StockCommitResult> => {
+    const opId = mintOpId();
+    // While anything is still waiting in the outbox, a new
+    // count queues behind it — the replay order stays the
+    // order the counts were made in.
+    if (navigator.onLine !== false && outboxPendingCount() === 0) {
+      try {
+        const res = await api.applyStockUpdate({
+          item,
+          delta,
+          viaVoice,
+          clientOpId: opId,
+        });
+        if (res.ok) {
+          setBatchError(null);
+          queryClient.invalidateQueries({ queryKey: ["hit"] });
+          queryClient.invalidateQueries({ queryKey: ["planner"] });
+          queryClient.invalidateQueries({ queryKey: ["activity"] });
+          // A count change can move the item into or out of
+          // the Shopping List's Out of Stock section (getList
+          // derives it from this same stock), so the list is
+          // refreshed too — without this the Shopping tab
+          // kept serving its cached copy after a HIT List
+          // update (Derek, 2026-11-28).
+          queryClient.invalidateQueries({ queryKey: ["list"] });
+          return { status: "done" };
+        }
+        return {
+          status: "refused",
+          error: res.error ?? "That stock change couldn't be saved.",
+        };
+      } catch {
+        // The send failed — keep the count on the device
+        // instead of losing it.
+      }
+    }
+    enqueueOutbox({
+      id: opId,
+      kind: "hitStock",
+      via: "update",
+      item,
+      delta,
+      viaVoice,
+      label: `${item} ${delta > 0 ? `+${delta}` : `−${-delta}`} — count`,
+    });
+    return { status: "queued" };
+  };
+  const commitQueued = (item: string) => {
+    const delta = queuedRef.current[item] ?? 0;
+    if (delta === 0) return;
+    const rest = { ...queuedRef.current };
+    delete rest[item];
+    queuedRef.current = rest;
+    setQueuedDeltas(rest);
+    void commitStockCount(item, delta, false).then((r) => {
+      if (r.status === "refused") setBatchError(r.error);
+    });
+  };
+  commitQueuedRef.current = commitQueued;
+  // Leaving the tab mid-run must not lose the taps: whatever is
+  // still queued goes into the on-device outbox on the way out,
+  // where it survives the tab (and the app) closing, and syncs
+  // when the connection returns.
+  useEffect(
+    () => () => {
+      for (const t of Object.values(commitTimersRef.current))
+        window.clearTimeout(t);
+      for (const [item, delta] of Object.entries(queuedRef.current)) {
+        if (delta !== 0)
+          enqueueOutbox({
+            kind: "hitStock",
+            via: "update",
+            item,
+            delta,
+            viaVoice: false,
+            label: `${item} ${delta > 0 ? `+${delta}` : `−${-delta}`} — count`,
+          });
+      }
     },
-  });
+    [],
+  );
+  // Direct stock edit (Derek's request): tapping the stock
+  // number between − and + swaps it for a number field seeded
+  // with the count as shown (saved count plus any queued
+  // taps), so a bigger correction is typed instead of tapped
+  // out one by one. Saving folds any queued taps into the one
+  // edit — a single commit, a single Activity log entry.
+  const [stockEdit, setStockEdit] = useState<{
+    item: string;
+    text: string;
+  } | null>(null);
+  const openStockEdit = (it: HitItem) => {
+    const shown = Math.max(
+      0,
+      effectiveStockOf(it) + (queuedRef.current[it.item] ?? 0),
+    );
+    setStockEdit({ item: it.item, text: String(shown) });
+  };
+  const saveStockEdit = (it: HitItem) => {
+    if (!stockEdit || stockEdit.item !== it.item) return;
+    const target =
+      stockEdit.text.trim() === ""
+        ? 0
+        : Math.max(
+            0,
+            Math.min(9999, Math.trunc(Number(stockEdit.text) || 0)),
+          );
+    // The edit is measured from the saved count, so it already
+    // includes any queued taps — drop the queue and its timer
+    // and let the edit be the one commit.
+    const timers = commitTimersRef.current;
+    if (timers[it.item] != null) {
+      window.clearTimeout(timers[it.item]);
+      delete timers[it.item];
+    }
+    if (it.item in queuedRef.current) {
+      const rest = { ...queuedRef.current };
+      delete rest[it.item];
+      queuedRef.current = rest;
+      setQueuedDeltas(rest);
+    }
+    setStockEdit(null);
+    // Measured from the count as shown (server + waiting
+    // outbox entries), so the edit lands on the number the
+    // user saw once everything syncs.
+    const delta = target - effectiveStockOf(it);
+    if (delta === 0) return;
+    flashPress(it.item, delta);
+    void commitStockCount(it.item, delta, false).then((r) => {
+      if (r.status === "refused") setBatchError(r.error);
+    });
+  };
+  // Press flash (Derek's rule): the pop-up chip beside an item's
+  // name shows the change from the +/− button just pressed — a
+  // PLUS number after + presses, a NEGATIVE number after −
+  // presses — and fades away after five seconds. It must NOT
+  // simply show the item's net pending delta: with +2 already
+  // pending, one − press used to leave the chip reading "+1",
+  // and a − press that cancelled a pending +1 made the chip
+  // vanish with no negative pop-up at all. Consecutive presses
+  // in the same direction add up (+1, +1 → +2); a press in the
+  // opposite direction starts the pop-up over at that press's
+  // sign, so the number on screen always matches the last
+  // button pressed. When a pop-up's five seconds run out, the
+  // net pending value it covered is remembered (coveredPending)
+  // so the pending chip doesn't pop up a second time for the
+  // same change; a pending delta that arrives any other way (a
+  // stocktake, a change synced in) still shows its own chip,
+  // with its own sign. coveredPending is also seeded at open
+  // time with the pending values already waiting then (see the
+  // seeding effect below), so a change left over from an
+  // earlier session never greets the user with a chip — the
+  // chip only appears for edits made while the list is open.
+  const [pressFlash, setPressFlash] = useState<
+    Record<string, { delta: number; seq: number }>
+  >({});
+  const [coveredPending, setCoveredPending] = useState<
+    Record<string, number>
+  >({});
+  const flashTimersRef = useRef<Record<string, number>>({});
+  const pendingByItemRef = useRef<ReadonlyMap<string, number>>(
+    new Map(),
+  );
+  useEffect(
+    () => () => {
+      for (const t of Object.values(flashTimersRef.current))
+        window.clearTimeout(t);
+    },
+    [],
+  );
+  const flashPress = (item: string, delta: number) => {
+    setPressFlash((prev) => {
+      const cur = prev[item];
+      const base =
+        cur && Math.sign(cur.delta) === Math.sign(delta)
+          ? cur.delta
+          : 0;
+      return {
+        ...prev,
+        [item]: { delta: base + delta, seq: (cur?.seq ?? 0) + 1 },
+      };
+    });
+    const timers = flashTimersRef.current;
+    if (timers[item] != null) window.clearTimeout(timers[item]);
+    timers[item] = window.setTimeout(() => {
+      delete timers[item];
+      setPressFlash((prev) => {
+        if (!(item in prev)) return prev;
+        const next = { ...prev };
+        delete next[item];
+        return next;
+      });
+      const pending = pendingByItemRef.current.get(item);
+      if (pending != null && pending !== 0) {
+        setCoveredPending((prev) =>
+          prev[item] === pending
+            ? prev
+            : { ...prev, [item]: pending },
+        );
+      }
+    }, 5200);
+  };
+  const pressAdjust = (item: string, delta: number) => {
+    flashPress(item, delta);
+    // Queue the tap instead of saving it on its own: the run
+    // commits as one stock update when the tapping pauses
+    // (see the batching block above). A run can never queue
+    // the count below zero.
+    const serverStock = stockByItemRef.current.get(item) ?? 0;
+    const current = queuedRef.current[item] ?? 0;
+    const next = Math.max(current + delta, -serverStock);
+    if (next === current) return;
+    queuedRef.current = { ...queuedRef.current, [item]: next };
+    setQueuedDeltas(queuedRef.current);
+    if (next === 0) {
+      const timers = commitTimersRef.current;
+      if (timers[item] != null) {
+        window.clearTimeout(timers[item]);
+        delete timers[item];
+      }
+      return;
+    }
+    scheduleCommit(item);
+  };
+  // Voice update confirm: applies the ONE proposed edit the
+  // confirmation card showed — the full delta in a single
+  // adjustment, recorded as a voice entry when the text
+  // arrived by voice and a manual (quick-adjust) entry when
+  // it was typed. The signed pop-up chip flashes for it just
+  // as for a stepper press, with the sign of the change made.
+  // A confirmed voice update commits through the same path as
+  // the steppers (commitStockCount): online it lands at once;
+  // with no connection it is saved on the device and syncs
+  // later — either way the confirmed proposal is done, so the
+  // card closes the same way. Only a server refusal keeps the
+  // card up, with the reason.
+  const [voiceBusy, setVoiceBusy] = useState(false);
+  const applyVoiceAdjust = (args: {
+    item: string;
+    delta: number;
+    viaVoice: boolean;
+  }) => {
+    setVoiceBusy(true);
+    void commitStockCount(args.item, args.delta, args.viaVoice)
+      .then((r) => {
+        if (r.status === "refused") {
+          setVoiceError(r.error);
+          return;
+        }
+        flashPress(args.item, args.delta);
+        // The confirmed proposal is done — the voice session
+        // ends with it, so a still-live recognizer or keyboard
+        // dictation can't write the next words into the bar
+        // and propose all over again.
+        endVoiceSession();
+        setQuery("");
+        setSearchOpen(false);
+        setSearchSubmittedFor(null);
+        setVoiceOrigin(false);
+        setVoiceDismissedFor(null);
+        setVoiceError(null);
+        setVoicePicked(null);
+      })
+      .finally(() => setVoiceBusy(false));
+  };
   // Sale-watch stars: watched items get sale-checked regardless of
   // stock, and show a ★ marker when they land on the Shopping List
   // on sale.
@@ -1242,33 +2964,67 @@ export function HitListTab({
     },
   });
 
-  const activity = useQuery({
-    queryKey: ["activity"],
-    queryFn: () => api.getActivityLog({}),
-  });
+  // The Activity log itself moved into Settings (Derek's
+  // request): the ActivityPage there runs the ["activity"]
+  // query; this tab only invalidates that key after changes.
   // Stocktake confirm: records the differences as pending stock
   // adjustments (source "stocktake") for the auto-scan to apply.
-  const recordStocktake = useMutation({
-    mutationFn: async (diffs: { item: string; counted: number }[]) =>
-      await api.recordStocktake({ counts: diffs }),
-    onSuccess: (res) => {
-      if (res.ok) {
-        setStocktakeOn(false);
-        setStocktakeStage("editing");
-        setCounts({});
-        setStocktakeError(null);
-        queryClient.invalidateQueries({ queryKey: ["hit"] });
-        queryClient.invalidateQueries({ queryKey: ["planner"] });
-        queryClient.invalidateQueries({ queryKey: ["activity"] });
-      } else {
-        setStocktakeError(
-          res.error ?? "The stocktake couldn't be recorded.",
-        );
-      }
-    },
-    onError: () =>
-      setStocktakeError("The stocktake couldn't be recorded. Try again."),
-  });
+  // Stocktake confirm: online, the counted values record at
+  // once. With no connection, the whole stocktake is recorded
+  // in the on-device outbox (under the op id minted for the
+  // attempt) and replays in order — after any counts queued
+  // before it, so the differences the server records are the
+  // ones confirmed here. Either way the stocktake is done and
+  // the mode closes; the sync bar says it's saved on this
+  // device while it waits.
+  const [stocktakeSaving, setStocktakeSaving] = useState(false);
+  const confirmStocktake = (
+    diffs: { item: string; counted: number }[],
+  ) => {
+    const finishUp = () => {
+      setStocktakeOn(false);
+      setStocktakeStage("editing");
+      setCounts({});
+      setStocktakeError(null);
+      queryClient.invalidateQueries({ queryKey: ["hit"] });
+      queryClient.invalidateQueries({ queryKey: ["planner"] });
+      queryClient.invalidateQueries({ queryKey: ["activity"] });
+      // The stocktake is the Count stock refresh (it also
+      // starts from Settings → Refresh): items it counted to
+      // zero join the Shopping List's Out of Stock section
+      // and items it restocked leave it, so the Shopping
+      // List is refreshed with the counts (Derek, 2026-11-28
+      // — the moved Count stock seemed to do nothing because
+      // this refresh never reached the list).
+      queryClient.invalidateQueries({ queryKey: ["list"] });
+    };
+    const opId = mintOpId();
+    const queueIt = () => {
+      enqueueOutbox({
+        id: opId,
+        kind: "hitStocktake",
+        counts: diffs,
+        label: `Stocktake — ${diffs.length} ${diffs.length === 1 ? "item" : "items"} counted`,
+      });
+      finishUp();
+    };
+    if (navigator.onLine === false || outboxPendingCount() > 0) {
+      queueIt();
+      return;
+    }
+    setStocktakeSaving(true);
+    void api
+      .recordStocktake({ counts: diffs, clientOpId: opId })
+      .then((res) => {
+        if (res.ok) finishUp();
+        else
+          setStocktakeError(
+            res.error ?? "The stocktake couldn't be recorded.",
+          );
+      })
+      .catch(() => queueIt())
+      .finally(() => setStocktakeSaving(false));
+  };
   const setExpiry = useMutation({
     mutationFn: async (args: { item: string; date: string | null }) =>
       await api.setItemExpiry(args),
@@ -1278,6 +3034,42 @@ export function HitListTab({
   });
 
   const allItems = hit.data?.items ?? [];
+  // Mirror of each item's net pending delta, read by the press
+  // flash timer when a pop-up expires (see flashPress above).
+  useEffect(() => {
+    pendingByItemRef.current = new Map(
+      allItems.map((i) => [i.item, i.pendingDelta]),
+    );
+    stockByItemRef.current = new Map(
+      allItems.map((i) => [i.item, effectiveStockOf(i)]),
+    );
+    // effectiveStockOf reads only outboxFold + the item.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [allItems, outboxFold]);
+  // Pending deltas already waiting when the list opens are NOT
+  // news: Derek reported the Green Box Bags row greeting him
+  // with a "+1" chip that faded away every time he opened the
+  // HIT List — a change from an earlier session still waiting
+  // on the sheet, replayed on every mount because coveredPending
+  // started empty. Seed coveredPending once, from the first
+  // loaded data, with each item's pending value at open time,
+  // so the chip stays down for those. It still pops the moment
+  // a pending delta CHANGES while the list is open (a +/− press
+  // expiring its flash, a stocktake, a change synced in),
+  // because the new value no longer matches the seeded one.
+  const pendingSeededRef = useRef(false);
+  // A layout effect, so the seed lands before the first paint
+  // of the loaded rows — the chip never flashes for one frame.
+  useLayoutEffect(() => {
+    if (pendingSeededRef.current || !hit.data) return;
+    pendingSeededRef.current = true;
+    setCoveredPending((prev) => {
+      const next = { ...prev };
+      for (const i of allItems)
+        if (!(i.item in next)) next[i.item] = i.pendingDelta;
+      return next;
+    });
+  }, [hit.data, allItems]);
   const formCategories = useMemo(
     () => [...new Set(allItems.map((i) => i.category))].filter(Boolean),
     [allItems],
@@ -1288,10 +3080,26 @@ export function HitListTab({
     [allItems],
   );
   const q = query.trim().toLowerCase();
+  // The voice-update parse of the current search text,
+  // declared ahead of the filter because the filter searches
+  // by its item phrase: when the text reads as an item plus
+  // an amount ("green box bags add two", "dish soap subtract
+  // one"), the dropdown and the groups below populate with
+  // the ITEM the words name, while the confirmation card
+  // (voiceProposal, below) proposes the edit — the search
+  // does both, per Derek's request. Matching is word by
+  // word, with the same prefix tolerance the proposal
+  // scorer uses: every search word must match a word of
+  // the item's name, in any order. (The old whole-string
+  // substring test matched nothing at all for an
+  // add/subtract utterance, so the list reported "Nothing
+  // matches" underneath its own confirmation card.)
+  const voiceParse = useMemo(() => parseVoiceUpdate(query), [query]);
+  const searchText = voiceParse?.phrase ?? q;
+  const searchWords = searchText.split(/\s+/).filter(Boolean);
   const filtered = allItems.filter((i) => {
-    if (showLowOnly && i.stock > 1) return false;
-    if (q && !i.item.toLowerCase().includes(q)) return false;
-    return true;
+    if (searchWords.length === 0) return true;
+    return wordMatchScore(searchText, i.item) >= searchWords.length;
   });
 
   const groups = useMemo(() => {
@@ -1322,6 +3130,155 @@ export function HitListTab({
       .filter((g) => g.items.length > 0);
   }, [allItems, filtered]);
 
+  // The voice-update proposal for the current search text:
+  // an unambiguous item + amount parse becomes ONE proposed
+  // stock edit, shown on the confirmation card — the edit
+  // itself happens only in applyVoiceAdjust, after Confirm. A
+  // dismissed proposal stays down for that exact text, and
+  // no proposal is offered mid-stocktake (its counts own the
+  // rows then).
+  const voiceProposal = useMemo(() => {
+    if (!voiceParse || stocktakeOn) return null;
+    if (voiceDismissedFor != null && voiceDismissedFor === query)
+      return null;
+    const picked =
+      voicePicked && voicePicked.text === query
+        ? (allItems.find((i) => i.item === voicePicked.item) ?? null)
+        : null;
+    const item =
+      picked ??
+      bestVoiceMatch(voiceParse.phrase, allItems, (p, i) =>
+        wordMatchScore(p, i.item),
+      );
+    if (!item) return null;
+    // The proposal is measured from the count as shown —
+    // the server's number plus any counts still waiting in
+    // the on-device outbox.
+    const fold = outboxFold.get(item.item.trim().toLowerCase());
+    const current = fold
+      ? (fold.base ?? item.stock) + fold.delta
+      : item.stock;
+    const target =
+      voiceParse.mode === "add"
+        ? current + voiceParse.amount
+        : voiceParse.mode === "subtract"
+          ? current - voiceParse.amount
+          : voiceParse.amount;
+    return {
+      item,
+      current,
+      target,
+      delta: target - current,
+      mode: voiceParse.mode,
+      amount: voiceParse.amount,
+    };
+  }, [
+    voiceParse,
+    allItems,
+    voiceDismissedFor,
+    query,
+    stocktakeOn,
+    voicePicked,
+    outboxFold,
+  ]);
+  // The "Did you mean…?" suggestions behind a parse whose
+  // item words matched nothing unambiguously: the closest
+  // items by matched words, best first.
+  const voiceSuggestions = useMemo(() => {
+    if (!voiceParse || voiceProposal || stocktakeOn) return [];
+    if (voiceDismissedFor != null && voiceDismissedFor === query)
+      return [];
+    return allItems
+      .map((i) => ({
+        item: i,
+        score: wordMatchScore(voiceParse.phrase, i.item),
+      }))
+      .filter((s) => s.score > 0)
+      .sort(
+        (a, b) =>
+          b.score - a.score || a.item.item.localeCompare(b.item.item),
+      )
+      .slice(0, 3)
+      .map((s) => s.item);
+  }, [
+    voiceParse,
+    voiceProposal,
+    allItems,
+    voiceDismissedFor,
+    query,
+    stocktakeOn,
+  ]);
+
+  // The moment a voice pop-up shows — the confirmation card
+  // or the "Did you mean…?" picker in front of it — the voice
+  // session pops off (Derek, 2026-11-28: "once a pop up shows
+  // up, let's pop off the voice so that it doesn't continue to
+  // record"). Edge-triggered: it fires on the pop-up's
+  // appearance, not on every render while it stays up, and
+  // the picker handing over to the confirmation card is one
+  // continuous showing, so the session ends once, at the
+  // first pop-up.
+  //
+  // The pop-off here deliberately does NOT blur the search
+  // bar (Derek's retest, 2026-11-28: after the first version
+  // of this fix, a fresh mic press captured nothing at all —
+  // the bar never populated). The pop-up appears the instant
+  // the dictated phrase parses, which is while the phone's
+  // dictation is still live and its text not yet committed:
+  // blurring at that moment kills the dictation session
+  // outright and the utterance that summoned the pop-up is
+  // lost with it. So appearance only stops the recognizer
+  // (the hook's stop, which also freezes its in-flight
+  // results) and freezes the bar against any further voice
+  // input (voiceFreeze below); the text already delivered
+  // stands exactly as it was. The full end — blur included —
+  // happens on the pop-up's own Confirm / Cancel
+  // (endVoiceSession), when the utterance is complete and
+  // ending capture can lose nothing.
+  const voicePopupShown =
+    voiceProposal != null ||
+    (voiceParse != null &&
+      !stocktakeOn &&
+      voiceDismissedFor !== query &&
+      voiceSuggestions.length > 0);
+  const voicePopupWasShown = useRef(false);
+  useEffect(() => {
+    if (voicePopupShown && !voicePopupWasShown.current) {
+      voice.stop();
+    }
+    voicePopupWasShown.current = voicePopupShown;
+    // voice.stop is stable in effect (it ends the current
+    // session whatever render captured it); the pop-up's
+    // appearance edge is the trigger.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [voicePopupShown]);
+  // While a voice pop-up is up over text that arrived by
+  // voice, the bar is frozen: read-only, and its onChange
+  // stands down, so dictation still in flight when the
+  // pop-up appeared can write nothing more into it — the
+  // text freezes exactly as it stood when the session
+  // popped off, and no late words re-search or re-summon
+  // the pop-up. Manual text (voiceOrigin false) never
+  // freezes: a typed proposal is dismissed by editing the
+  // text, as always.
+  const voiceFreeze = voicePopupShown && voiceOrigin;
+
+  // Tap-away dismissal for the search results dropdown
+  // (Derek's request): tapping anywhere outside the search
+  // row — bar, buttons, microphone and the dropdown itself —
+  // closes the dropdown. Gated off while a voice-counting
+  // confirmation card or its "Did you mean…?" picker is
+  // showing: that card closes only on its own Confirm or
+  // Cancel, never on a tap away.
+  const searchWrapRef = useRef<HTMLDivElement | null>(null);
+  useTapAwayDismiss(
+    searchOpen &&
+      !voiceProposal &&
+      !(voiceParse && voiceSuggestions.length > 0),
+    searchWrapRef,
+    () => setSearchOpen(false),
+  );
+
   const total = hit.data?.totalItems ?? 0;
   const out = hit.data?.outOfStock ?? 0;
   const health =
@@ -1329,22 +3286,26 @@ export function HitListTab({
 
   // ---- Stocktake ---------------------------------------------------
   const countedOf = (item: HitItem): number =>
-    counts[item.item] ?? item.stock;
+    counts[item.item] ?? effectiveStockOf(item);
   const stocktakeDiffs = stocktakeOn
     ? allItems
-        .filter((i) => countedOf(i) !== i.stock)
+        .filter((i) => countedOf(i) !== effectiveStockOf(i))
         .map((i) => ({
           item: i.item,
-          from: i.stock,
+          from: effectiveStockOf(i),
           to: countedOf(i),
-          delta: countedOf(i) - i.stock,
+          delta: countedOf(i) - effectiveStockOf(i),
         }))
     : [];
   const startStocktake = () => {
-    // Seed every count from the current effective stock, and open
-    // every category so the whole list can be walked.
+    // Seed every count from the current effective stock (the
+    // server's number plus any counts still waiting in the
+    // on-device outbox), and open every category so the whole
+    // list can be walked.
     setCounts(
-      Object.fromEntries(allItems.map((i) => [i.item, i.stock])),
+      Object.fromEntries(
+        allItems.map((i) => [i.item, effectiveStockOf(i)]),
+      ),
     );
     setExpanded(
       new Set(
@@ -1361,20 +3322,18 @@ export function HitListTab({
     setCounts({});
     setStocktakeError(null);
   };
-  // A completed manual refresh flows straight into a stocktake,
-  // seeded from the stock that refresh just brought in. Runs once
-  // per kick; if a stocktake is already open it is left as is.
-  const lastKickRef = useRef(0);
+  // A stocktake is started from HIT Settings → Refresh →
+  // Count stock (Derek, 2026-11-28): that item raises the
+  // shared stocktake request and jumps to this tab; once the
+  // list data is in, the request starts the stocktake. The
+  // flag is consumed either way, so it can't fire twice — or
+  // restart a stocktake that's already running.
+  const stocktakeRequested = useStocktakeRequested();
   useEffect(() => {
-    if (stocktakeKick > 0 && stocktakeKick !== lastKickRef.current) {
-      lastKickRef.current = stocktakeKick;
-      if (!stocktakeOn) startStocktake();
-    }
-    // startStocktake reads the current items; the kick changing is
-    // the trigger, not its identity.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stocktakeKick]);
-
+    if (!stocktakeRequested || !hit.data) return;
+    clearStocktakeRequest();
+    if (!stocktakeOn) startStocktake();
+  }, [stocktakeRequested, hit.data, stocktakeOn]);
   // ---- Expiry --------------------------------------------------------
   // ONE "expiring soon" set (Beta 0.03, audit #4): the header count
   // and the panel list are exactly the items the row ⚠ chip flags —
@@ -1391,22 +3350,23 @@ export function HitListTab({
   const newExpiryCurrent = newExpiryItem
     ? (allItems.find((i) => i.item === newExpiryItem)?.expiry ?? null)
     : null;
+  // The first search match in the groups below: committing the
+  // search (Enter, the arrow, or a finished dictation) scrolls
+  // to it, and its row carries the marker the scroll looks for.
+  const firstMatchKey =
+    q && filtered[0]
+      ? `${filtered[0].category}-${filtered[0].item}`
+      : null;
 
   return (
     <div>
-      {/* Counted-last stamp (audit #16): at the top of the page,
-          from the daily stock snapshots — the last day the
-          household's stock was counted into the app. */}
-      <p className="pt-2 text-sm font-semibold text-[var(--dim)]">
-        {hitCountedLabel(hit.data?.lastCountedDate ?? null)}
-      </p>
       {/* Inventory summary */}
       <section className="pt-2">
         <div
           className="flex items-start justify-between gap-3 rounded-2xl px-5 py-4"
           style={{ backgroundColor: "var(--surface-alt)" }}
         >
-          <div>
+          <div className="min-w-0 flex-1">
             <div className="flex items-start gap-2">
               <p className="text-4xl font-bold tabular-nums leading-none text-[var(--text)]">
                 {out}
@@ -1419,94 +3379,53 @@ export function HitListTab({
               <p className="text-4xl font-bold tabular-nums leading-none text-[var(--text)]">
                 {total}
               </p>
-              <div className="flex h-9 flex-col justify-between py-0.5">
-                <p className="text-xs font-medium leading-4 text-[var(--dim)]">
-                  tracked items
-                </p>
-                <p className="text-xs font-medium leading-4 text-[var(--dim)]">
-                  {health}% in stock
-                </p>
-              </div>
+              <p className="pt-1 text-[17.5px] font-medium leading-tight text-[var(--dim)]">
+                tracked items
+              </p>
             </div>
           </div>
-          {/* Add item sits on top of Refresh (25% bigger), with the
-              latest update stamp under Refresh, in brackets. */}
-          <div className="flex shrink-0 flex-col items-end gap-2">
-            <button
-              type="button"
-              aria-label="Add a new item to the HIT List"
-              aria-expanded={showForm}
-              onClick={() => setShowForm((v) => !v)}
-              className="rounded-full px-5 py-[5px] text-[17.5px] font-bold"
+          {/* Inventory health (Derek, 2026-11-22; moved to
+              this top-right corner 2026-11-28, taking the slot
+              the Add item button used to hold — the button now
+              sits under the tracked items): the in-stock
+              percentage in the SAME wheel (ring gauge) as the
+              Analytics Budget & payday card's budget fill —
+              the shared RingWheel component — with the
+              percentage in the middle of the ring and the
+              label "Inventory health" under it (the corner is
+              too narrow for the beside-the-ring layout it had
+              under the counts). The colour logic is unchanged
+              from the colour-coded box this replaced: 86% and
+              up green, 76–85% yellow, 75% and below red — now
+              carried by the wheel's arc and the label text. */}
+          <div className="flex shrink-0 flex-col items-center gap-1">
+            <RingWheel
+              frac={health / 100}
+              centerText={`${health}%`}
+              ariaLabel={`Inventory health: ${health}% in stock`}
+              arcColor={
+                health >= 86
+                  ? "var(--ok-text)"
+                  : health >= 76
+                    ? "var(--amber)"
+                    : "var(--out-text)"
+              }
+            />
+            <p
+              className="text-center text-lg font-extrabold leading-tight"
               style={{
-                backgroundColor: "var(--accent)",
-                color: "var(--accent-text)",
+                color:
+                  health >= 86
+                    ? "var(--ok-text)"
+                    : health >= 76
+                      ? "var(--amber)"
+                      : "var(--out-text)",
               }}
             >
-              {showForm ? "Close" : "Add item"}
-            </button>
-            <button
-              type="button"
-              aria-label="Refresh HIT List from the sheet"
-              onClick={() => refresh.mutate()}
-              disabled={refresh.isPending || !!refreshingSince}
-              className="relative overflow-hidden rounded-full px-4 py-1 text-sm font-bold disabled:opacity-50"
-              style={{
-                backgroundColor: "var(--surface)",
-                color: "var(--accent)",
-                border: "1.5px solid var(--accent)",
-              }}
-            >
-              {refreshingSince ? "Refreshing…" : "Refresh"}
-              {/* Progress fill along the button's bottom edge */}
-              <RefreshProgress
-                active={!!refreshingSince}
-                failed={refreshFailed}
-              />
-            </button>
-            {/* The stamp always shows the LAST completed refresh —
-                while one is running, the button's "Refreshing…"
-                label is the only in-progress wording. */}
-            <p className="text-right text-xs text-[var(--dim)]">
-              ({formatSynced(refreshedAt)})
+              Inventory health
             </p>
           </div>
         </div>
-        {refresh.data && !refresh.data.started && refresh.data.error && (
-          <p className="mt-2 text-sm" style={{ color: "var(--red)" }}>
-            Couldn’t start a refresh: {refresh.data.error}
-          </p>
-        )}
-        {refreshFailed && !refreshingSince && (
-          <p className="mt-2 text-sm" style={{ color: "var(--red)" }}>
-            Refresh didn’t finish — try again.
-          </p>
-        )}
-        {(hit.data?.pendingSyncCount ?? 0) > 0 && (
-          <p className="mt-2 text-sm text-[var(--dim)]">
-            {hit.data?.pendingSyncCount}{" "}
-            {hit.data?.pendingSyncCount === 1 ? "item" : "items"} added
-            here will also appear in the shared household copy.
-          </p>
-        )}
-        {(hit.data?.pendingStockCount ?? 0) > 0 && (
-          <p className="mt-2 text-sm text-[var(--dim)]">
-            Stock changes on {hit.data?.pendingStockCount}{" "}
-            {hit.data?.pendingStockCount === 1 ? "item are" : "items are"}{" "}
-            counted here — the shared sheet catches up automatically.
-          </p>
-        )}
-        {showForm && (
-          <AddItemForm
-            categories={formCategories}
-            stores={formStores}
-            onClose={() => setShowForm(false)}
-            onAdded={(category) => {
-              setShowForm(false);
-              setExpanded((prev) => new Set(prev).add(category));
-            }}
-          />
-        )}
       </section>
 
       {/* Stocktake bar / review summary */}
@@ -1599,9 +3518,13 @@ export function HitListTab({
                   ))}
                 </ul>
               )}
-              <p className="mt-2 text-xs text-[var(--dim)]">
-                Confirming records the differences as stock
-                changes, like the +/− steppers and purchases.
+              <p className="mt-2">
+                <InfoButton ariaLabel="About confirming a stocktake">
+                  <InfoText>
+                    Confirming records the differences as stock
+                    changes, like the +/− steppers and purchases.
+                  </InfoText>
+                </InfoButton>
               </p>
               {stocktakeError && (
                 <p
@@ -1642,9 +3565,9 @@ export function HitListTab({
                   <button
                     type="button"
                     aria-label="Confirm the stocktake changes"
-                    disabled={recordStocktake.isPending}
+                    disabled={stocktakeSaving}
                     onClick={() =>
-                      recordStocktake.mutate(
+                      confirmStocktake(
                         stocktakeDiffs.map((d) => ({
                           item: d.item,
                           counted: d.to,
@@ -1657,7 +3580,7 @@ export function HitListTab({
                       color: "var(--accent-text)",
                     }}
                   >
-                    {recordStocktake.isPending
+                    {stocktakeSaving
                       ? "Recording…"
                       : "Confirm changes"}
                   </button>
@@ -1668,30 +3591,513 @@ export function HitListTab({
         </section>
       )}
 
-      {/* Find + filter */}
-      <section className="mt-2 flex items-center gap-3">
-        <input
-          type="search"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder="Search the inventory…"
-          aria-label="Search the inventory"
-          className="min-w-0 flex-1 rounded-full px-4 py-2 text-sm text-[var(--text)]"
-          style={{
-            backgroundColor: "var(--surface)",
-            border: "1px solid var(--border)",
-          }}
-        />
-        <label className="flex shrink-0 cursor-pointer items-center gap-2 py-2 text-sm font-medium text-[var(--text)]">
-          <input
-            type="checkbox"
-            checked={showLowOnly}
-            onChange={(e) => setShowLowOnly(e.target.checked)}
-            className="h-5 w-5"
+      {/* Find: the search bar, its results dropdown and the
+          microphone button. Typing
+          — or dictating with the device keyboard's own
+          microphone key, or the mic button's speech recognition
+          where the view offers it — updates the dropdown LIVE
+          as the text lands; the category groups underneath stay
+          put. */}
+      <section className="mt-2">
+        <div className="flex items-center gap-2" ref={searchWrapRef}>
+          <div className="relative min-w-0 flex-1">
+            <div className="no-callout flex w-full items-stretch gap-2">
+              <input
+                ref={voice.inputRef}
+                type="search"
+                enterKeyHint="search"
+                value={query}
+                readOnly={voiceFreeze}
+                onChange={(e) => {
+                  // Frozen while a voice pop-up is up (see
+                  // voiceFreeze): dictation still in flight
+                  // when the session popped off writes nothing
+                  // more — the bar's text stands as it was.
+                  if (voiceFreeze) return;
+                  // Text landing while the mic hint is armed is
+                  // the phone keyboard's dictation — a voice
+                  // entry. Once a query is under way by voice
+                  // it stays a voice entry until it is cleared
+                  // or confirmed; plain typing never sets this.
+                  if (voice.hint) setVoiceOrigin(true);
+                  if (e.target.value === "") setVoiceOrigin(false);
+                  setQuery(e.target.value);
+                  setSearchOpen(true);
+                  setSearchSubmittedFor(null);
+                  voice.clearHint();
+                }}
+                onFocus={() => {
+                  if (query.trim()) setSearchOpen(true);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    runHitSearch();
+                  } else if (e.key === "Escape") {
+                    setQuery("");
+                    setSearchOpen(false);
+                    setSearchSubmittedFor(null);
+                    setVoiceOrigin(false);
+                    voice.clearHint();
+                  }
+                }}
+                placeholder={voice.placeholder(
+                  "Search the inventory…",
+                )}
+                aria-label="Search the inventory"
+                aria-expanded={q.length > 0 && searchOpen}
+                className="no-callout min-w-0 flex-1 rounded-full px-4 py-2 text-sm text-[var(--text)]"
+                style={{
+                  backgroundColor: "var(--surface)",
+                  border: "1px solid var(--border)",
+                }}
+              />
+              <button
+                type="button"
+                onClick={runHitSearch}
+                aria-label="Search"
+                title="Search"
+                className="flex min-w-12 shrink-0 items-center justify-center rounded-full border px-3"
+                style={{
+                  borderColor: "var(--border)",
+                  backgroundColor: "var(--surface)",
+                  color: "var(--dim)",
+                }}
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  width="20"
+                  height="20"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <line x1="4" y1="12" x2="20" y2="12" />
+                  <polyline points="13 5 20 12 13 19" />
+                </svg>
+              </button>
+            </div>
+            <AnimatedDropdown
+              open={q.length > 0 && searchOpen && !voiceProposal}
+            >
+              <div
+                role="region"
+                aria-label="Search results"
+                className="absolute inset-x-0 top-full z-30 mt-1 flex max-h-[50dvh] flex-col gap-1 overflow-y-auto overscroll-contain rounded-xl border p-2 pb-3 shadow-lg [-webkit-overflow-scrolling:touch] [touch-action:pan-y] [&>*]:shrink-0"
+                style={{
+                  borderColor: "var(--border)",
+                  backgroundColor: "var(--surface)",
+                }}
+              >
+                <p className="px-1 text-sm font-bold text-[var(--dim)]">
+                  {`Search results (${filtered.length} matches)`}
+                </p>
+                {filtered.length === 0 ? (
+                  <p className="mt-1 px-1 text-sm font-semibold text-[var(--dim)]">
+                    {`Nothing matches “${query.trim()}”.`}
+                  </p>
+                ) : (
+                  <>
+                    {filtered.slice(0, 40).map((item) => {
+                      // The count as shown: the saved stock,
+                      // plus any counts waiting in the
+                      // on-device outbox, plus any taps still
+                      // queued to commit as one entry (see the
+                      // batching block).
+                      const displayStock = Math.max(
+                        0,
+                        effectiveStockOf(item) +
+                          (queuedDeltas[item.item] ?? 0),
+                      );
+                      const pill = stockPill(displayStock);
+                      const catIdx = formCategories.indexOf(
+                        item.category,
+                      );
+                      return (
+                        <div
+                          key={`${item.category}-${item.item}`}
+                          className="flex flex-col gap-1.5 rounded-lg border px-2 py-2"
+                          style={{
+                            borderColor: "var(--border)",
+                            backgroundColor: "var(--surface)",
+                          }}
+                        >
+                          {/* Text zone (Derek's request): the
+                              item's text gets its own dedicated
+                              lines at the top of the result box —
+                              the name on its own line, the store
+                              and category on the line below — never
+                              squeezed beside the controls, which
+                              live on their own row underneath.
+                              Fixed 15px name, wrapping when long
+                              (the BIT dropdowns' plainName
+                              pattern): FitItemName shrank names to
+                              illegible sizes in narrow rows —
+                              Derek's report. The main list rows
+                              keep FitItemName unchanged. */}
+                          <span className="block min-w-0">
+                            <span className="block text-[15px] leading-snug font-semibold break-words text-[var(--text)]">
+                              {item.item}
+                            </span>
+                            <span className="block text-sm break-words text-[var(--dim)]">
+                              {item.store
+                                ? `${item.store} · ${item.category}`
+                                : item.category}
+                            </span>
+                          </span>
+                          {/* Controls zone: the stock counter
+                              (−, stock pill, +) and the Edit
+                              button on their own row, clear of
+                              the item text. */}
+                          <span className="flex items-center gap-2">
+                          {stockEdit?.item === item.item ? (
+                            <>
+                              <input
+                                type="number"
+                                inputMode="numeric"
+                                aria-label={`Stock for ${item.item} — type the exact count`}
+                                value={stockEdit.text}
+                                autoFocus
+                                onChange={(e) =>
+                                  setStockEdit({
+                                    item: item.item,
+                                    text: e.target.value
+                                      .replace(/[^0-9]/g, "")
+                                      .slice(0, 4),
+                                  })
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter")
+                                    saveStockEdit(item);
+                                  if (e.key === "Escape")
+                                    setStockEdit(null);
+                                }}
+                                className="h-12 w-16 shrink-0 rounded-full px-1 text-center text-base font-bold tabular-nums text-[var(--text)]"
+                                style={{
+                                  backgroundColor: "var(--surface)",
+                                  border: "1.5px solid var(--accent)",
+                                }}
+                              />
+                              <button
+                                type="button"
+                                aria-label={`Save stock for ${item.item}`}
+                                onClick={() => saveStockEdit(item)}
+                                className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full text-base font-bold"
+                                style={{
+                                  backgroundColor: "var(--accent)",
+                                  color: "var(--accent-text)",
+                                }}
+                              >
+                                ✓
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`Cancel editing stock for ${item.item}`}
+                                onClick={() => setStockEdit(null)}
+                                className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full text-base font-bold"
+                                style={{
+                                  backgroundColor: "var(--surface-alt)",
+                                  color: "var(--text)",
+                                }}
+                              >
+                                ✕
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                          <button
+                            type="button"
+                            aria-label={`Use one ${item.item}`}
+                            disabled={displayStock <= 0}
+                            onClick={() => pressAdjust(item.item, -1)}
+                            className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full text-base font-bold disabled:opacity-40"
+                            style={{
+                              backgroundColor: "var(--surface-alt)",
+                              color: "var(--text)",
+                            }}
+                          >
+                            −
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Edit the stock count for ${item.item}, currently ${displayStock}`}
+                            title="Tap to type the exact stock"
+                            onClick={() => openStockEdit(item)}
+                            className="flex min-h-12 shrink-0 items-center whitespace-nowrap rounded-full px-1.5 py-0.5 text-[13px] font-bold leading-none"
+                            style={{
+                              ...pill.style,
+                              ...(displayStock >= 2 && catIdx >= 0
+                                ? {
+                                    backgroundColor:
+                                      categorySoft(catIdx),
+                                    color: categoryText(catIdx),
+                                  }
+                                : {}),
+                            }}
+                          >
+                            {pill.label}
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Add one ${item.item}`}
+                            onClick={() => pressAdjust(item.item, 1)}
+                            className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full text-base font-bold disabled:opacity-40"
+                            style={{
+                              backgroundColor: "var(--surface-alt)",
+                              color: "var(--text)",
+                            }}
+                          >
+                            +
+                          </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            aria-label={`Edit ${item.item}`}
+                            title={`Edit ${item.item}`}
+                            onClick={() => setEditItem(item)}
+                            className="ml-auto flex min-w-12 shrink-0 items-center justify-center rounded-full px-3 py-1 text-sm font-bold"
+                            style={{
+                              backgroundColor: "var(--surface-alt)",
+                              color: "var(--accent)",
+                              border: "1px solid var(--border)",
+                            }}
+                          >
+                            Edit
+                          </button>
+                          </span>
+                        </div>
+                      );
+                    })}
+                    {filtered.length > 40 && (
+                      <p className="mt-1 text-sm text-[var(--dim)]">
+                        Showing the first 40 of {filtered.length}{" "}
+                        matches — keep typing to narrow it down.
+                      </p>
+                    )}
+                  </>
+                )}
+              </div>
+            </AnimatedDropdown>
+          </div>
+          <VoiceMicButton
+            listening={voice.listening}
+            onToggle={voice.toggle}
+            subject="an item name"
           />
-          Low &amp; out only
-        </label>
+        </div>
+        <VoiceSearchStatus
+          listening={voice.listening}
+          note={voice.note}
+        />
+        {searchSubmittedFor != null &&
+          searchSubmittedFor === query.trim() &&
+          query.trim().length > 0 && (
+            <p
+              role="status"
+              className="mt-1 text-xs font-semibold text-[var(--dim)]"
+            >
+              {filtered.length === 0
+                ? `No items match “${searchSubmittedFor}”.`
+                : `${filtered.length} ${
+                    filtered.length === 1
+                      ? "item matches"
+                      : "items match"
+                  } “${searchSubmittedFor}”.`}
+            </p>
+          )}
+        {/* Voice update (Derek's request): an item + amount in
+            the search bar proposes ONE edit on this card, and
+            the inventory changes only when Confirm is tapped.
+            When the item words match nothing unambiguously,
+            the closest items are offered as "Did you mean…?"
+            suggestions — picking one aims the same card at
+            that item, still behind its Confirm. Both show in
+            the top-of-screen popup (VoiceUpdateTopPopup): in
+            this flow position the results dropdown floats over
+            them and hid them (Derek's phone report). */}
+        {voiceProposal && (
+          <VoiceUpdateTopPopup
+            label="Confirm the update before it is applied"
+          >
+            <VoiceUpdateConfirmCard
+              viaVoice={voiceOrigin}
+              busy={voiceBusy}
+              error={voiceError}
+              confirmDisabled={
+                voiceProposal.delta === 0 || voiceProposal.target < 0
+              }
+              actionText={
+                voiceProposal.mode === "add"
+                  ? `Add ${voiceProposal.amount} to ${voiceProposal.item.item}`
+                  : voiceProposal.mode === "subtract"
+                    ? `Take ${voiceProposal.amount} from ${voiceProposal.item.item}`
+                    : `Set ${voiceProposal.item.item} stock to ${voiceProposal.target}`
+              }
+              detailText={
+                voiceProposal.target < 0
+                  ? `Only ${voiceProposal.current} in stock — that would take it below zero.`
+                  : voiceProposal.delta === 0
+                    ? `${voiceProposal.item.item} is already at ${voiceProposal.current} — nothing to change.`
+                    : `Stock: ${voiceProposal.current} → ${voiceProposal.target}`
+              }
+              onConfirm={() =>
+                applyVoiceAdjust({
+                  item: voiceProposal.item.item,
+                  delta: voiceProposal.delta,
+                  viaVoice: voiceOrigin,
+                })
+              }
+              onCancel={() => {
+                // Cancel ends the voice session completely
+                // (Derek, 2026-11-28): no continued listening,
+                // and the bar's text freezes as it stands, so
+                // nothing re-searches or brings the pop-up back.
+                endVoiceSession();
+                setVoiceDismissedFor(query);
+                setVoiceError(null);
+                setVoicePicked(null);
+              }}
+            />
+          </VoiceUpdateTopPopup>
+        )}
+        {!voiceProposal &&
+          voiceParse &&
+          !stocktakeOn &&
+          voiceDismissedFor !== query && (
+          <div className="mt-2">
+            {voiceSuggestions.length > 0 ? (
+              <VoiceUpdateTopPopup
+                label="Did you mean one of these items"
+              >
+              <div
+                role="group"
+                aria-label="Did you mean one of these items"
+                className="rounded-xl border p-3"
+                style={{
+                  borderColor: "var(--border)",
+                  backgroundColor: "var(--surface)",
+                }}
+              >
+                <p className="text-sm font-bold text-[var(--text)]">
+                  Did you mean…?
+                </p>
+                <p className="mt-0.5 text-xs text-[var(--dim)]">
+                  That item didn&rsquo;t come up exactly. Tap the
+                  one you meant and the{" "}
+                  {voiceParse.mode === "add"
+                    ? `+${voiceParse.amount}`
+                    : voiceParse.mode === "subtract"
+                      ? `−${voiceParse.amount}`
+                      : `set to ${voiceParse.amount}`}{" "}
+                  update will be ready to confirm.
+                </p>
+                <div className="mt-2 flex flex-col gap-1">
+                  {voiceSuggestions.map((s) => (
+                    <button
+                      key={`${s.category}-${s.item}`}
+                      type="button"
+                      aria-label={`Use ${s.item} for this update`}
+                      onClick={() => {
+                        setVoicePicked({ text: query, item: s.item });
+                        setVoiceError(null);
+                      }}
+                      className="flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left"
+                      style={{
+                        borderColor: "var(--border)",
+                        backgroundColor: "var(--surface-alt)",
+                      }}
+                    >
+                      <span className="min-w-0 truncate text-sm font-semibold text-[var(--text)]">
+                        {s.item}
+                      </span>
+                      <span className="shrink-0 text-xs text-[var(--dim)]">
+                        {s.category} · stock {s.stock}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+                {/* The picker's own Cancel — the pop-up no
+                    longer dismisses on a backdrop tap (that
+                    lost the proposal when Derek tapped away
+                    to scroll or close the keyboard), so every
+                    pop-up carries its own way out. */}
+                <div className="mt-3 flex justify-end">
+                  <button
+                    type="button"
+                    aria-label="Cancel the update"
+                    onClick={() => {
+                      // Same rule as the confirmation card's
+                      // Cancel: the voice session ends with it.
+                      endVoiceSession();
+                      setVoiceDismissedFor(query);
+                      setVoiceError(null);
+                    }}
+                    className="rounded-full border px-4 py-2 text-sm font-bold"
+                    style={{
+                      borderColor: "var(--border)",
+                      backgroundColor: "var(--surface)",
+                      color: "var(--text)",
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+              </VoiceUpdateTopPopup>
+            ) : (
+              voiceOrigin && (
+                <p role="status" className="text-xs font-semibold text-[var(--dim)]">
+                  That item didn&rsquo;t come up — say the item
+                  name again, or type it in the search bar.
+                </p>
+              )
+            )}
+          </div>
+        )}
       </section>
+
+      {packNote && (
+        <div
+          className="mt-3 flex items-start justify-between gap-2 rounded-xl border px-3 py-2"
+          style={{
+            borderColor: "var(--border)",
+            backgroundColor: "var(--accent-soft)",
+          }}
+        >
+          <p
+            role="status"
+            className="text-sm font-semibold text-[var(--text)]"
+          >
+            {packNote}
+          </p>
+          <button
+            type="button"
+            aria-label="Dismiss the starter pack confirmation"
+            className="shrink-0 rounded-full px-2 py-0.5 text-xs font-bold text-[var(--dim)]"
+            onClick={() => setPackNote(null)}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {batchError && (
+        <p
+          role="alert"
+          className="mt-3 rounded-xl border px-3 py-2 text-sm font-semibold"
+          style={{
+            borderColor: "var(--border)",
+            backgroundColor: "var(--red-soft)",
+            color: "var(--red)",
+          }}
+        >
+          {batchError}
+        </p>
+      )}
 
       {/* Inventory groups */}
       {hit.isPending ? (
@@ -1703,29 +4109,26 @@ export function HitListTab({
           className="py-12 text-center text-sm"
           style={{ color: "var(--red)" }}
         >
-          The inventory couldn’t be loaded. Try Refresh above.
+          The inventory couldn’t be loaded. Try again in a moment.
         </p>
       ) : allItems.length === 0 ? (
-        <div className="py-12 text-center">
-          <p className="text-base font-semibold text-[var(--text)]">
-            The HIT List hasn’t been pulled in yet
+        <div className="py-10">
+          <p className="text-center text-base font-semibold text-[var(--text)]">
+            Your list builds itself as you shop — no typing it all
+            in.
           </p>
-          <p className="mx-auto mt-2 max-w-xs text-sm text-[var(--dim)]">
-            Tap Refresh to read the HIT List tab from the sheet — the
-            whole household inventory will show up here, grouped by
-            category.
+          <p className="mx-auto mt-2 max-w-md text-center text-sm text-[var(--dim)]">
+            What you buy, scan, and count lands here on its own. For
+            a head start, add a starter pack below — or tap Add item
+            below to start the list yourself.
           </p>
+          <div className="mx-auto mt-5 max-w-md">
+            <StarterPacks onResult={setPackNote} />
+          </div>
         </div>
       ) : filtered.length === 0 ? (
-        // The no-match message names the active filter that caused
-        // it (Beta 0.05, audit #7): the search text, the
-        // "Low & out only" filter, or both.
         <p className="py-12 text-center text-sm text-[var(--dim)]">
-          {q && showLowOnly
-            ? `Nothing matches “${query.trim()}” with “Low & out only” on.`
-            : showLowOnly
-              ? "Nothing is low or out right now — turn off “Low & out only” to see the whole list."
-              : `Nothing matches “${query.trim()}”.`}
+          {`Nothing matches “${query.trim()}”.`}
         </p>
       ) : (
         groups.map((group) => {
@@ -1738,7 +4141,13 @@ export function HitListTab({
             : !expanded.has(group.category);
           const panelId = `hit-cat-${group.category.replace(/[^a-z0-9]+/gi, "-")}`;
           return (
-            <section key={group.category} className="mt-2">
+            // Category dropdown spacing tightened (Derek,
+            // 2026-11-22): mt-1 between sections (was mt-2) and
+            // the panel sits mt-1 under its header (was mt-1.5),
+            // so the list takes less height. The header button
+            // itself keeps the 48px tap-target floor — its
+            // height never came from padding.
+            <section key={group.category} className="mt-1">
               <button
                 type="button"
                 aria-expanded={!isCollapsed}
@@ -1780,8 +4189,13 @@ export function HitListTab({
                     {group.category}
                   </span>
                 </span>
+                {/* The category's stock count, taller and
+                    wider than before (Derek's request): bigger
+                    text on a roomier box so the fraction is easy
+                    to read and the header row carries it
+                    clearly. */}
                 <span
-                  className="shrink-0 rounded-md px-2 py-1 text-xs font-bold tabular-nums leading-none"
+                  className="shrink-0 rounded-lg px-4 py-2.5 text-sm font-bold tabular-nums leading-none"
                   style={fractionBoxStyle(group.inStockInCat, group.totalInCat)}
                 >
                   {group.inStockInCat}/{group.totalInCat} stock
@@ -1790,7 +4204,7 @@ export function HitListTab({
               {!isCollapsed && (
                 <ul
                   id={panelId}
-                  className="mt-1.5 divide-y rounded-2xl"
+                  className="mt-1 divide-y rounded-2xl"
                   style={{
                     backgroundColor: "var(--surface)",
                     border: "1px solid var(--border)",
@@ -1799,7 +4213,17 @@ export function HitListTab({
                   }}
                 >
                   {group.items.map((item) => {
-                    const pill = stockPill(item.stock);
+                    // The count as shown: the saved stock,
+                    // plus any counts waiting in the on-device
+                    // outbox, plus any taps still queued to
+                    // commit as one entry (see the batching
+                    // block).
+                    const displayStock = Math.max(
+                      0,
+                      effectiveStockOf(item) +
+                        (queuedDeltas[item.item] ?? 0),
+                    );
+                    const pill = stockPill(displayStock);
                     // A dated item outside the chip's 3-day window
                     // (Beta 0.03, audit #4): not counted or listed
                     // as expiring soon, but its date still shows on
@@ -1816,22 +4240,62 @@ export function HitListTab({
                       !!item.sku ||
                       !!item.priceInfo ||
                       farExpiry != null;
+                    // The chips line (expiry chip, "Not in sheet
+                    // yet", the pending-delta pop-up) only takes
+                    // up its line when it actually holds a chip —
+                    // an empty line was dead space in every row
+                    // (Derek's condense request). This mirrors
+                    // exactly what the chips line below renders.
+                    const flashNow = pressFlash[item.item];
+                    const showParChip =
+                      (hit.data?.parsEnabled ?? false) && item.par > 0;
+                    const chipRowVisible =
+                      expiryChip(item.expiry) != null ||
+                      showParChip ||
+                      flashNow != null ||
+                      (item.pendingDelta !== 0 &&
+                        coveredPending[item.item] !== item.pendingDelta);
                     return (
                       <li
                         key={`${item.category}-${item.item}`}
-                        className="px-3 py-2"
+                        data-hit-first-match={
+                          firstMatchKey ===
+                          `${item.category}-${item.item}`
+                            ? "true"
+                            : undefined
+                        }
+                        className="px-3 py-1.5"
                       >
-                        {/* One single line: name + store on the left;
-                            on the right, − [stock box] + with the
-                            sale-watch star just before the steppers. */}
-                        <div className="flex items-center gap-1.5">
-                          <div className="flex min-w-0 flex-1 items-center gap-1">
-                            <span
-                              className="whitespace-nowrap font-semibold text-[var(--text)]"
-                              style={{ fontSize: nameFontSize(item.item) }}
-                            >
-                              {item.item}
-                            </span>
+                        {/* Row layout (Derek's requests): the
+                            item name and the store share the
+                            first line — FitItemName sizes the
+                            name to the width left beside the
+                            store (the store keeps at most half
+                            the line and shrink-fits inside it),
+                            its font capped at 18px (a bit
+                            under the category font size),
+                            never cut off. The chips
+                            (expiry, par, the press pop-up) sit on the line
+                            below, and the controls line stays
+                            underneath: Edit stretches (flex-1) to
+                            fill the row's free width beside a
+                            wider star, with the steppers at the
+                            right — every control at least a 48px
+                            hit box with 8px gaps (Alpha 0.24). */}
+                        <div className="flex flex-col gap-1.5">
+                          <div className="flex min-w-0 items-center gap-2">
+                            <div className="min-w-0 flex-1">
+                              <FitItemName text={item.item} />
+                            </div>
+                            <div className="min-w-0 max-w-[50%] shrink">
+                              <StoreName
+                                store={item.store}
+                                fitKey={`${item.item}|${item.pendingDelta}|${pressFlash[item.item]?.delta ?? 0}|${item.expiry ?? ""}|${stocktakeOn ? 1 : 0}`}
+                              />
+                            </div>
+                          </div>
+                          {chipRowVisible && (
+                          <div className="flex min-w-0 items-center gap-1">
                             {(() => {
                               const chip = expiryChip(item.expiry);
                               return chip ? (
@@ -1844,37 +4308,85 @@ export function HitListTab({
                                 </span>
                               ) : null;
                             })()}
-                            {item.pendingSync && (
+                            {showParChip && (
                               <span
                                 className="shrink-0 rounded-full px-1.5 py-0.5 text-[13px] font-bold leading-none"
-                                style={{
-                                  backgroundColor: "var(--amber-soft)",
-                                  color: "var(--amber)",
-                                }}
+                                style={
+                                  item.belowPar
+                                    ? {
+                                        backgroundColor: "var(--out-bg)",
+                                        color: "var(--out-text)",
+                                      }
+                                    : {
+                                        backgroundColor: "var(--accent-soft)",
+                                        color: "var(--accent)",
+                                      }
+                                }
+                                title={
+                                  item.belowPar
+                                    ? `Par ${item.par} — below par, on the Shopping List`
+                                    : `Par ${item.par}`
+                                }
                               >
-                                Not in sheet yet
+                                {item.belowPar
+                                  ? `Below par · Par ${item.par}`
+                                  : `Par ${item.par}`}
                               </span>
                             )}
-                            {item.pendingDelta !== 0 && (
-                              <span
-                                className="shrink-0 rounded-full px-1.5 py-0.5 text-[13px] font-bold leading-none"
-                                style={{
-                                  backgroundColor: "var(--amber-soft)",
-                                  color: "var(--amber)",
-                                }}
-                                title={`${item.pendingDelta > 0 ? `+${item.pendingDelta}` : item.pendingDelta} pending — counted here now; the sheet catches up automatically`}
-                              >
-                                {item.pendingDelta > 0
-                                  ? `+${item.pendingDelta}`
-                                  : item.pendingDelta}
-                              </span>
-                            )}
-                            <StoreName
-                              store={item.store}
-                              fitKey={`${item.item}|${item.pendingSync ? 1 : 0}|${item.pendingDelta}|${item.expiry ?? ""}|${stocktakeOn ? 1 : 0}`}
-                            />
+                            {(() => {
+                              // The pop-up number: while a press
+                              // flash is active it is that press's
+                              // change (plus for +, negative for
+                              // −); otherwise the net pending
+                              // delta, unless a flash already
+                              // showed that exact pending value.
+                              const flash = pressFlash[item.item];
+                              const showPending =
+                                !flash &&
+                                item.pendingDelta !== 0 &&
+                                coveredPending[item.item] !==
+                                  item.pendingDelta;
+                              if (!flash && !showPending) return null;
+                              const chipDelta = flash
+                                ? flash.delta
+                                : item.pendingDelta;
+                              const signed =
+                                chipDelta > 0
+                                  ? `+${chipDelta}`
+                                  : `${chipDelta}`;
+                              return (
+                                <PendingDeltaChip
+                                  key={
+                                    flash
+                                      ? `flash-${flash.seq}`
+                                      : `pending-${item.pendingDelta}`
+                                  }
+                                  delta={chipDelta}
+                                  title={
+                                    flash
+                                      ? `${signed} just now — counted and saved`
+                                      : `${signed} — counted and saved`
+                                  }
+                                />
+                              );
+                            })()}
                           </div>
-                          <div className="flex shrink-0 items-center gap-1">
+                          )}
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              aria-label={`Edit ${item.item}`}
+                              title={`Edit ${item.item}`}
+                              onClick={() => setEditItem(item)}
+                              className="relative flex min-w-12 flex-1 items-center justify-center rounded-full px-3 py-0 text-sm font-bold leading-tight"
+                              style={{
+                                backgroundColor: "var(--surface-alt)",
+                                color: "var(--accent)",
+                                border: "1px solid var(--border)",
+                              }}
+                            >
+                              Edit
+                            </button>
                             <button
                               type="button"
                               aria-pressed={item.watched}
@@ -1894,14 +4406,16 @@ export function HitListTab({
                                   watched: !item.watched,
                                 })
                               }
-                              className="rounded-full px-0.5 py-0.5 text-base leading-none"
+                              className="relative flex h-12 w-14 shrink-0 items-center justify-center rounded-full text-2xl leading-none"
                               style={{
-                                // Explicit 24px hit width inside the
-                                // locked one-line row (audit #10);
-                                // the global button floor already
-                                // gives it 32px of height, so the row
-                                // height is unchanged.
-                                minWidth: 24,
+                                // Filled-out row (Derek's request):
+                                // the star box is wider (56px) and
+                                // the glyph a step larger (text-2xl),
+                                // but the box stays 48px tall, so
+                                // the row itself is no longer than
+                                // it already was. The row's gap-2
+                                // keeps 8px clear of the Edit button
+                                // and the steppers on either side.
                                 color: item.watched
                                   ? "var(--amber)"
                                   : "var(--dim)",
@@ -1915,9 +4429,9 @@ export function HitListTab({
                                   className="shrink-0 whitespace-nowrap rounded-full px-1.5 py-1 text-[13px] font-bold leading-none"
                                   style={{
                                     ...pill.style,
-                                    ...(item.stock === 1
+                                    ...(displayStock === 1
                                       ? {}
-                                      : item.stock === 0
+                                      : displayStock === 0
                                         ? {}
                                         : {
                                             backgroundColor:
@@ -1927,12 +4441,6 @@ export function HitListTab({
                                   }}
                                 >
                                   {pill.label}
-                                </span>
-                                <span
-                                  aria-hidden="true"
-                                  className="shrink-0 text-xs text-[var(--dim)]"
-                                >
-                                  →
                                 </span>
                                 <button
                                   type="button"
@@ -1947,7 +4455,7 @@ export function HitListTab({
                                       ),
                                     }))
                                   }
-                                  className="flex h-8 w-7 shrink-0 items-center justify-center rounded-md text-base font-bold disabled:opacity-40"
+                                  className="relative flex h-12 w-12 shrink-0 items-center justify-center rounded-md text-base font-bold disabled:opacity-40"
                                   style={{
                                     backgroundColor: "var(--surface-alt)",
                                     color: "var(--text)",
@@ -1957,11 +4465,9 @@ export function HitListTab({
                                   −
                                 </button>
                                 <input
+                                  {...FIELDS.recordStocktake.counts.counted}
                                   type="number"
                                   inputMode="numeric"
-                                  min={0}
-                                  max={9999}
-                                  step={1}
                                   value={countedOf(item)}
                                   aria-label={`Counted stock for ${item.item} (currently ${item.stock} on record)`}
                                   onChange={(e) => {
@@ -1978,7 +4484,7 @@ export function HitListTab({
                                             ),
                                     }));
                                   }}
-                                  className="h-8 w-14 shrink-0 rounded-md px-1 text-center text-sm font-bold tabular-nums text-[var(--text)]"
+                                  className="relative h-12 w-12 shrink-0 rounded-md px-1 text-center text-sm font-bold tabular-nums text-[var(--text)]"
                                   style={{
                                     backgroundColor: "var(--surface)",
                                     border:
@@ -1999,7 +4505,7 @@ export function HitListTab({
                                       ),
                                     }))
                                   }
-                                  className="flex h-8 w-7 shrink-0 items-center justify-center rounded-md text-base font-bold"
+                                  className="relative flex h-12 w-12 shrink-0 items-center justify-center rounded-md text-base font-bold"
                                   style={{
                                     backgroundColor: "var(--surface-alt)",
                                     color: "var(--text)",
@@ -2009,20 +4515,68 @@ export function HitListTab({
                                   +
                                 </button>
                               </>
+                            ) : stockEdit?.item === item.item ? (
+                              <>
+                                <input
+                                  type="number"
+                                  inputMode="numeric"
+                                  aria-label={`Stock for ${item.item} — type the exact count`}
+                                  value={stockEdit.text}
+                                  autoFocus
+                                  onChange={(e) =>
+                                    setStockEdit({
+                                      item: item.item,
+                                      text: e.target.value
+                                        .replace(/[^0-9]/g, "")
+                                        .slice(0, 4),
+                                    })
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter")
+                                      saveStockEdit(item);
+                                    if (e.key === "Escape")
+                                      setStockEdit(null);
+                                  }}
+                                  className="relative h-12 w-16 shrink-0 rounded-md px-1 text-center text-base font-bold tabular-nums text-[var(--text)]"
+                                  style={{
+                                    backgroundColor: "var(--surface)",
+                                    border: "1.5px solid var(--accent)",
+                                  }}
+                                />
+                                <button
+                                  type="button"
+                                  aria-label={`Save stock for ${item.item}`}
+                                  onClick={() => saveStockEdit(item)}
+                                  className="relative flex h-12 w-12 shrink-0 items-center justify-center rounded-md text-base font-bold"
+                                  style={{
+                                    backgroundColor: "var(--accent)",
+                                    color: "var(--accent-text)",
+                                  }}
+                                >
+                                  ✓
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Cancel editing stock for ${item.item}`}
+                                  onClick={() => setStockEdit(null)}
+                                  className="relative flex h-12 w-12 shrink-0 items-center justify-center rounded-md text-base font-bold"
+                                  style={{
+                                    backgroundColor: "var(--surface-alt)",
+                                    color: "var(--text)",
+                                    border: "1px solid var(--border)",
+                                  }}
+                                >
+                                  ✕
+                                </button>
+                              </>
                             ) : (
                               <>
                             <button
                               type="button"
                               aria-label={`Use one ${item.item}`}
-                              disabled={
-                                item.stock <= 0 ||
-                                (adjust.isPending &&
-                                  adjust.variables?.item === item.item)
-                              }
-                              onClick={() =>
-                                adjust.mutate({ item: item.item, delta: -1 })
-                              }
-                              className="flex h-8 w-7 shrink-0 items-center justify-center rounded-md text-base font-bold disabled:opacity-40"
+                              disabled={displayStock <= 0}
+                              onClick={() => pressAdjust(item.item, -1)}
+                              className="relative flex h-12 w-12 shrink-0 items-center justify-center rounded-md text-base font-bold disabled:opacity-40"
                               style={{
                                 backgroundColor: "var(--surface-alt)",
                                 color: "var(--text)",
@@ -2031,13 +4585,17 @@ export function HitListTab({
                             >
                               −
                             </button>
-                            <span
-                              className="shrink-0 whitespace-nowrap rounded-full px-1.5 py-1 text-[13px] font-bold leading-none"
+                            <button
+                              type="button"
+                              aria-label={`Edit the stock count for ${item.item}, currently ${displayStock}`}
+                              title="Tap to type the exact stock"
+                              onClick={() => openStockEdit(item)}
+                              className="flex min-h-12 shrink-0 items-center whitespace-nowrap rounded-full px-1.5 py-1 text-[13px] font-bold leading-none"
                               style={{
                                 ...pill.style,
-                                ...(item.stock === 1
+                                ...(displayStock === 1
                                   ? {}
-                                  : item.stock === 0
+                                  : displayStock === 0
                                     ? {}
                                     : {
                                         backgroundColor: categorySoft(group.index),
@@ -2046,18 +4604,12 @@ export function HitListTab({
                               }}
                             >
                               {pill.label}
-                            </span>
+                            </button>
                             <button
                               type="button"
                               aria-label={`Add one ${item.item}`}
-                              disabled={
-                                adjust.isPending &&
-                                adjust.variables?.item === item.item
-                              }
-                              onClick={() =>
-                                adjust.mutate({ item: item.item, delta: 1 })
-                              }
-                              className="flex h-8 w-7 shrink-0 items-center justify-center rounded-md text-base font-bold disabled:opacity-40"
+                              onClick={() => pressAdjust(item.item, 1)}
+                              className="relative flex h-12 w-12 shrink-0 items-center justify-center rounded-md text-base font-bold disabled:opacity-40"
                               style={{
                                 backgroundColor: "var(--surface-alt)",
                                 color: "var(--text)",
@@ -2107,6 +4659,53 @@ export function HitListTab({
             </section>
           );
         })
+      )}
+
+      {/* Add item (Derek, 2026-11-28): the button moved from
+          the summary card's top-right corner to under the
+          tracked items — Inventory health holds that corner
+          now. The form opens directly under the button, where
+          the tap happened. It renders in every list state
+          (loading, empty, no matches, grouped) so the
+          empty-state copy's "tap Add item below" always has a
+          button to point at. */}
+      <section className="mt-3">
+        <button
+          type="button"
+          aria-label="Add a new item to the HIT List"
+          aria-expanded={showForm}
+          onClick={() =>
+            showForm ? closeAddForm(false) : setShowForm(true)
+          }
+          className="w-full rounded-full px-5 py-2.5 text-[17.5px] font-bold"
+          style={{
+            backgroundColor: "var(--accent)",
+            color: "var(--accent-text)",
+          }}
+        >
+          {showForm ? "Close" : "Add item"}
+        </button>
+        {showForm && (
+          <AddItemForm
+            categories={formCategories}
+            stores={formStores}
+            existingItems={allItems}
+            onClose={() => closeAddForm(false)}
+            onAdded={(category) => {
+              closeAddForm(true);
+              setExpanded((prev) => new Set(prev).add(category));
+            }}
+          />
+        )}
+      </section>
+
+      {editItem && (
+        <EditHitItemPopup
+          item={editItem}
+          categories={formCategories}
+          stores={formStores}
+          onClose={() => setEditItem(null)}
+        />
       )}
 
       {/* Expiring soon */}
@@ -2340,131 +4939,21 @@ export function HitListTab({
         )}
       </section>
 
-      {/* Activity log */}
-      <section className="mt-2">
-        <button
-          type="button"
-          aria-expanded={activityOpen}
-          aria-controls="activity-panel"
-          onClick={() => setActivityOpen((v) => !v)}
-          className="flex w-full items-center justify-between gap-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-left text-[var(--text)]"
-        >
-          <span className="text-base font-semibold">Activity</span>
-          <span className="flex items-center gap-2 text-sm text-[var(--dim)]">
-            <span>
-              {/* The header counts exactly what the list below
-                  shows (Beta 0.02, audit #12): undone entries stay
-                  visible, marked as undone, and are counted too. */}
-              {(activity.data?.entries ?? []).length} entries
-            </span>
-            <span aria-hidden="true">{activityOpen ? "▾" : "▸"}</span>
-          </span>
-        </button>
-        {activityOpen && (
-          <div
-            id="activity-panel"
-            className="mt-2 overflow-hidden rounded-2xl"
-            style={{
-              backgroundColor: "var(--surface)",
-              border: "1px solid var(--border)",
-            }}
-          >
-            {(activity.data?.entries ?? []).length === 0 ? (
-              <p className="px-4 py-4 text-sm text-[var(--dim)]">
-                Nothing yet. Meals marked &ldquo;Eaten ✓&rdquo; on the
-                Meal Planner calendar, purchases confirmed on the
-                Shopping List, and stock changes from the steppers or
-                a stocktake will show up here.
-              </p>
-            ) : (
-              <ul className="divide-y divide-[var(--border)]">
-                {(activity.data?.entries ?? []).map((e) => (
-                  <li
-                    key={e.key}
-                    className={`flex items-start justify-between gap-3 px-4 py-2.5 ${e.undone ? "opacity-55" : ""}`}
-                  >
-                    <div className="min-w-0">
-                      <p className="text-sm font-semibold text-[var(--text)]">
-                        <span
-                          className="mr-2 rounded-full px-1.5 py-0.5 align-middle text-[13px] font-bold leading-none"
-                          style={
-                            e.kind === "purchased"
-                              ? {
-                                  backgroundColor: "var(--ok-bg)",
-                                  color: "var(--ok-text)",
-                                }
-                              : e.kind === "adjusted"
-                                ? {
-                                    backgroundColor: "var(--accent-soft)",
-                                    color: "var(--accent)",
-                                  }
-                                : {
-                                    backgroundColor: "var(--amber-soft)",
-                                    color: "var(--amber)",
-                                  }
-                          }
-                        >
-                          {e.kind === "purchased"
-                            ? "Purchased"
-                            : e.kind === "adjusted"
-                              ? e.source === "Stocktake"
-                                ? "Stocktake"
-                                : "Adjusted"
-                              : "Used"}
-                        </span>
-                        {e.item}
-                        <span className="ml-2 font-normal text-[var(--dim)]">
-                          {e.kind === "purchased"
-                            ? `+${e.quantity}`
-                            : e.kind === "adjusted"
-                              ? e.quantity >= 0
-                                ? `+${e.quantity}`
-                                : `−${Math.abs(e.quantity)}`
-                              : e.usedSome
-                                ? "used some"
-                                : `−${e.quantity}`}
-                        </span>
-                        {e.undone && (
-                          <span className="ml-2 text-xs font-bold text-[var(--dim)]">
-                            Undone
-                          </span>
-                        )}
-                      </p>
-                      <p className="mt-0.5 text-xs text-[var(--dim)]">
-                        {e.kind === "used" && e.source === "manual"
-                          ? "Quick use"
-                          : e.source}
-                        {" · "}
-                        {new Date(e.createdAt).toLocaleString("en-CA", {
-                          month: "short",
-                          day: "numeric",
-                          hour: "numeric",
-                          minute: "2-digit",
-                        })}
-                        {/* Attribution (audit #5): the role that
-                            performed this entry, and "Permanent"
-                            when its action type is set Permanent. */}
-                        <ActorTag actor={e.actor} permanent={e.permanent} />
-                      </p>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        )}
-      </section>
-
       {allItems.length > 0 && (
-        <p className="mt-4 text-center text-xs text-[var(--dim)]">
-          Tap − or + beside an item&rsquo;s stock to use one or add
-          one — the count changes here right away. The ★ stars an
-          item for sale checks whatever its stock. Items added here
-          appear right away and get an automatic price check.
-          Refreshing also starts a
-          stocktake, walking the whole list to correct the counts;
-          the Activity log below covers usage, purchases and stock
-          changes.
+        <p className="mt-4 text-center">
+          <InfoButton ariaLabel="About the HIT List">
+            <InfoText>
+              Tap − or + beside an item&rsquo;s stock to use one
+              or add one — the count changes here right away and
+              is saved on the spot. The ★ stars an item for sale
+              checks whatever its stock. Items added here appear
+              right away and get an automatic price check. Count
+              stock, in Settings → Refresh, starts a stocktake,
+              walking the whole list to correct the counts; the
+              Activity log in Settings covers usage, purchases
+              and stock changes.
+            </InfoText>
+          </InfoButton>
         </p>
       )}
     </div>
