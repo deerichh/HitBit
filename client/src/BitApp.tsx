@@ -1,4 +1,13 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+useEffect,
+useMemo,
+useRef,
+useState,
+type CSSProperties,
+type InputHTMLAttributes,
+type PointerEvent as ReactPointerEvent,
+type ReactNode,
+} from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 Bar,
@@ -13,14 +22,68 @@ YAxis,
 import { fileToBase64 } from "@hatch/space-sdk/client";
 import { PdfViewer } from "@hatch/space-sdk/pdf";
 import { api, type ApiResponse } from "./api";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import type { Actions } from "../../server/src/actions";
+import {
+BARCODE_VIEWFINDER,
+barcodeCameraSupported,
+decodeBarcodeFromBitmap,
+digitalZoomRegion,
+startLiveBarcodeDecode,
+type BarcodeBox,
+} from "./barcodeDecode";
+import {
+CameraZoomControls,
+useCameraZoom,
+} from "./cameraZoom";
 import { AccountPolicy, ActorTag } from "./AccountPolicy";
+import { themeStamp, useThemeMode } from "./themeMode";
+import { BackupsPage } from "./BackupsPage";
 import {
 GearButton,
 SettingsDrawer,
+SettingsDrawerGroupLabel,
 SettingsDrawerItem,
 UndoLastActionItem,
 } from "./SettingsDrawer";
-import { INFO_BUTTON_STYLE, useHoldInfo } from "./popupHooks";
+import {
+INFO_BUTTON_STYLE,
+useHoldInfo,
+useTapAwayDismiss,
+} from "./popupHooks";
+import {
+dayKeyInZone,
+fmtDateDMY,
+fmtDateTimeDMY,
+todayKeyInZone,
+} from "./dateFormat";
+import { FitItemName } from "./FitItemName";
+import {
+  bitOutboxCounts,
+  enqueueOutbox,
+  mintOpId,
+  outboxPendingCount,
+  useOutbox,
+} from "./offlineOutbox";
+import { TopPopupShell } from "./TopPopup";
+import { AnimatedDropdown } from "./AnimatedDropdown";
+import { BarcodeContributeCard } from "./BarcodeContribute";
+import {
+useVoiceSearch,
+VoiceMicButton,
+VoiceSearchStatus,
+} from "./VoiceSearch";
+import {
+devicePermissionDeniedMessage,
+devicePermissionState,
+useDevicePermissionRef,
+} from "./devicePermissions";
+import {
+bestVoiceMatch,
+parseVoiceUpdate,
+VoiceUpdateConfirmCard,
+VoiceUpdateTopPopup,
+} from "./voiceUpdate";
 import {
 BIZ_TYPES,
 PACKS_TYPED,
@@ -31,24 +94,30 @@ parseManifestText,
 type ManifestLine,
 } from "./bitPacks";
 
+const FIELDS = actionFields<typeof Actions>();
+
 // BIT — Business Inventory Tracker: the business side of the app,
 // merged in beside the household (HIT) side. All of its data comes
 // from the bit_* server actions (getBitState and friends) and never
-// touches the household tables. Visual language follows the HIT
-// side (soft colours, category colour coding, collapsible bars,
-// one-line rows with steppers); the .bit-scope wrapper in App swaps
-// the accent so the two sides read differently at a glance.
+// touches the household tables. Visual language (Derek,
+// 2026-11-27): the Bakar Sneaker dark-dashboard template leads —
+// the .bit-scope.bit-sneaker tokens in theme.css (near-black
+// ground, dark cards, teal accent), a KPI dashboard header over
+// every tab, and the template's floating pill tab bar — with
+// BIT's own information and flows poured into that structure.
 
 type BitState = ApiResponse<typeof api, "getBitState">;
 type BitBusiness = NonNullable<BitState["business"]>;
 type BitItem = BitState["items"][number];
+type BitManifestFile = BitState["manifestFiles"][number];
 type BitScan = BitState["scans"][number];
 type BitRequisition = NonNullable<BitState["requisition"]>;
 type RoundSummary = ApiResponse<typeof api, "finishBitRound">;
+type BitBarcodeScan = ApiResponse<typeof api, "scanBitBarcode">;
 
-/** The requisition order sequence: Medical supplies first,
-    then Stationery (Office Supplies), then Cleaning supplies
-    (general), then everything else. */
+/** The SOG F-SUPP order sequence for a requisition: Medical
+    supplies first, then Stationery (Office Supplies), then
+    Cleaning supplies (general), then everything else. */
 function reqCategoryRank(category: string): number {
   const c = category.trim().toLowerCase();
   if (c === "medical") return 0;
@@ -58,18 +127,113 @@ function reqCategoryRank(category: string): number {
   return 3;
 }
 
-/** The tag carried by every inventory item that came from a
-    filled-in requisition form supplied by the user, set
-    server-side when such a form is imported. The Requisition tab
-    lists exactly the items carrying it — nothing else. */
-const FILLED_REQ_TAG = "Filled requisition form";
+/** Search tokenizing for inventory items: split on punctuation,
+    then split letter/number compounds apart — the catalogue
+    writes sizes fused ("50MM", "FR26", "21G") while people type
+    and dictate them as separate words ("50 millimeter", "fr 26"). */
+function bitSearchTokens(text: string): string[] {
+  const out: string[] = [];
+  for (const raw of text.toLowerCase().split(/[^a-z0-9]+/)) {
+    if (!raw) continue;
+    const parts = raw.match(/[a-z]+|[0-9]+/g);
+    if (parts) out.push(...parts);
+    else out.push(raw);
+  }
+  return out;
+}
+
+/** Spelled-out units and their catalogue abbreviations (and
+    back): dictation writes "millimeter" where the manifest
+    writes "MM", so the two spellings of a unit count as the
+    same word when matching. */
+const BIT_UNIT_EQUIV: Record<string, string[]> = {
+  millimeter: ["mm"],
+  millimeters: ["mm"],
+  mm: ["millimeter"],
+  centimeter: ["cm"],
+  centimeters: ["cm"],
+  cm: ["centimeter"],
+  milliliter: ["ml"],
+  milliliters: ["ml"],
+  ml: ["milliliter"],
+  liter: ["l"],
+  liters: ["l"],
+  litre: ["l"],
+  litres: ["l"],
+  gram: ["g"],
+  grams: ["g"],
+  kilogram: ["kg"],
+  kilograms: ["kg"],
+  kg: ["kilogram"],
+  ounce: ["oz"],
+  ounces: ["oz"],
+  oz: ["ounce"],
+  inch: ["in"],
+  inches: ["in"],
+  pound: ["lb"],
+  pounds: ["lb"],
+  lb: ["pound"],
+};
+
+/** Every form one search word can take: itself, its unit
+    equivalents, and their singular/plural variants. */
+function bitTokenForms(tok: string): string[] {
+  const out = new Set<string>();
+  for (const base of [tok, ...(BIT_UNIT_EQUIV[tok] ?? [])]) {
+    out.add(base);
+    out.add(`${base}s`);
+    out.add(`${base}es`);
+    if (base.endsWith("s")) out.add(base.slice(0, -1));
+  }
+  return [...out];
+}
+
+/** One query word against one catalogue word: a prefix match in
+    either direction across the words' forms (unit spellings and
+    plurals included), so "packs" meets "pack" and "millimeter"
+    meets "mm". Very short words must match exactly (or as a
+    unit equivalent) so a stray letter doesn't match everything. */
+function bitTokensMatch(qt: string, nt: string): boolean {
+  if (qt === nt) return true;
+  if ((BIT_UNIT_EQUIV[qt] ?? []).includes(nt)) return true;
+  if ((BIT_UNIT_EQUIV[nt] ?? []).includes(qt)) return true;
+  if (qt.length < 2 || nt.length < 2) return false;
+  const qForms = bitTokenForms(qt);
+  const nForms = bitTokenForms(nt);
+  return qForms.some((f) =>
+    nForms.some((nf) => nf.startsWith(f) || f.startsWith(nf)),
+  );
+}
+
+/** The meaningful words of a search query: filler words are
+    dropped when the query has real words too, so a dictated
+    phrase like "50 millimeter oropharyngeal airway" scores on
+    its content words. */
+const BIT_SEARCH_FILLER = new Set([
+  "or",
+  "and",
+  "the",
+  "a",
+  "an",
+  "of",
+  "for",
+  "with",
+  "to",
+]);
+function bitQueryWords(query: string): string[] {
+  const tokens = bitSearchTokens(query);
+  const content = tokens.filter((t) => !BIT_SEARCH_FILLER.has(t));
+  return content.length > 0 ? content : tokens;
+}
 
 /** Word-based search matching for inventory items: every word of
-    the query must match a word of the item's name (or SKU) as a
-    prefix, tolerating singular/plural differences — so "ice pack"
-    finds "Ice packs" and "gloves xl" finds "XL Medical gloves".
-    A plain substring of the full name/SKU also matches, which
-    keeps Material # and model-number searches ("cf289yc") working. */
+    the query must match a word of the item's name (or SKU),
+    tolerating singular/plural differences, fused catalogue
+    sizes and spelled-out units — so "ice pack" finds "Ice
+    packs", "gloves xl" finds "XL Medical gloves", and "50
+    millimeter airway" finds "AIRWAY, ORAL,GUEDEL,50MM". A plain
+    substring of the full name/SKU also matches, which keeps
+    Material # and model-number searches ("cf289yc") working. */
 function bitItemMatchesSearch(
   query: string,
   name: string,
@@ -79,32 +243,1117 @@ function bitItemMatchesSearch(
   if (!q) return true;
   const hay = `${name} ${sku ?? ""}`.toLowerCase();
   if (hay.includes(q)) return true;
-  const nameTokens = hay.split(/[^a-z0-9]+/).filter(Boolean);
-  const queryTokens = q.split(/[^a-z0-9]+/).filter(Boolean);
-  if (queryTokens.length === 0) return false;
-  return queryTokens.every((qt) =>
-    nameTokens.some((nt) => {
-      if (nt.length < 2 || qt.length < 2) return nt === qt;
-      const forms = [qt, `${qt}s`, `${qt}es`];
-      if (qt.endsWith("s")) forms.push(qt.slice(0, -1));
-      return forms.some((f) => nt.startsWith(f) || f.startsWith(nt));
-    }),
+  const nameTokens = bitSearchTokens(hay);
+  const queryWords = bitQueryWords(query);
+  if (queryWords.length === 0) return false;
+  return queryWords.every((qt) =>
+    nameTokens.some((nt) => bitTokensMatch(qt, nt)),
   );
 }
 
-/** The short code from the business name (its first 2–4 digit
-    run, or "B" + the business id), used in the requisition
-    number. */
-function reqCodeOf(business: BitBusiness): string {
+/** Wiggle-room search score (Beta 0.51): how many of the query's
+    words an item matches. The Inventory Checks search ranks by
+    this, so an item matching most of the words beats one
+    matching a single word, and an item matching even one word
+    still surfaces instead of the search coming up empty just
+    because the catalogue's exact wording ("50MM") differs from
+    what was typed or dictated ("50 millimeter"). A full-phrase
+    substring match outranks every partial score. 0 = no word
+    matched. */
+function bitItemSearchScore(
+  query: string,
+  name: string,
+  sku: string | null | undefined,
+): number {
+  const q = query.trim().toLowerCase();
+  if (!q) return 0;
+  const hay = `${name} ${sku ?? ""}`.toLowerCase();
+  const nameTokens = bitSearchTokens(hay);
+  let matched = 0;
+  for (const qt of bitQueryWords(query)) {
+    if (nameTokens.some((nt) => bitTokensMatch(qt, nt))) matched++;
+  }
+  if (matched === 0) return 0;
+  return matched + (hay.includes(q) ? 1000 : 0);
+}
+
+/** The Inventory tab's manifest sections (Beta 0.37), shared by
+    the Inventory tab and the Inventory Checks tab (Beta 0.51) so
+    the two always show the SAME sections: the categories the
+    imported manifest files name, in the business's stored order.
+    For TFS that is only the combined manifest's three sections —
+    MEDICAL, STATIONARY and GENERAL SUPPLIES. */
+function bitManifestSections(
+  bizGroups: string[],
+  manifestItems: BitItem[],
+): string[] {
+  const present = new Set(manifestItems.map((i) => i.category));
+  const ordered = bizGroups.filter((g) => present.has(g));
+  for (const c of present) if (!ordered.includes(c)) ordered.push(c);
+  return ordered;
+}
+
+/** Which section of the Inventory tab an item displays under:
+    its own category, except that for a requisition business
+    with manifest sections, an active-list item filed under an
+    older category name displays under the manifest section its
+    supplies sit in (medical under MEDICAL, the rest under
+    GENERAL SUPPLIES). The item's stored category is untouched —
+    this is display grouping only, identical in both tabs. */
+function bitSectionOf(
+  it: BitItem,
+  useManifestSections: boolean,
+  manifestSections: string[],
+): string {
+  if (!useManifestSections) return it.category;
+  if (manifestSections.includes(it.category)) return it.category;
+  if (
+    it.category === "Medical Supplies" &&
+    manifestSections.includes("MEDICAL")
+  )
+    return "MEDICAL";
+  return manifestSections.includes("GENERAL SUPPLIES")
+    ? "GENERAL SUPPLIES"
+    : (manifestSections[0] ?? it.category);
+}
+
+/** Manifest search results in pick order (Beta 0.16): items the
+    user has picked before (starred) come first, then the rest —
+    alphabetical inside each group. */
+function sortManifestResults(items: BitItem[]): BitItem[] {
+  return [...items].sort((a, b) => {
+    if (a.starred !== b.starred) return a.starred ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+}
+
+/** Check / inventory sorting (Beta 0.31, To-Do items 27 + 18):
+    "priority" puts the products a crew actually reaches for
+    first — starred picks, then what needs ordering (the standing
+    amount needed for a requisition business; at-or-below par for
+    everyone else), then the rest — alphabetical inside each
+    tier. "az" is plain alphabetical. Either way the order is
+    stable and predictable, instead of the old insertion order
+    that made a big list a hunt. */
+type BitSortMode = "priority" | "az";
+function sortBitItems(
+  items: BitItem[],
+  mode: BitSortMode,
+  isTfs: boolean,
+): BitItem[] {
+  if (mode === "az") {
+    return [...items].sort((a, b) => a.name.localeCompare(b.name));
+  }
+  const tier = (it: BitItem): number => {
+    const needsOrder = isTfs ? it.neededQty > 0 : it.onHand <= it.par;
+    if (it.starred && needsOrder) return 0;
+    if (needsOrder) return 1;
+    if (it.starred) return 2;
+    return 3;
+  };
+  return [...items].sort((a, b) => {
+    const t = tier(a) - tier(b);
+    if (t !== 0) return t;
+    // Inside the ordering tiers, the biggest standing need
+    // comes first for the requisition business.
+    if (isTfs && a.neededQty !== b.neededQty)
+      return b.neededQty - a.neededQty;
+    return a.name.localeCompare(b.name);
+  });
+}
+
+/** The SHORT LIST of products actually used (Beta 0.31, To-Do
+    item 18): from the one major manifest, a business's working
+    list is already its active list — the short list narrows it
+    further, to the products with a track record of use: a
+    standing amount needed / at-or-below par right now, or a
+    place on the most recent finished check's order list (its
+    below-par names). An item entered in the check under way is
+    always on it too, so counting something never makes it
+    vanish from the short view. */
+function isShortListItem(
+  it: BitItem,
+  isTfs: boolean,
+  lastOrderNames: Set<string>,
+  entered: boolean,
+): boolean {
+  if (entered) return true;
+  if (isTfs ? it.neededQty > 0 : it.onHand <= it.par) return true;
+  return lastOrderNames.has(it.name);
+}
+
+/**
+ * The add-to-list card shown when an item is picked from a
+ * search (Beta 0.16): the item is leaving the manifest for the
+ * business's active list, and the user decides its par first.
+ * Confirming calls addBitItemToList — the item joins its
+ * category's section, starred for priority in future searches —
+ * then runs onAdded (the Requisition tab uses it to put the item
+ * straight onto the draft it was picked from).
+ * Beta 0.24: a requisition business (TFS) doesn't use pars, so
+ * its callers pass noPar — the card then just confirms the
+ * add, with no par to set (the item keeps the par its manifest
+ * row carries, which TFS never reads).
+ * The card renders two ways: AddToListPopup wraps it in a
+ * modal sheet (Inventory and Requisition tabs), while
+ * Inventory Checks expands it inside the picked item's own
+ * box in the search results (Derek's request) — same content,
+ * same confirm action either way.
+ * In Inventory Checks on a requisition business, callers pass
+ * toRequisition (Derek's request): there "Add to list" means
+ * the REQUISITION list, so confirming also flags the item as
+ * needed (quantity 1 to start, adjustable with its Need
+ * counter in the check) — it stands on the requisition the
+ * Requisition tab builds, not just on the station list.
+ */
+function AddToListCard({
+  item,
+  onClose,
+  onAdded,
+  noPar,
+  toRequisition,
+}: {
+  item: BitItem;
+  onClose: () => void;
+  onAdded?: (item: BitItem) => void;
+  noPar?: boolean;
+  toRequisition?: boolean;
+}) {
+  const queryClient = useQueryClient();
+  const [parText, setParText] = useState(item.par > 0 ? String(item.par) : "");
+  const add = useMutation({
+    mutationFn: async (par: number) =>
+      await api.addBitItemToList({
+        itemId: item.id,
+        par,
+        neededQty: toRequisition ? 1 : undefined,
+      }),
+    onSuccess: (res) => {
+      if (res.ok) {
+        void queryClient.invalidateQueries({ queryKey: ["bit"] });
+        onAdded?.(item);
+        onClose();
+      }
+    },
+  });
+  const parValue = Math.max(0, Math.floor(Number(parText) || 0));
+  return (
+    <>
+        <h3 className="text-base font-bold">
+          {toRequisition ? "Add to the requisition list" : "Add to the list"}
+        </h3>
+        <p className="mt-1 text-sm">
+          <span className="font-semibold">{item.name}</span>
+          <span className="text-[var(--dim)]">
+            {" "}
+            · {item.category}
+            {item.sku ? ` · Material # ${item.sku}` : ""}
+          </span>
+        </p>
+        <p className="mt-1 text-sm text-[var(--dim)]">
+          {toRequisition ? (
+            <>
+              This item is in the manifest. Adding it puts it on the
+              requisition list — and in {item.category} on the station
+              list, starred so it comes up first in searches. Set how
+              many to order with its Need counter once it is added.
+            </>
+          ) : (
+            <>
+              This item is in the manifest. Adding it puts it in{" "}
+              {item.category} on the station list, starred so it comes up
+              first in searches.
+              {noPar
+                ? ""
+                : " Set the par level — the amount to keep on hand — for it now."}
+            </>
+          )}
+        </p>
+        {!noPar && (
+          <>
+            <label
+              htmlFor="add-to-list-par"
+              className="mt-3 block text-sm font-bold"
+            >
+              Par level
+            </label>
+            <input
+              {...FIELDS.addBitItemToList.par}
+              id="add-to-list-par"
+              type="number"
+              step={1}
+              inputMode="numeric"
+              autoFocus
+              value={parText}
+              onChange={(e) => setParText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !add.isPending)
+                  add.mutate(parValue);
+              }}
+              className="mt-1 w-full rounded-lg border px-3 py-2 text-base font-bold"
+              style={{
+                borderColor: "var(--border)",
+                backgroundColor: "var(--surface)",
+                color: "var(--text)",
+              }}
+            />
+          </>
+        )}
+        {add.data && !add.data.ok && (
+          <p className="mt-2 text-sm font-semibold text-[var(--red)]">
+            {add.data.error ?? "That item couldn't be added."}
+          </p>
+        )}
+        {add.isError && (
+          <p className="mt-2 text-sm font-semibold text-[var(--red)]">
+            That item couldn't be added. Try again.
+          </p>
+        )}
+        <div className="mt-4 flex gap-2">
+          <button
+            type="button"
+            className="flex-1 rounded-full px-3 py-2 text-sm font-bold"
+            style={{
+              backgroundColor: "var(--surface-alt)",
+              color: "var(--text)",
+            }}
+            onClick={onClose}
+          >
+            Not now
+          </button>
+          <button
+            type="button"
+            className="flex-1 rounded-full px-3 py-2 text-sm font-bold disabled:opacity-50"
+            style={{
+              backgroundColor: "var(--accent)",
+              color: "var(--accent-text)",
+            }}
+            disabled={add.isPending}
+            onClick={() => add.mutate(noPar ? item.par : parValue)}
+          >
+            {add.isPending
+              ? "Adding…"
+              : toRequisition
+                ? "Add to requisition list"
+                : "Add to list"}
+          </button>
+        </div>
+    </>
+  );
+}
+
+/**
+ * The card above, presented as a pop-up in the app's shared
+ * shell (TopPopupShell in TopPopup.tsx): opens at the top of
+ * the screen and scrolls there, so its buttons are always
+ * reachable. The Inventory and Requisition tabs use this;
+ * Inventory Checks instead expands the same card inside the
+ * item's own box (see RoundsTab).
+ */
+function AddToListPopup({
+  item,
+  onClose,
+  onAdded,
+  noPar,
+}: {
+  item: BitItem;
+  onClose: () => void;
+  onAdded?: (item: BitItem) => void;
+  noPar?: boolean;
+}) {
+  return (
+    <TopPopupShell
+      label={`Add ${item.name} to the list`}
+      onBackdropClick={onClose}
+    >
+      <div
+        className="w-full max-w-sm rounded-2xl border p-4"
+        style={{
+          borderColor: "var(--border)",
+          backgroundColor: "var(--surface)",
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <AddToListCard
+          item={item}
+          onClose={onClose}
+          onAdded={onAdded}
+          noPar={noPar}
+        />
+      </div>
+    </TopPopupShell>
+  );
+}
+
+/** How many digit positions differ between two codes, digits
+    only; null when either side has no digits or the lengths
+    differ. Used by the manual-add back search to spot a scan
+    that misread a digit or two of an existing item's code. */
+function barcodeDigitDiff(a: string, b: string): number | null {
+  const da = a.replace(/\D/g, "");
+  const db = b.replace(/\D/g, "");
+  if (!da || da.length !== db.length) return null;
+  let n = 0;
+  for (let i = 0; i < da.length; i++) if (da[i] !== db[i]) n++;
+  return n;
+}
+
+/**
+ * Manual add from an unrecognized barcode (Derek's request,
+ * 2026-11-19): when a barcode scan in Inventory Checks matches
+ * nothing — not on the list, not in the manifest, and the
+ * crowdsourced library doesn't know the code either — the scan
+ * card offers this form instead of a dead end. The scanned code
+ * is pre-filled as the item's SKU / Material # and any name the
+ * scan read (the label name off a photo, or the library's
+ * identification) is pre-filled as the name; the user fills in
+ * the rest of the item's details by hand and saves through the
+ * same addBitItem action the Inventory tab's Add Item form
+ * uses, so the item lands on the business's list like any
+ * manually added item. onAdded hands the saved name back so the
+ * check can surface the new item for counting.
+ *
+ * Back search (Derek, 2026-11-19): as the details are typed
+ * in, what was typed is searched back against the business's
+ * items — the list and the manifest — before anything is
+ * saved. If the typed name matches an item that is already
+ * here (or a corrected code matches one exactly, or an item's
+ * code sits a digit or two away from the scanned code), the
+ * scan most likely just misread the barcode, so the existing
+ * item is offered in place of the add: picking it hands it to
+ * onUseExisting, which surfaces it in the check, and no
+ * duplicate is created.
+ */
+function BarcodeManualAddCard({
+  businessId,
+  categories,
+  skuLabel,
+  noPar,
+  initialName,
+  initialSku,
+  items,
+  manifestItems,
+  onAdded,
+  onUseExisting,
+  onClose,
+}: {
+  businessId: number;
+  categories: string[];
+  skuLabel: string;
+  noPar?: boolean;
+  initialName: string;
+  initialSku: string;
+  items: BitItem[];
+  manifestItems: BitItem[];
+  onAdded: (name: string) => void;
+  onUseExisting: (item: BitItem) => void;
+  onClose: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const NEW_CATEGORY = "__new__";
+  const [name, setName] = useState(initialName);
+  const [categoryChoice, setCategoryChoice] = useState(
+    categories[0] ?? NEW_CATEGORY,
+  );
+  const [newCategory, setNewCategory] = useState("");
+  const [unit, setUnit] = useState("units");
+  const [sku, setSku] = useState(initialSku);
+  const [supplier, setSupplier] = useState("");
+  const [onHandText, setOnHandText] = useState("0");
+  const [packText, setPackText] = useState("1");
+  const [parText, setParText] = useState("0");
+  const [error, setError] = useState<string | null>(null);
+
+  const category =
+    categoryChoice === NEW_CATEGORY
+      ? newCategory.trim()
+      : categoryChoice;
+
+  // Back search over the details typed so far (see the card's
+  // header comment): a corrected code that now matches an
+  // item's code exactly is the strongest signal, then name
+  // matches ranked by the check search's own scoring, list
+  // items ahead of manifest items at the same score. Capped
+  // at five so the panel stays a quick pick, not a list.
+  const backSearch = useMemo(() => {
+    type Hit = { item: BitItem; onList: boolean; skuExact: boolean };
+    const found = new Map<number, Hit>();
+    const typedDigits = sku.replace(/\D/g, "");
+    const scannedDigits = initialSku.replace(/\D/g, "");
+    if (typedDigits.length >= 4 && typedDigits !== scannedDigits) {
+      for (const it of items) {
+        if ((it.sku ?? "").replace(/\D/g, "") === typedDigits)
+          found.set(it.id, { item: it, onList: true, skuExact: true });
+      }
+      for (const it of manifestItems) {
+        if ((it.sku ?? "").replace(/\D/g, "") === typedDigits)
+          found.set(it.id, { item: it, onList: false, skuExact: true });
+      }
+    }
+    const q = name.trim();
+    if (q.length >= 3) {
+      const scored: {
+        item: BitItem;
+        onList: boolean;
+        score: number;
+      }[] = [];
+      for (const it of items) {
+        if (!found.has(it.id) && bitItemMatchesSearch(q, it.name, it.sku))
+          scored.push({
+            item: it,
+            onList: true,
+            score: bitItemSearchScore(q, it.name, it.sku),
+          });
+      }
+      for (const it of manifestItems) {
+        if (!found.has(it.id) && bitItemMatchesSearch(q, it.name, it.sku))
+          scored.push({
+            item: it,
+            onList: false,
+            score: bitItemSearchScore(q, it.name, it.sku),
+          });
+      }
+      scored.sort(
+        (a, b) =>
+          b.score - a.score ||
+          Number(b.onList) - Number(a.onList) ||
+          a.item.name.localeCompare(b.item.name),
+      );
+      for (const s of scored) {
+        if (found.size >= 5) break;
+        found.set(s.item.id, {
+          item: s.item,
+          onList: s.onList,
+          skuExact: false,
+        });
+      }
+    }
+    return [...found.values()].slice(0, 5);
+  }, [name, sku, initialSku, items, manifestItems]);
+
+  const add = useMutation({
+    mutationFn: async () =>
+      await api.addBitItem({
+        businessId,
+        name: name.trim(),
+        category,
+        zone: category,
+        onHand: Math.max(0, Math.floor(Number(onHandText) || 0)),
+        unit: unit.trim() || "units",
+        par: noPar ? 0 : Math.max(0, Math.floor(Number(parText) || 0)),
+        packSize: Math.max(1, Math.floor(Number(packText) || 1)),
+        supplier: supplier.trim() ? supplier.trim() : null,
+        sku: sku.trim() ? sku.trim() : null,
+      }),
+    onSuccess: (res) => {
+      if (res.ok) {
+        void queryClient.invalidateQueries({ queryKey: ["bit"] });
+        onAdded(name.trim());
+      } else {
+        setError(res.error ?? "That item couldn't be added.");
+      }
+    },
+    onError: () => setError("That item couldn't be added. Try again."),
+  });
+
+  const inputClass =
+    "mt-1 w-full rounded-lg border px-2.5 py-1.5 text-sm text-[var(--text)]";
+  const inputStyle = {
+    borderColor: "var(--border)",
+    backgroundColor: "var(--surface)",
+  } as const;
+  const labelClass = "mt-2 block text-xs font-bold text-[var(--text)]";
+
+  return (
+    <div
+      className="mt-2 rounded-lg border px-2.5 py-2"
+      style={{
+        borderColor: "var(--border)",
+        backgroundColor: "var(--surface-alt)",
+      }}
+    >
+      <p className="text-xs font-bold">Add to inventory manually</p>
+      <p className="mt-0.5 text-xs text-[var(--dim)]">
+        Fill in this item&rsquo;s details from its label. It goes
+        on the list in the category you pick, with the scanned
+        code kept as its {skuLabel}.
+      </p>
+      <label className={labelClass} htmlFor="barcode-add-name">
+        Item name
+      </label>
+      <input
+        {...FIELDS.addBitItem.name}
+        id="barcode-add-name"
+        type="text"
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+        placeholder="Name as it should appear in the inventory"
+        className={inputClass}
+        style={inputStyle}
+      />
+      <label className={labelClass} htmlFor="barcode-add-category">
+        Category
+      </label>
+      <select
+        id="barcode-add-category"
+        aria-label="Category for the new item"
+        value={categoryChoice}
+        onChange={(e) => setCategoryChoice(e.target.value)}
+        className={inputClass}
+        style={inputStyle}
+      >
+        {categories.map((c) => (
+          <option key={c} value={c}>
+            {c}
+          </option>
+        ))}
+        <option value={NEW_CATEGORY}>New category…</option>
+      </select>
+      {categoryChoice === NEW_CATEGORY && (
+        <input
+          {...FIELDS.addBitItem.category}
+          type="text"
+          value={newCategory}
+          onChange={(e) => setNewCategory(e.target.value)}
+          placeholder="Category name"
+          aria-label="New category name"
+          className={inputClass}
+          style={inputStyle}
+        />
+      )}
+      <div className="grid grid-cols-2 gap-2">
+        <div>
+          <label className={labelClass} htmlFor="barcode-add-unit">
+            Unit
+          </label>
+          <input
+            {...FIELDS.addBitItem.unit}
+            id="barcode-add-unit"
+            type="text"
+            value={unit}
+            onChange={(e) => setUnit(e.target.value)}
+            placeholder="units, EA, box…"
+            className={inputClass}
+            style={inputStyle}
+          />
+        </div>
+        <div>
+          <label className={labelClass} htmlFor="barcode-add-sku">
+            {skuLabel}
+          </label>
+          <input
+            {...FIELDS.addBitItem.sku}
+            id="barcode-add-sku"
+            type="text"
+            value={sku}
+            onChange={(e) => setSku(e.target.value)}
+            placeholder="Scanned code"
+            className={inputClass}
+            style={inputStyle}
+          />
+        </div>
+        <div>
+          <label className={labelClass} htmlFor="barcode-add-onhand">
+            On hand now
+          </label>
+          <input
+            {...FIELDS.addBitItem.onHand}
+            id="barcode-add-onhand"
+            type="number"
+            inputMode="numeric"
+            value={onHandText}
+            onChange={(e) => setOnHandText(e.target.value)}
+            className={inputClass}
+            style={inputStyle}
+          />
+        </div>
+        <div>
+          <label className={labelClass} htmlFor="barcode-add-pack">
+            Pack size
+          </label>
+          <input
+            {...FIELDS.addBitItem.packSize}
+            id="barcode-add-pack"
+            type="number"
+            inputMode="numeric"
+            value={packText}
+            onChange={(e) => setPackText(e.target.value)}
+            className={inputClass}
+            style={inputStyle}
+          />
+        </div>
+        {!noPar && (
+          <div>
+            <label className={labelClass} htmlFor="barcode-add-par">
+              Par level
+            </label>
+            <input
+              {...FIELDS.addBitItem.par}
+              id="barcode-add-par"
+              type="number"
+              inputMode="numeric"
+              value={parText}
+              onChange={(e) => setParText(e.target.value)}
+              className={inputClass}
+              style={inputStyle}
+            />
+          </div>
+        )}
+        <div>
+          <label className={labelClass} htmlFor="barcode-add-supplier">
+            Supplier <span className="font-normal">(optional)</span>
+          </label>
+          <input
+            {...FIELDS.addBitItem.supplier}
+            id="barcode-add-supplier"
+            type="text"
+            value={supplier}
+            onChange={(e) => setSupplier(e.target.value)}
+            className={inputClass}
+            style={inputStyle}
+          />
+        </div>
+      </div>
+      {backSearch.length > 0 && (
+        <div
+          className="mt-2 rounded-lg border px-2.5 py-2"
+          style={{
+            borderColor: "var(--amber)",
+            backgroundColor: "var(--amber-soft)",
+          }}
+        >
+          <p className="text-xs font-bold">
+            Wait — this may already be in the inventory
+          </p>
+          <p className="mt-0.5 text-xs">
+            What you typed matches{" "}
+            {backSearch.length === 1 ? "an item" : "items"} already
+            here — the scan may have just misread the barcode. Use
+            the existing item instead of adding a duplicate:
+          </p>
+          <div className="mt-1.5 flex flex-col gap-1">
+            {backSearch.map(({ item, onList, skuExact }) => {
+              const diff =
+                !skuExact && item.sku
+                  ? barcodeDigitDiff(initialSku, item.sku)
+                  : null;
+              return (
+                <div
+                  key={item.id}
+                  className="flex flex-wrap items-center gap-2 rounded-lg border px-2 py-1.5"
+                  style={{
+                    borderColor: "var(--border)",
+                    backgroundColor: "var(--surface)",
+                  }}
+                >
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-sm font-semibold leading-tight">
+                      {item.name}
+                    </span>
+                    <span className="block text-xs text-[var(--dim)]">
+                      {item.category}
+                      {item.sku ? ` · ${skuLabel} ${item.sku}` : ""}
+                      {onList ? "" : " · in the manifest"}
+                      {skuExact
+                        ? " · the code you typed matches this item exactly"
+                        : diff != null && diff >= 1 && diff <= 3
+                          ? ` · its ${skuLabel} differs from the scanned code by ${diff} digit${diff === 1 ? "" : "s"} — likely a misread`
+                          : ""}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    aria-label={`Use the existing item ${item.name} instead of adding a new one`}
+                    onClick={() => onUseExisting(item)}
+                    className="shrink-0 rounded-full px-3 py-1.5 text-xs font-bold"
+                    style={{
+                      backgroundColor: "var(--accent)",
+                      color: "var(--accent-text)",
+                    }}
+                  >
+                    Use this item
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+      {error && (
+        <p className="mt-1 text-xs" style={{ color: "var(--red)" }} role="alert">
+          {error}
+        </p>
+      )}
+      <div className="mt-2 flex flex-wrap gap-2">
+        <button
+          type="button"
+          aria-label="Save this item to the inventory"
+          disabled={add.isPending || !name.trim() || !category}
+          onClick={() => {
+            if (!name.trim()) {
+              setError("Give the item a name first.");
+              return;
+            }
+            if (!category) {
+              setError("Pick a category, or type a new category name.");
+              return;
+            }
+            setError(null);
+            add.mutate();
+          }}
+          className="rounded-full px-3 py-1.5 text-xs font-bold disabled:opacity-50"
+          style={{
+            backgroundColor: "var(--accent)",
+            color: "var(--accent-text)",
+          }}
+        >
+          {add.isPending ? "Adding…" : "Add to inventory"}
+        </button>
+        <button
+          type="button"
+          aria-label="Cancel adding this item manually"
+          onClick={onClose}
+          className="rounded-full px-3 py-1.5 text-xs font-bold"
+          style={{
+            backgroundColor: "var(--surface)",
+            color: "var(--dim)",
+            border: "1px solid var(--border)",
+          }}
+        >
+          Not now
+        </button>
+      </div>
+      {(!name.trim() || !category) && (
+        <p className="mt-1 text-xs text-[var(--dim)]">
+          {!name.trim()
+            ? "Give the item a name to enable adding."
+            : "Pick or name a category to enable adding."}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/**
+ * The edit-item card (Derek's request): every item listed in
+ * the inventory — its rows in the Inventory tab and Checks,
+ * and the rows of the search dropdowns — carries a small Edit
+ * button that opens this card, so the item's own contents can
+ * be fixed in place: name, category, unit, SKU / Material #,
+ * supplier, pack size and par (no par step for a requisition
+ * business, which doesn't use pars). Saving calls
+ * updateBitItem; the on-hand count is not here — it has its
+ * own steppers and checks. Presented as a pop-up everywhere
+ * (EditBitItemPopup), the same presentation as AddToListPopup.
+ */
+function EditBitItemCard({
+  item,
+  categories,
+  skuLabel,
+  onClose,
+}: {
+  item: BitItem;
+  categories: string[];
+  skuLabel: string;
+  // Accepted for the callers that pass it; the card's fields
+  // don't currently branch on it.
+  noPar?: boolean;
+  onClose: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const [name, setName] = useState(item.name);
+  const [category, setCategory] = useState(item.category);
+  const [unit, setUnit] = useState(item.unit);
+  const [sku, setSku] = useState(item.sku ?? "");
+  const [supplier, setSupplier] = useState(item.supplier ?? "");
+  const [packText, setPackText] = useState(String(item.packSize));
+  const [parText, setParText] = useState(String(item.par));
+  const [error, setError] = useState<string | null>(null);
+  const save = useMutation({
+    mutationFn: async () =>
+      await api.updateBitItem({
+        itemId: item.id,
+        name: name.trim(),
+        category: category.trim(),
+        unit: unit.trim() || "units",
+        sku: sku.trim() ? sku.trim() : null,
+        supplier: supplier.trim() ? supplier.trim() : null,
+        packSize: Math.max(1, Math.floor(Number(packText) || 1)),
+        par: Math.max(0, Math.floor(Number(parText) || 0)),
+      }),
+    onSuccess: (res) => {
+      if (res.ok) {
+        void queryClient.invalidateQueries({ queryKey: ["bit"] });
+        onClose();
+      } else {
+        setError(res.error ?? "That item couldn't be saved.");
+      }
+    },
+    onError: () => setError("That item couldn't be saved. Try again."),
+  });
+  const canSave =
+    name.trim().length > 0 && category.trim().length > 0 && !save.isPending;
+  const fieldCls =
+    "mt-1 w-full rounded-lg border px-3 py-2 text-sm text-[var(--text)]";
+  const fieldStyle = {
+    borderColor: "var(--border)",
+    backgroundColor: "var(--surface)",
+  } as const;
+  const labelCls = "mt-2 block text-sm font-bold";
+  return (
+    <>
+      <div className="flex items-start justify-between gap-2">
+        <h3 className="text-base font-bold">Edit item</h3>
+        {/* Small ✕ in the pop-up's top-right corner (Derek's
+            request): closes the pop-up, same as Cancel or a
+            tap outside. */}
+        <button
+          type="button"
+          aria-label={`Close the edit pop-up for ${item.name}`}
+          onClick={onClose}
+          className="flex shrink-0 items-center justify-center rounded-full text-sm leading-none font-bold"
+          style={{
+            width: 32,
+            height: 32,
+            backgroundColor: "var(--surface-alt)",
+            color: "var(--text)",
+          }}
+        >
+          ✕
+        </button>
+      </div>
+      <div>
+        <label htmlFor="edit-bit-name" className={labelCls}>
+          Name
+        </label>
+        <input
+          {...FIELDS.updateBitItem.name}
+          id="edit-bit-name"
+          type="text"
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          className={fieldCls}
+          style={fieldStyle}
+          autoComplete="off"
+        />
+      </div>
+      <div>
+        <label htmlFor="edit-bit-category" className={labelCls}>
+          Category
+        </label>
+        <input
+          {...FIELDS.updateBitItem.category}
+          id="edit-bit-category"
+          type="text"
+          value={category}
+          onChange={(e) => setCategory(e.target.value)}
+          className={fieldCls}
+          style={fieldStyle}
+          autoComplete="off"
+          list="edit-bit-categories"
+        />
+        <datalist id="edit-bit-categories">
+          {categories.map((c) => (
+            <option key={c} value={c} />
+          ))}
+        </datalist>
+      </div>
+      <div className="flex gap-2">
+        <div className="min-w-0 flex-1">
+          <label htmlFor="edit-bit-unit" className={labelCls}>
+            Unit
+          </label>
+          <input
+            {...FIELDS.updateBitItem.unit}
+            id="edit-bit-unit"
+            type="text"
+            value={unit}
+            onChange={(e) => setUnit(e.target.value)}
+            className={fieldCls}
+            style={fieldStyle}
+            autoComplete="off"
+          />
+        </div>
+        <div className="min-w-0 flex-1">
+          <label htmlFor="edit-bit-sku" className={labelCls}>
+            {skuLabel}
+          </label>
+          <input
+            {...FIELDS.updateBitItem.sku}
+            id="edit-bit-sku"
+            type="text"
+            value={sku}
+            onChange={(e) => setSku(e.target.value)}
+            className={fieldCls}
+            style={fieldStyle}
+            autoComplete="off"
+          />
+        </div>
+      </div>
+      <div>
+        <label htmlFor="edit-bit-supplier" className={labelCls}>
+          Supplier
+        </label>
+        <input
+          {...FIELDS.updateBitItem.supplier}
+          id="edit-bit-supplier"
+          type="text"
+          value={supplier}
+          onChange={(e) => setSupplier(e.target.value)}
+          className={fieldCls}
+          style={fieldStyle}
+          autoComplete="off"
+        />
+      </div>
+      <div className="flex gap-2">
+        <div className="min-w-0 flex-1">
+          <label htmlFor="edit-bit-pack" className={labelCls}>
+            Pack size
+          </label>
+          <input
+            {...FIELDS.updateBitItem.packSize}
+            id="edit-bit-pack"
+            type="number"
+            inputMode="numeric"
+            value={packText}
+            onChange={(e) => setPackText(e.target.value)}
+            className={fieldCls}
+            style={fieldStyle}
+          />
+        </div>
+        {/* Par set box (Derek's request, 2026-11-19): the
+            edit-item setup always carries a par field too,
+            for every business including TFS halls. */}
+        <div className="min-w-0 flex-1">
+          <label htmlFor="edit-bit-par" className={labelCls}>
+            Par level
+          </label>
+          <input
+            {...FIELDS.updateBitItem.par}
+            id="edit-bit-par"
+            type="number"
+            inputMode="numeric"
+            value={parText}
+            onChange={(e) => setParText(e.target.value)}
+            className={fieldCls}
+            style={fieldStyle}
+          />
+        </div>
+      </div>
+      {error && (
+        <p className="mt-2 text-sm font-semibold text-[var(--red)]">
+          {error}
+        </p>
+      )}
+      <div className="mt-4 flex gap-2">
+        <button
+          type="button"
+          className="flex-1 rounded-full px-3 py-2 text-sm font-bold"
+          style={{
+            backgroundColor: "var(--surface-alt)",
+            color: "var(--text)",
+          }}
+          onClick={onClose}
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          className="flex-1 rounded-full px-3 py-2 text-sm font-bold disabled:opacity-50"
+          style={{
+            backgroundColor: "var(--accent)",
+            color: "var(--accent-text)",
+          }}
+          disabled={!canSave}
+          onClick={() => save.mutate()}
+        >
+          {save.isPending ? "Saving…" : "Save changes"}
+        </button>
+      </div>
+    </>
+  );
+}
+
+function EditBitItemPopup({
+  item,
+  categories,
+  skuLabel,
+  noPar,
+  onClose,
+}: {
+  item: BitItem;
+  categories: string[];
+  skuLabel: string;
+  noPar?: boolean;
+  onClose: () => void;
+}) {
+  return (
+    <TopPopupShell label={`Edit ${item.name}`} onBackdropClick={onClose}>
+      <div
+        className="w-full max-w-sm rounded-2xl border p-4"
+        style={{
+          borderColor: "var(--border)",
+          backgroundColor: "var(--surface)",
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <EditBitItemCard
+          item={item}
+          categories={categories}
+          skuLabel={skuLabel}
+          noPar={noPar}
+          onClose={onClose}
+        />
+      </div>
+    </TopPopupShell>
+  );
+}
+
+/** The small Edit button on an inventory item's row (the
+    standing edit option, Derek's request): compact text on a
+    full 48px hit box (Alpha 0.24 sizing pass), so it fits the
+    one-line rows and the dropdown rows alike and never crowds
+    the steppers beside it. */
+function BitItemEditButton({
+  item,
+  onEdit,
+}: {
+  item: BitItem;
+  onEdit: (item: BitItem) => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-label={`Edit ${item.name}`}
+      title={`Edit ${item.name}`}
+      onClick={(e) => {
+        e.stopPropagation();
+        onEdit(item);
+      }}
+      className="flex min-w-12 shrink-0 items-center justify-center rounded-full px-3 py-1 text-xs font-bold"
+      style={{
+        backgroundColor: "var(--surface-alt)",
+        color: "var(--accent)",
+        border: "1px solid var(--border)",
+      }}
+    >
+      Edit
+    </button>
+  );
+}
+
+/** The station number from the business name ("TFS station 226
+    Inventory" → "226"), used in the requisition number. */
+function stationNoOf(business: BitBusiness): string {
   const m = business.name.match(/(\d{2,4})/);
-  return m?.[1] ?? `B${business.id}`;
+  return m?.[1] ?? "226";
 }
 
 /**
  * Render typed initials as a "signature": the lettering is drawn
  * in the generic cursive (Great Vibes, the .req-signature font)
  * on a transparent canvas and returned as base64 PNG, which the
- * server draws into the filled requisition form's signature box. Returns
+ * server draws into the filled REQ form's signature box. Returns
  * null when the initials are blank or the drawing fails — the
  * signature box then stays blank, as before.
  */
@@ -194,12 +1443,59 @@ async function renderSignaturePng(
  * font size that gives the ink a constant height, whatever case
  * the initials are typed in — the same normalizing the filled
  * form's signature gets from renderSignaturePng's ink crop.
+ * The signature's LENGTH follows the initials themselves
+ * (Derek, 2026-11-19, correcting the earlier fill-the-box
+ * sizing, which stretched the cursive the full length of the
+ * big signature box and read as far too long): the font size
+ * comes from the ink height alone, so short initials sit at
+ * their own short length — the length they take in the D.O.
+ * initials type box — and the box's inner width only CAPS the
+ * size, so a long entry still fits inside the box instead of
+ * running past it. The filled form is drawn the same way
+ * (drawSignature in server/src/actions.ts).
  */
-function SignaturePreview({ text }: { text: string }) {
+function SignaturePreview({
+  text,
+  inkTarget = 20,
+  maxFont = 24,
+  capWidth,
+}: {
+  text: string;
+  inkTarget?: number;
+  maxFont?: number;
+  /** The width (px) the lettering must fit within, when the
+      caller knows it directly. The review pop-up passes the
+      inner width of its D.O. signature box (the row's width
+      less the box's padding and border) so the cap is exact
+      from the first render. When omitted, the parent box is
+      measured, as before. */
+  capWidth?: number;
+}) {
+  const spanRef = useRef<HTMLSpanElement | null>(null);
   const [fontSize, setFontSize] = useState(20);
+  const [measuredInnerW, setMeasuredInnerW] = useState(0);
+  const boxInnerW = capWidth ?? measuredInnerW;
+  // The box's inner width caps the signature's length; watch
+  // it (the pop-up's width changes with the viewport).
+  useEffect(() => {
+    const parent = spanRef.current?.parentElement;
+    if (!parent) return;
+    const update = () => {
+      const cs = window.getComputedStyle(parent);
+      const inner =
+        parent.clientWidth -
+        (parseFloat(cs.paddingLeft) || 0) -
+        (parseFloat(cs.paddingRight) || 0);
+      setMeasuredInnerW(Math.max(0, inner - 2));
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(parent);
+    return () => ro.disconnect();
+  }, []);
   useEffect(() => {
     let cancelled = false;
-    const target = 20; // px of actual ink height inside the box
+    const target = inkTarget; // px of actual ink height inside the box
     const refPx = 100;
     void (async () => {
       try {
@@ -216,16 +1512,48 @@ function SignaturePreview({ text }: { text: string }) {
         (m.actualBoundingBoxAscent ?? refPx * 0.7) +
         (m.actualBoundingBoxDescent ?? refPx * 0.25);
       if (ink > 0) {
-        const size = Math.round((refPx * target) / ink);
-        if (!cancelled) setFontSize(Math.min(24, Math.max(11, size)));
+        let size = Math.round((refPx * target) / ink);
+        if (boxInnerW > 0 && m.width > 0) {
+          size = Math.min(
+            size,
+            Math.floor((refPx * boxInnerW) / m.width),
+          );
+        }
+        if (!cancelled) setFontSize(Math.min(maxFont, Math.max(11, size)));
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [text]);
+  }, [text, inkTarget, maxFont, boxInnerW]);
+  // Post-render fit check (Derek, 2026-11-19): canvas
+  // measurement can disagree with the lettering as actually
+  // rendered — the cursive web font swapping in late, or
+  // fallback metrics — leaving the cursive wider than the
+  // preview box it sits in (he flagged exactly that on the
+  // Filled by preview: the text came out bigger than the
+  // preview portion). Measure the rendered span against its
+  // box and shrink the font until the text matches the box;
+  // shrink-only, so it settles instead of hunting.
+  useEffect(() => {
+    const span = spanRef.current;
+    const parent = span?.parentElement;
+    if (!span || !parent) return;
+    const cs = window.getComputedStyle(parent);
+    const inner =
+      parent.clientWidth -
+      (parseFloat(cs.paddingLeft) || 0) -
+      (parseFloat(cs.paddingRight) || 0);
+    const rendered = span.scrollWidth;
+    if (inner > 0 && rendered > inner && fontSize > 11) {
+      setFontSize((s) =>
+        Math.max(11, Math.floor((s * (inner - 2)) / rendered)),
+      );
+    }
+  }, [fontSize, text]);
   return (
     <span
+      ref={spanRef}
       className="req-signature truncate leading-none"
       style={{ fontSize }}
     >
@@ -234,9 +1562,20 @@ function SignaturePreview({ text }: { text: string }) {
   );
 }
 
-/** Division is free text the user sets (a division recorded
-    another way — e.g. read off a scanned pre-populated form — is
-    kept exactly as read, never silently lost). */
+/** The TFS divisions offered in the requisition form's Division
+    dropdown (the user's list). A division recorded another way —
+    typed before this was a dropdown, or read off a scanned
+    pre-populated form — is kept as its own extra option so it
+    still shows and is never silently lost. */
+const REQ_DIVISIONS = [
+  "Operations",
+  "Fire Prevention",
+  "Public Education",
+  "Communications",
+  "Fire Investigations",
+  "Other",
+] as const;
+
 function DivisionSelect({
   value,
   onChange,
@@ -244,19 +1583,145 @@ function DivisionSelect({
   value: string;
   onChange: (v: string) => void;
 }) {
+  const extra =
+    value.trim() !== "" &&
+    !(REQ_DIVISIONS as readonly string[]).includes(value)
+      ? value
+      : null;
   return (
-    <input
+    <select
       value={value}
       aria-label="Division"
       onChange={(e) => onChange(e.target.value)}
-      placeholder="Not set yet"
-      className="rounded-lg border px-2 py-1.5 text-sm font-normal text-[var(--text)]"
+      className="w-full min-w-0 rounded-lg border px-2 py-1.5 text-sm font-normal text-[var(--text)]"
       style={{
         borderColor: "var(--border)",
         backgroundColor: "var(--surface)",
       }}
-      autoComplete="off"
-    />
+    >
+      <option value="">Not set yet</option>
+      {extra !== null && <option value={extra}>{extra}</option>}
+      {REQ_DIVISIONS.map((d) => (
+        <option key={d} value={d}>
+          {d}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+/** D.O. name field with a dropdown of the names remembered for
+    this business (Derek's request): every D.O. name recorded
+    for the business is kept (see dutyOfficerNames on the
+    business), and the ▾ button at the field's right opens the
+    list so a name can be tapped in instead of typed each time.
+    Typing a new name works exactly as before — it joins the
+    remembered list when the requisition header is saved or the
+    form is sent. The field fills its column at full width, the
+    same length as the Division dropdown beside it.
+    The dropdown closes when the user taps anywhere outside
+    the field (or presses Escape) — Derek's bug report,
+    2026-11-19: left open, the list hangs over the D.O.
+    Initials box below it and swallows the tap meant for that
+    box, so the initials could never be reached. */
+function DutyOfficerNameField({
+  value,
+  onChange,
+  names,
+  fieldProps,
+  inputClassName,
+  inputStyle,
+  ariaLabel = "Duty Officer name",
+  placeholder = "Not set yet",
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  names: string[];
+  fieldProps?: InputHTMLAttributes<HTMLInputElement>;
+  inputClassName: string;
+  inputStyle?: CSSProperties;
+  ariaLabel?: string;
+  placeholder?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const options = names.filter((n) => n.trim() !== "");
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  // Tap-outside dismissal: while the list is open, a pointer
+  // down anywhere outside this field's wrapper closes it, so
+  // the tap lands on whatever it was aimed at (the initials
+  // box, a button, the pop-up backdrop) instead of being
+  // eaten by the list overlaying it. Escape closes it too.
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const wrap = wrapRef.current;
+      if (wrap && e.target instanceof Node && !wrap.contains(e.target)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [open ]);
+  return (
+    <div className="relative w-full" ref={wrapRef}>
+      <input
+        {...fieldProps}
+        value={value}
+        aria-label={ariaLabel}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+        className={`${inputClassName} w-full ${options.length > 0 ? "pr-12" : ""}`}
+        style={inputStyle}
+        autoComplete="off"
+      />
+      {options.length > 0 && (
+        <>
+          <button
+            type="button"
+            aria-label="Pick a remembered Duty Officer name"
+            aria-expanded={open}
+            onClick={() => setOpen((v) => !v)}
+            className="absolute inset-y-0 right-0 flex w-12 items-center justify-center text-base"
+            style={{ color: "var(--dim)" }}
+          >
+            ▾
+          </button>
+          {open && (
+            <ul
+              aria-label="Remembered Duty Officer names"
+              className="absolute inset-x-0 top-full z-30 mt-1 max-h-48 overflow-y-auto overscroll-contain rounded-lg border py-1 shadow-lg [-webkit-overflow-scrolling:touch] [touch-action:pan-y]"
+              style={{
+                borderColor: "var(--border)",
+                backgroundColor: "var(--surface)",
+              }}
+            >
+              {options.map((n) => (
+                <li key={n}>
+                  <button
+                    type="button"
+                    className="flex w-full items-center px-3 text-left text-sm font-normal"
+                    style={{ color: "var(--text)" }}
+                    onClick={() => {
+                      onChange(n);
+                      setOpen(false);
+                    }}
+                  >
+                    {n}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </>
+      )}
+    </div>
   );
 }
 
@@ -280,14 +1745,337 @@ function downloadPdfBase64(base64: string, filename: string): boolean {
   }
 }
 
-/** Today's requisition number: Fire Station-YY-MM-DD. */
-function reqNoToday(business: BitBusiness): string {
-  const now = new Date();
-  const yy = String(now.getFullYear()).slice(-2);
-  const mm = String(now.getMonth() + 1).padStart(2, "0");
-  const dd = String(now.getDate()).padStart(2, "0");
-  return `${reqCodeOf(business)}-${yy}-${mm}-${dd}`;
+/** The desktop save-location dialog (Derek's request): where
+    the browser offers the File System Access API's save picker
+    (desktop Chrome / Edge), saving a PDF opens the system's
+    Save As dialog so the user picks the place — Desktop, the
+    PC's drive, any folder — instead of a silent download to
+    the default folder. Returns "saved" once the file is
+    written, "cancelled" when the user backed out of the
+    dialog, and "unavailable" where the picker doesn't exist
+    (the caller then falls back — the in-app view gets the
+    save-where pop-up, anything else a plain download). */
+type SavePickerHandle = {
+  /** The name the file was actually saved under — the user
+      can rename it in the Save As dialog. */
+  name: string;
+  createWritable: () => Promise<{
+    write: (data: Blob) => Promise<void>;
+    close: () => Promise<void>;
+  }>;
+  /** Reads the saved file back — how the app later confirms
+      a saved form is still at the place it was saved to. */
+  getFile?: () => Promise<File>;
+};
+type WindowWithSavePicker = Window & {
+  showSaveFilePicker?: (options: {
+    suggestedName?: string;
+    types?: {
+      description: string;
+      accept: Record<string, string[]>;
+    }[];
+  }) => Promise<SavePickerHandle>;
+};
+
+function desktopSavePickerAvailable(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof (window as WindowWithSavePicker).showSaveFilePicker ===
+      "function"
+  );
 }
+
+async function savePdfWithPicker(
+  base64: string,
+  filename: string,
+): Promise<
+  | { outcome: "saved"; savedName: string; handle: SavePickerHandle }
+  | { outcome: "cancelled" }
+  | { outcome: "unavailable" }
+> {
+  const w = window as WindowWithSavePicker;
+  if (typeof w.showSaveFilePicker !== "function") {
+    return { outcome: "unavailable" };
+  }
+  try {
+    const handle = await w.showSaveFilePicker({
+      suggestedName: filename,
+      types: [
+        {
+          description: "PDF document",
+          accept: { "application/pdf": [".pdf"] },
+        },
+      ],
+    });
+    const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+    const writable = await handle.createWritable();
+    await writable.write(
+      new Blob([bytes], { type: "application/pdf" }),
+    );
+    await writable.close();
+    return {
+      outcome: "saved",
+      savedName: handle.name || filename,
+      handle,
+    };
+  } catch (e) {
+    if (e instanceof DOMException && e.name === "AbortError") {
+      return { outcome: "cancelled" };
+    }
+    return { outcome: "unavailable" };
+  }
+}
+
+/** Whether this view can hand a file to the platform share
+    sheet (the phone's sheet is where "Save to Files" lives). */
+function canSharePdfFile(base64: string, filename: string): boolean {
+  try {
+    const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+    const file = new File([bytes], filename, {
+      type: "application/pdf",
+    });
+    return (
+      typeof navigator !== "undefined" &&
+      typeof navigator.canShare === "function" &&
+      navigator.canShare({ files: [file] })
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Share a base64 PDF as a file through the platform share
+    sheet — in the in-app view this is the "Save to Files"
+    route. Returns false when the share didn't happen (not
+    supported, or the user backed out of the sheet). */
+async function sharePdfFile(
+  base64: string,
+  filename: string,
+): Promise<boolean> {
+  try {
+    const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+    const file = new File([bytes], filename, {
+      type: "application/pdf",
+    });
+    if (
+      typeof navigator === "undefined" ||
+      typeof navigator.canShare !== "function" ||
+      !navigator.canShare({ files: [file] })
+    ) {
+      return false;
+    }
+    await navigator.share({ files: [file], title: filename });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Share a base64 PDF through the platform share sheet with
+    a title and text riding along — the Send email route
+    (Derek's direction): the same sheet Save to Files uses,
+    so picking Mail in the sheet sends the form as a REAL
+    attachment, with the subject and header text carried as
+    the share's title and text where the receiving app takes
+    them. (The old mailto handoff could not attach the file
+    at all, and in the in-app view it failed to open the mail
+    app.) Returns "shared" once the sheet completes,
+    "cancelled" when the user backed out of the sheet, and
+    "unavailable" where file sharing doesn't exist or the
+    share failed to start — the caller then falls back to
+    the mailto reminder flow. */
+async function sharePdfFileWithText(
+  base64: string,
+  filename: string,
+  title: string,
+  text: string,
+): Promise<"shared" | "cancelled" | "unavailable"> {
+  try {
+    const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+    const file = new File([bytes], filename, {
+      type: "application/pdf",
+    });
+    if (
+      typeof navigator === "undefined" ||
+      typeof navigator.canShare !== "function" ||
+      typeof navigator.share !== "function"
+    ) {
+      return "unavailable";
+    }
+    const withText: ShareData = { files: [file], title, text };
+    const filesOnly: ShareData = { files: [file] };
+    const payload = navigator.canShare(withText)
+      ? withText
+      : navigator.canShare(filesOnly)
+        ? filesOnly
+        : null;
+    if (!payload) return "unavailable";
+    await navigator.share(payload);
+    return "shared";
+  } catch (e) {
+    if (e instanceof DOMException && e.name === "AbortError") {
+      return "cancelled";
+    }
+    return "unavailable";
+  }
+}
+
+/** Where a requisition's saved form was put on this device
+    (Derek's request): when the form is saved — through the
+    desktop Save As dialog, Save to Files, or a plain
+    download — the app remembers the file's name and where it
+    went, per requisition, so Send email can point the attach
+    step back at that exact copy instead of downloading a
+    second one and leaving the user to hunt for it. The record
+    lives in this browser's local storage (it describes this
+    device, so it belongs here, not on the server). A browser
+    never reveals a full folder path, so "where" is a plain
+    description — the folder picked in the Save As dialog,
+    the Downloads folder, or Files. The name is the device
+    copy's name as far as the platform reports one (Derek's
+    clarification): the Save As picker reports the actual
+    name saved under, and readReqFormSave refreshes it from
+    the save's file handle while the session lasts; a
+    share-sheet save or a plain download reports nothing
+    back, so those records carry the app's recommended name,
+    and a later rename in the device's own file manager —
+    after the app has closed — cannot be observed. */
+type ReqFormSavePlace = {
+  filename: string;
+  where: string;
+};
+
+const reqFormSaveHandles = new Map<string, SavePickerHandle>();
+
+function reqFormSaveKey(
+  businessId: number,
+  requisitionId: number,
+): string {
+  return `hitbit.reqFormSave.${businessId}.${requisitionId}`;
+}
+
+function rememberReqFormSave(
+  businessId: number,
+  requisitionId: number,
+  place: ReqFormSavePlace,
+  handle?: SavePickerHandle,
+): void {
+  const key = reqFormSaveKey(businessId, requisitionId);
+  if (handle) reqFormSaveHandles.set(key, handle);
+  try {
+    window.localStorage.setItem(key, JSON.stringify(place));
+  } catch {
+    // Storage unavailable — the in-memory handle above still
+    // covers this session where there is one.
+  }
+}
+
+function readReqFormSave(
+  businessId: number,
+  requisitionId: number,
+): ReqFormSavePlace | null {
+  try {
+    const key = reqFormSaveKey(businessId, requisitionId);
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ReqFormSavePlace>;
+    if (
+      typeof parsed.filename === "string" &&
+      parsed.filename !== "" &&
+      typeof parsed.where === "string" &&
+      parsed.where !== ""
+    ) {
+      // The name this record carries is the DEVICE copy's
+      // name, not the app's own form name (Derek's
+      // clarification): a desktop Save As save recorded the
+      // name the picker reported — the name the file was
+      // actually saved under — and while this session still
+      // holds that save's file handle, the handle's name is
+      // the file's current name on the device, so a rename
+      // made on the device since the save updates the record
+      // here. Share-sheet and plain-download saves report
+      // nothing back, so their records keep the name the app
+      // recommended at save time; a rename made later in the
+      // device's file manager, after the app was closed, is
+      // not observable from a web page at all.
+      const handle = reqFormSaveHandles.get(key);
+      const liveName =
+        handle &&
+        typeof handle.name === "string" &&
+        handle.name !== ""
+          ? handle.name
+          : null;
+      if (liveName && liveName !== parsed.filename) {
+        const place = { filename: liveName, where: parsed.where };
+        try {
+          window.localStorage.setItem(key, JSON.stringify(place));
+        } catch {
+          // The fresher name still returns for this read.
+        }
+        return place;
+      }
+      return { filename: parsed.filename, where: parsed.where };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Forgets a requisition's remembered save place — its
+    requisition was deleted, so the record goes with it. */
+function forgetReqFormSave(
+  businessId: number,
+  requisitionId: number,
+): void {
+  const key = reqFormSaveKey(businessId, requisitionId);
+  reqFormSaveHandles.delete(key);
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    // Nothing to forget when storage is unavailable.
+  }
+}
+
+/** The Send-email subject (Derek's correction): the
+    requisition's other information — Division, Station, Date
+    and the D.O. name — in place of the requisition number.
+    Empty pieces drop out. */
+function reqEmailSubject(parts: {
+  division: string;
+  stationNo: string;
+  dateLong: string;
+  doName: string;
+}): string {
+  return [
+    parts.division.trim(),
+    `Station ${parts.stationNo}`,
+    parts.dateLong,
+    parts.doName.trim() ? `D.O. ${parts.doName.trim()}` : "",
+  ]
+    .filter((p) => p !== "")
+    .join(" · ");
+}
+
+/** The mailto handoff (RequisitionTab's Send email): the
+    reminder pop-up's Continue control is a REAL anchor
+    element rendered in the page with the mailto as its
+    href — never a JS-created element clicked from script,
+    and never a `window.location.href` assignment. Derek's
+    phone test (2026-11-19) proved the synthetic-click
+    version does not open the mail app from the in-app
+    webview: the OS routes a mailto to the mail app for a
+    genuine user tap on a link, and a script-dispatched
+    click on a freshly created anchor does not carry that
+    activation. The anchor's click handler only does
+    bookkeeping (dismiss the pop-up, set the status line);
+    it never calls preventDefault, so the tap's own
+    navigation is the handoff. The mailto puts the
+    Quartermaster's address in the To field and the composed
+    subject on the message; it cannot carry the file, so
+    the reminder pop-up names the saved copy to attach
+    before the mail app opens. The app never sends mail
+    itself. There is deliberately no JS mailto helper. */
 
 type BitTab = "rounds" | "inventory" | "order" | "analytics";
 
@@ -311,10 +2099,483 @@ function catColor(colors: Record<string, string>, cat: string): string {
   return `var(--cat-${(idx % 6) + 1}-dot)`;
 }
 
-function typeLabel(business: BitBusiness): string {
-  return business.type === "Other" && business.customType
-    ? business.customType
-    : business.type;
+/** Shift colour coding (Derek's request): each platoon
+    shift A–D has its own colour pair (theme.css
+    --shift-a-bg / --shift-a-fg … in .bit-scope), used
+    wherever a shift is marked — the Checks Shift selector,
+    the Requisitions shift picker, and the Checks calendar.
+    On the calendar the colour marks COMPLETED requisitions:
+    a day a requisition was sent on highlights in the colour
+    of the shift that sent it, taken from the requisition's
+    recorded shift. Since the shift-rotation input landed
+    (Derek, 2026-11-19), a day with no requisition yet can
+    also be coloured — with the shift the business's entered
+    rotation puts on duty that day (shiftOnDuty below).
+    Returns null for anything that isn't an A–D shift. */
+function shiftColorVars(
+  shift: string | null | undefined,
+): { bg: string; fg: string } | null {
+  const s = (shift ?? "").trim().toUpperCase();
+  if (s !== "A" && s !== "B" && s !== "C" && s !== "D") {
+    return null;
+  }
+  const k = s.toLowerCase();
+  return { bg: `var(--shift-${k}-bg)`, fg: `var(--shift-${k}-fg)` };
+}
+
+/** A business's shift rotation, as stored by getBitState:
+    the shift on duty on a known anchor date, and the pattern
+    of shifts that repeats from that date (pattern[0] is the
+    anchor date's own shift). Entered in the setup
+    questionnaire's rotation step and edited in the business's
+    Settings Specifics (Derek, 2026-11-19). */
+type BitShiftRotation = NonNullable<BitBusiness["shiftRotation"]>;
+
+const SHIFT_LETTERS = ["A", "B", "C", "D"] as const;
+
+/** Preset shift rotations (Derek, 2026-11-19): the standard
+    industry rotations the editor's dropdown offers as an
+    alternative to entering one by hand. Choosing one fills the
+    editor with its anchor date and pattern; from there it can
+    be adjusted like any hand-entered rotation (which the
+    dropdown then reads as Custom). All labels are generic
+    industry names — no city or specific service is named.
+ *
+ * A pattern entry names the crew(s) working that day: a single
+ * letter for a 24-hour rotation; "day/night" for a 12-hour one
+ * (both crews shown, since the Checks calendar works at day
+ * level); "morning/afternoon/night" for an 8-hour one. The
+ * 12- and 8-hour tables below were generated from each
+ * pattern's own crew rules and machine-checked so every day
+ * carries a full set of crews:
+ *   - Pitman: crews A/B alternate days and C/D alternate
+ *     nights on the 2-on, 2-off, 3-on, 2-off, 2-on, 3-off
+ *     cadence; anchored on a Monday so the cadence lands on
+ *     real weekdays (every other weekend off).
+ *   - Panama: the same 2-2-3 cadence, with the day and night
+ *     crew pairs swapping blocks halfway — a 28-day cycle.
+ *   - DuPont: each crew runs 4 nights, 3 off, 3 days, 1 off,
+ *     3 nights, 3 off, 4 days, 7 off, the four crews staggered
+ *     by 7 days.
+ *   - 4-on-4-off (rotating): each crew runs 4 day shifts,
+ *     4 off, 4 night shifts, 4 off, staggered by 4 days — a
+ *     16-day cycle.
+ *   - Continental: each crew rotates forward through morning,
+ *     afternoon and night blocks of 2–3 days with 2–3 days off
+ *     between blocks, the four crews staggered by 7 days.
+ * The 28-day four-platoon rotation is the verified cycle
+ * (checked against the published 2026 and 2027 shift calendars
+ * and against Derek's own worked days): cycle day 1 is
+ * 2026-01-01, a B day — platoon A works cycle days 2, 4, 7,
+ * 10, 13, 19 and 22. */
+interface ShiftRotationPreset {
+  id: string;
+  label: string;
+  rotation: BitShiftRotation;
+}
+
+const ROTATION_PRESETS: ShiftRotationPreset[] = [
+  {
+    id: "rot28",
+    label: "28-day four-platoon rotation — 24-hour shifts",
+    rotation: {
+      anchorDate: "2026-01-01",
+      pattern: [
+        "B", "A", "D", "A", "C", "D", "A",
+        "C", "B", "A", "B", "D", "A", "B",
+        "D", "C", "B", "C", "A", "B", "C",
+        "A", "D", "C", "D", "B", "C", "D",
+      ],
+    },
+  },
+  {
+    id: "24-48",
+    label: "24/48 — 24-hour shifts, 3 platoons, 3-day cycle",
+    rotation: {
+      anchorDate: "2026-01-01",
+      pattern: ["A", "B", "C"],
+    },
+  },
+  {
+    id: "48-96",
+    label: "48/96 — 24-hour shifts, 3 platoons, 6-day cycle",
+    rotation: {
+      anchorDate: "2026-01-01",
+      pattern: ["A", "A", "B", "B", "C", "C"],
+    },
+  },
+  {
+    id: "kelly",
+    label:
+      "Kelly (California swing) — 24-hour shifts, 3 platoons, 9-day cycle",
+    rotation: {
+      anchorDate: "2026-01-01",
+      pattern: ["A", "C", "A", "B", "A", "B", "C", "B", "C"],
+    },
+  },
+  {
+    id: "24-72",
+    label: "24/72 — 24-hour shifts, 4 platoons, 4-day cycle",
+    rotation: {
+      anchorDate: "2026-01-01",
+      pattern: ["A", "B", "C", "D"],
+    },
+  },
+  {
+    id: "pitman",
+    label:
+      "Pitman (fixed 2-2-3) — 12-hour shifts, 4 crews, 14-day cycle",
+    rotation: {
+      anchorDate: "2025-12-29",
+      pattern: [
+        "A/C", "A/C", "B/D", "B/D", "A/C", "A/C", "A/C",
+        "B/D", "B/D", "A/C", "A/C", "B/D", "B/D", "B/D",
+      ],
+    },
+  },
+  {
+    id: "panama",
+    label:
+      "Panama (rotating 2-2-3) — 12-hour shifts, 4 crews, 28-day cycle",
+    rotation: {
+      anchorDate: "2025-12-29",
+      pattern: [
+        "A/C", "A/C", "B/D", "B/D", "A/C", "A/C", "A/C",
+        "B/D", "B/D", "A/C", "A/C", "B/D", "B/D", "B/D",
+        "C/A", "C/A", "D/B", "D/B", "C/A", "C/A", "C/A",
+        "D/B", "D/B", "C/A", "C/A", "D/B", "D/B", "D/B",
+      ],
+    },
+  },
+  {
+    id: "dupont",
+    label: "DuPont — 12-hour shifts, 4 crews, 28-day cycle",
+    rotation: {
+      anchorDate: "2026-01-01",
+      pattern: [
+        "D/A", "D/A", "D/A", "C/A", "C/D", "C/D", "C/D",
+        "A/B", "A/B", "A/B", "D/B", "D/A", "D/A", "D/A",
+        "B/C", "B/C", "B/C", "A/C", "A/B", "A/B", "A/B",
+        "C/D", "C/D", "C/D", "B/D", "B/C", "B/C", "B/C",
+      ],
+    },
+  },
+  {
+    id: "4on4off",
+    label:
+      "4-on-4-off (rotating) — 12-hour shifts, 4 crews, 16-day cycle",
+    rotation: {
+      anchorDate: "2026-01-01",
+      pattern: [
+        "A/C", "A/C", "A/C", "A/C", "B/D", "B/D", "B/D", "B/D",
+        "C/A", "C/A", "C/A", "C/A", "D/B", "D/B", "D/B", "D/B",
+      ],
+    },
+  },
+  {
+    id: "continental",
+    label: "Continental — 8-hour shifts, 4 crews, 28-day cycle",
+    rotation: {
+      anchorDate: "2026-01-01",
+      pattern: [
+        "A/B/C", "A/B/C", "D/A/B", "D/A/B", "C/D/A", "C/D/A", "C/D/A",
+        "B/C/D", "B/C/D", "A/B/C", "A/B/C", "D/A/B", "D/A/B", "D/A/B",
+        "C/D/A", "C/D/A", "B/C/D", "B/C/D", "A/B/C", "A/B/C", "A/B/C",
+        "D/A/B", "D/A/B", "C/D/A", "C/D/A", "B/C/D", "B/C/D", "B/C/D",
+      ],
+    },
+  },
+];
+
+/** True when a rotation is exactly a preset — same anchor date
+    and the same pattern in the same order. */
+function rotationMatchesPreset(
+  rotation: BitShiftRotation,
+  preset: ShiftRotationPreset,
+): boolean {
+  return (
+    rotation.anchorDate === preset.rotation.anchorDate &&
+    rotation.pattern.length === preset.rotation.pattern.length &&
+    rotation.pattern.every(
+      (s, i) => s === preset.rotation.pattern[i],
+    )
+  );
+}
+
+/** The preset a rotation matches exactly, or undefined when it
+    is a custom (hand-entered or hand-adjusted) rotation. */
+function matchedRotationPreset(
+  rotation: BitShiftRotation | null | undefined,
+): ShiftRotationPreset | undefined {
+  if (!rotation) return undefined;
+  return ROTATION_PRESETS.find((p) =>
+    rotationMatchesPreset(rotation, p),
+  );
+}
+
+/** A fresh copy of a rotation for the editor to hold — the
+    editor edits the pattern in place (chip taps), so it must
+    never hold a shared preset constant itself. */
+function copyRotation(
+  rotation: BitShiftRotation,
+): BitShiftRotation {
+  return {
+    anchorDate: rotation.anchorDate,
+    pattern: [...rotation.pattern],
+  };
+}
+
+/** The shift on duty on a given day under a rotation, or null
+    when no rotation is entered: whole days from the anchor
+    date, stepped through the repeating pattern (backwards
+    too, for days before the anchor). */
+function shiftOnDuty(
+  rotation: BitShiftRotation | null | undefined,
+  day: Date,
+): string | null {
+  if (!rotation || rotation.pattern.length === 0) return null;
+  const anchor = new Date(`${rotation.anchorDate}T00:00:00`);
+  if (Number.isNaN(anchor.getTime())) return null;
+  const startOfDay = (d: Date) =>
+    new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const days = Math.round(
+    (startOfDay(day) - startOfDay(anchor)) / 86_400_000,
+  );
+  const len = rotation.pattern.length;
+  return rotation.pattern[((days % len) + len) % len] ?? null;
+}
+
+/** One plain-words line describing a rotation, for the setup
+    Review step and the Settings Specifics row: "Shift A on
+    "[15/11/26] · repeats every 4 days". */
+function shiftRotationSummary(rotation: BitShiftRotation): string {
+  const anchor = new Date(`${rotation.anchorDate}T00:00:00`);
+  const when = Number.isNaN(anchor.getTime())
+    ? rotation.anchorDate
+    : fmtDateDMY(anchor);
+  const len = rotation.pattern.length;
+  // The anchor day's crew(s): a single shift for a 24-hour
+  // rotation, day + night crews for a 12-hour one, and
+  // morning / afternoon / night crews for an 8-hour one.
+  const crews = (rotation.pattern[0] ?? "").split("/");
+  const who =
+    crews.length === 3
+      ? `Morning ${crews[0]} · Afternoon ${crews[1]} · Night ${crews[2]}`
+      : crews.length === 2
+        ? `Day ${crews[0]} · Night ${crews[1]}`
+        : `Shift ${crews[0] ?? ""}`;
+  return `${who} on ${when} · repeats every ${len} day${len === 1 ? "" : "s"}`;
+}
+
+/**
+ * The shift-rotation editor shared by the setup questionnaire's
+ * rotation step and the TFS Specifics in Settings (Derek,
+ * 2026-11-19): pick a date you know, say which shift is on duty
+ * that day, and lay out how the shifts repeat from there — each
+ * day in the pattern is a chip that cycles A → B → C → D when
+ * tapped, and days can be added to or removed from the pattern.
+ * The editor leads with a dropdown of the preset rotations
+ * (ROTATION_PRESETS) plus Custom: picking a preset fills the
+ * editor with that rotation; Custom is the manual entry below
+ * (pick a date you know, say which shift is on duty that day,
+ * and lay out how the shifts repeat from there — each day in
+ * the pattern is a chip that cycles A → B → C → D when tapped,
+ * and days can be added to or removed from the pattern).
+ * Adjusting a preset's anchor or pattern by hand makes it
+ * Custom — the dropdown's value is derived from the rotation
+ * itself, so it always shows what the rotation actually is.
+ * `value` is null until a rotation is chosen or set up;
+ * "Clear" removes the rotation again (onChange(null)).
+ */
+function ShiftRotationEditor({
+  value,
+  onChange,
+}: {
+  value: BitShiftRotation | null;
+  onChange: (rotation: BitShiftRotation | null) => void;
+}) {
+  const matched = matchedRotationPreset(value);
+  const selectValue = !value ? "" : matched ? matched.id : "custom";
+  const hasCrews =
+    value?.pattern.some((entry) => entry.includes("/")) ?? false;
+  const picker = (
+    <div>
+      <span className="block pb-1 text-sm font-semibold text-[var(--text)]">
+        Rotation
+      </span>
+      <select
+        aria-label="Rotation — choose a preset, or Custom to enter your own"
+        value={selectValue}
+        onChange={(e) => {
+          const id = e.target.value;
+          if (id === "custom") {
+            // Custom is the manual editor: from a preset (or
+            // from nothing) it starts from the plain four-day
+            // A-B-C-D pattern today; a rotation that is already
+            // custom is left exactly as it is.
+            if (!value || matched) {
+              // Anchored on the app zone's today (the one
+              // app-wide clock), not the device's date.
+              const anchorDate = todayKeyInZone();
+              onChange({
+                anchorDate,
+                pattern: ["A", "B", "C", "D"],
+              });
+            }
+            return;
+          }
+          const preset = ROTATION_PRESETS.find((p) => p.id === id);
+          if (preset) onChange(copyRotation(preset.rotation));
+        }}
+        className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-base text-[var(--text)]"
+      >
+        {!value && (
+          <option value="" disabled>
+            Choose a rotation…
+          </option>
+        )}
+        {ROTATION_PRESETS.map((p) => (
+          <option key={p.id} value={p.id}>
+            {p.label}
+          </option>
+        ))}
+        <option value="custom">
+          Custom — enter your own rotation
+        </option>
+      </select>
+      {hasCrews && (
+        <p className="pt-1">
+          <BitInfoTextButton
+            ariaLabel="About rotation crews"
+            text="Each day in this rotation names the crews working it — day crew / night crew for a 12-hour rotation, morning / afternoon / night crews for an 8-hour one."
+          />
+        </p>
+      )}
+    </div>
+  );
+  if (!value) {
+    return (
+      <div className="flex flex-col gap-2">
+        <p className="text-sm text-[var(--dim)]">
+          No shift rotation entered yet. Pick a standard
+          rotation, or choose Custom to enter your own — with a
+          rotation on file the app can work out which shift is
+          on duty on any date, and the Inventory Checks calendar
+          shows each requisition day in the colour of the shift
+          working it.
+        </p>
+        {picker}
+      </div>
+    );
+  }
+  const cycleShift = (idx: number) => {
+    const current = value.pattern[idx] ?? "A";
+    const next =
+      SHIFT_LETTERS[
+        (SHIFT_LETTERS.indexOf(
+          current as (typeof SHIFT_LETTERS)[number],
+        ) +
+          1) %
+          SHIFT_LETTERS.length
+      ] ?? "A";
+    onChange({
+      ...value,
+      pattern: value.pattern.map((s, i) => (i === idx ? next : s)),
+    });
+  };
+  return (
+    <div className="flex flex-col gap-3">
+      {picker}
+      <SpecificField label="A date you know">
+        <input
+          type="date"
+          aria-label="A date you know the shift for"
+          value={value.anchorDate}
+          onChange={(e) => {
+            if (e.target.value)
+              onChange({ ...value, anchorDate: e.target.value });
+          }}
+          className={SPECIFIC_INPUT_CLASS}
+        />
+      </SpecificField>
+      <div>
+        <span className="block pb-1 text-sm font-semibold text-[var(--text)]">
+          How the shifts repeat from that date
+        </span>
+        <p className="pb-2 text-sm text-[var(--dim)]">
+          Day 1 is the date above. Tap a day to change its shift;
+          the pattern then repeats every {value.pattern.length}{" "}
+          day{value.pattern.length === 1 ? "" : "s"}.
+        </p>
+        <div className="flex flex-wrap gap-1.5">
+          {value.pattern.map((s, idx) => {
+            const colors = shiftColorVars(s);
+            return (
+              <button
+                key={idx}
+                type="button"
+                aria-label={`Day ${idx + 1} of the pattern: Shift ${s}. Tap to change.`}
+                onClick={() => cycleShift(idx)}
+                className="flex min-h-0 flex-col items-center rounded-lg px-2.5 py-1.5"
+                style={{
+                  backgroundColor: colors?.bg,
+                  color: colors?.fg,
+                  border: `1px solid ${colors?.fg ?? "var(--border)"}`,
+                }}
+              >
+                <span style={{ fontSize: 12, fontWeight: 700 }}>
+                  Day {idx + 1}
+                </span>
+                <span className="text-base font-bold">{s}</span>
+              </button>
+            );
+          })}
+        </div>
+        <div className="mt-2 flex flex-wrap gap-2">
+          <button
+            type="button"
+            disabled={value.pattern.length >= 28}
+            onClick={() =>
+              onChange({
+                ...value,
+                pattern: [
+                  ...value.pattern,
+                  SHIFT_LETTERS[value.pattern.length % 4] ?? "A",
+                ],
+              })
+            }
+            className="rounded-full border border-[var(--border)] px-3 py-1.5 text-sm font-bold text-[var(--text)] disabled:opacity-50"
+          >
+            Add a day
+          </button>
+          <button
+            type="button"
+            disabled={value.pattern.length <= 1}
+            onClick={() =>
+              onChange({
+                ...value,
+                pattern: value.pattern.slice(0, -1),
+              })
+            }
+            className="rounded-full border border-[var(--border)] px-3 py-1.5 text-sm font-bold text-[var(--text)] disabled:opacity-50"
+          >
+            Remove a day
+          </button>
+          <button
+            type="button"
+            onClick={() => onChange(null)}
+            className="rounded-full border border-[var(--border)] px-3 py-1.5 text-sm font-bold"
+            style={{ color: "var(--red)" }}
+          >
+            Clear the rotation
+          </button>
+        </div>
+      </div>
+      <p className="text-sm font-semibold">
+        {shiftRotationSummary(value)}
+      </p>
+    </div>
+  );
 }
 
 type BitWasteEntry = BitState["wasteLog"][number];
@@ -354,42 +2615,16 @@ type BitAnalyticsMonth = BitAnalytics["months"][number];
 function daysUntilExpiry(dateKey: string): number {
   const [y = 1970, m = 1, d = 1] = dateKey.split("-").map(Number);
   const target = new Date(y, m - 1, d).getTime();
-  const now = new Date();
-  const today = new Date(
-    now.getFullYear(),
-    now.getMonth(),
-    now.getDate(),
-  ).getTime();
+  // "Today" is the app zone's today (the one app-wide clock).
+  const [ty = 1970, tm = 1, td = 1] = todayKeyInZone().split("-").map(Number);
+  const today = new Date(ty, tm - 1, td).getTime();
   return Math.round((target - today) / 86_400_000);
 }
 
-/** "2026-11-20" -> "Nov 20, 2026". */
+/** "2026-11-20" -> "[20/11/26]" (the app's date setup). */
 function formatExpiryDate(dateKey: string): string {
   const [y = 1970, m = 1, d = 1] = dateKey.split("-").map(Number);
-  return new Date(y, m - 1, d).toLocaleDateString("en-CA", {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-  });
-}
-
-/** Items grouped by category, in first-appearance order. */
-function groupByCategory(
-  items: BitItem[],
-): { category: string; items: BitItem[] }[] {
-  const order: string[] = [];
-  const map = new Map<string, BitItem[]>();
-  for (const it of items) {
-    if (!map.has(it.category)) {
-      map.set(it.category, []);
-      order.push(it.category);
-    }
-    map.get(it.category)?.push(it);
-  }
-  return order.map((category) => ({
-    category,
-    items: map.get(category) ?? [],
-  }));
+  return fmtDateDMY(new Date(y, m - 1, d));
 }
 
 function Chevron({ collapsed }: { collapsed: boolean }) {
@@ -414,89 +2649,6 @@ function Chevron({ collapsed }: { collapsed: boolean }) {
           strokeLinejoin="round"
         />
       </svg>
-    </span>
-  );
-}
-
-/**
- * The ⓘ button of the one header spec (Beta 0.05, audit #9): it
- * sits beside a banner's title count and its popup lists — names
- * only, one per line — what the count counts, so the number
- * always matches the list. HOLD-TO-SHOW, like every ⓘ in the app
- * (see popupHooks): shown while held, gone within 2 seconds of
- * release. Category groups don't carry one — expanding the group
- * already shows its items; this serves banners whose counted set
- * isn't the expanded rows (Requisition history's numbers).
- */
-function BitInfoListButton({
-  names,
-  emptyText,
-  ariaLabel,
-}: {
-  names: string[];
-  emptyText: string;
-  ariaLabel: string;
-}) {
-  const hold = useHoldInfo();
-
-  return (
-    <span
-      data-hold-info-root=""
-      className="relative inline-flex shrink-0 items-center"
-    >
-      {hold.visible && (
-        <span
-          role="tooltip"
-          className="pointer-events-none absolute top-full right-0 z-50 mt-1 rounded-lg border px-2.5 py-1.5 text-left shadow-lg"
-          style={{
-            backgroundColor: "var(--surface)",
-            color: "var(--text)",
-            borderColor: "var(--border)",
-            fontSize: 13,
-            boxShadow: "0 6px 20px rgba(0,0,0,0.22)",
-            opacity: hold.fading ? 0 : 1,
-            transition: "opacity 0.7s ease",
-          }}
-        >
-          {names.length > 0 ? (
-            names.map((name, idx) => (
-              <span
-                key={`${name}-${idx}`}
-                className="block font-semibold whitespace-nowrap"
-              >
-                {name}
-              </span>
-            ))
-          ) : (
-            <span className="block font-semibold whitespace-nowrap">
-              {emptyText}
-            </span>
-          )}
-        </span>
-      )}
-      <button
-        type="button"
-        aria-label={ariaLabel}
-        {...hold.buttonProps}
-        className="hit24 inline-flex shrink-0 items-center justify-center rounded-full leading-none"
-        style={{
-          width: 18,
-          height: 18,
-          // Overrides the global 2rem button minimum in theme.css
-          // so the button stays small and quiet beside the count.
-          // The visible box stays 18×18; the .hit24 overlay
-          // (theme.css, audit #10) grows the tappable area to
-          // 24×24 without changing the layout.
-          minHeight: 18,
-          padding: 0,
-          fontSize: 13,
-          color: "var(--dim)",
-          backgroundColor: "transparent",
-          ...INFO_BUTTON_STYLE,
-        }}
-      >
-        ⓘ
-      </button>
     </span>
   );
 }
@@ -528,13 +2680,210 @@ function TagChips({ tags }: { tags: string[] }) {
   );
 }
 
+// ---- Sneaker template primitives (BIT template-led rebuild,
+// Derek, 2026-11-27) ------------------------------------------------
+// The Bakar "Sneaker Inventory & Profit Tracking" dashboard
+// format the whole BIT side is now composed in: borderless dark
+// cards with a large radius, a tinted icon chip leading every
+// stat card / row (the template's Statistics cards and Menu rows
+// each carry one — teal, blue, orange, purple, gold tints), big
+// numerals with the label under them, and item cards led by a
+// tinted category chip. Derek's information, headers, wording
+// and controls pour into these shapes unchanged — only the
+// composition follows the template.
+
+type BitTint = "teal" | "blue" | "orange" | "purple" | "gold" | "rose";
+const BIT_TINTS: Record<BitTint, { bg: string; fg: string }> = {
+  teal: { bg: "rgba(46, 196, 166, 0.15)", fg: "#2ec4a6" },
+  blue: { bg: "rgba(79, 143, 247, 0.16)", fg: "#7db1ff" },
+  orange: { bg: "rgba(245, 138, 92, 0.15)", fg: "#f59a76" },
+  purple: { bg: "rgba(160, 107, 255, 0.16)", fg: "#c4a1ff" },
+  gold: { bg: "rgba(227, 179, 65, 0.15)", fg: "#eec95e" },
+  rose: { bg: "rgba(224, 96, 122, 0.15)", fg: "#f0839d" },
+};
+
+type BitGlyphKind =
+  | "boxes"
+  | "cart"
+  | "alert"
+  | "clipboard"
+  | "doc"
+  | "chart"
+  | "banknote"
+  | "percent"
+  | "receipt"
+  | "trash"
+  | "building"
+  | "list";
+
+/** One line glyph in the template's icon language (the same
+    stroke treatment as the BIT tab icons), drawn in the current
+    colour so a tint chip colours it. */
+function BitGlyph({ kind, size = 22 }: { kind: BitGlyphKind; size?: number }) {
+  const common = {
+    width: size,
+    height: size,
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: 1.8,
+    strokeLinecap: "round" as const,
+    strokeLinejoin: "round" as const,
+    "aria-hidden": true,
+  };
+  switch (kind) {
+    case "boxes":
+      return (
+        <svg {...common}>
+          <rect x="5" y="3.6" width="5.6" height="5.4" rx="0.7" />
+          <rect x="13.4" y="3.6" width="5.6" height="5.4" rx="0.7" />
+          <path d="M3.8 10.2h16.4" />
+          <rect x="5" y="12.6" width="5.6" height="5.4" rx="0.7" />
+          <rect x="13.4" y="12.6" width="5.6" height="5.4" rx="0.7" />
+          <path d="M3.8 19.2h16.4" />
+        </svg>
+      );
+    case "cart":
+      return (
+        <svg {...common}>
+          <path d="M3 4h2.2l2.3 11.4a1.6 1.6 0 0 0 1.6 1.3h7.7a1.6 1.6 0 0 0 1.6-1.3L20 8H6" />
+          <circle cx="9.8" cy="20" r="1.2" />
+          <circle cx="17.2" cy="20" r="1.2" />
+        </svg>
+      );
+    case "alert":
+      return (
+        <svg {...common}>
+          <path d="M12 4.2L21 19.5H3z" />
+          <path d="M12 10v4.2" />
+          <path d="M12 17.2v0.1" />
+        </svg>
+      );
+    case "clipboard":
+      return (
+        <svg {...common}>
+          <rect x="6.5" y="4.5" width="11" height="16" rx="2" />
+          <rect x="9.7" y="2.4" width="4.6" height="3.9" rx="1.2" />
+          <path d="M9.4 13.4l2 2 3.4-4" />
+        </svg>
+      );
+    case "doc":
+      return (
+        <svg {...common}>
+          <path d="M7 3.8h7l4 4v12.4H7z" />
+          <path d="M14 3.8v4h4" />
+          <path d="M9.6 12.4h4.8M9.6 15.7h4.8" />
+        </svg>
+      );
+    case "chart":
+      return (
+        <svg {...common}>
+          <path d="M4 4v15.5h16" />
+          <path d="M8.5 15.5v-4M12.8 15.5V8M17 15.5v-6" />
+        </svg>
+      );
+    case "banknote":
+      return (
+        <svg {...common}>
+          <rect x="3" y="7" width="18" height="10.5" rx="2" />
+          <circle cx="12" cy="12.2" r="2.6" />
+          <path d="M6.2 10.2v0.1M17.8 14.2v0.1" />
+        </svg>
+      );
+    case "percent":
+      return (
+        <svg {...common}>
+          <path d="M18 6L6 18" />
+          <circle cx="7.2" cy="7.2" r="2.4" />
+          <circle cx="16.8" cy="16.8" r="2.4" />
+        </svg>
+      );
+    case "receipt":
+      return (
+        <svg {...common}>
+          <path d="M6 3.5h12V21l-2-1.3L14 21l-2-1.3L10 21l-2-1.3L6 21z" />
+          <path d="M9.2 8.5h5.6M9.2 12h5.6" />
+        </svg>
+      );
+    case "trash":
+      return (
+        <svg {...common}>
+          <path d="M4 7h16M9.5 7V4.8h5V7M6.5 7l.9 13h9.2l.9-13" />
+          <path d="M10.2 11v5M13.8 11v5" />
+        </svg>
+      );
+    case "building":
+      return (
+        <svg {...common}>
+          <path d="M4.5 20.5v-12L12 3.8l7.5 4.7v12" />
+          <path d="M2.8 20.5h18.4" />
+          <path d="M10 20.5v-5.5h4v5.5" />
+        </svg>
+      );
+    case "list":
+      return (
+        <svg {...common}>
+          <path d="M9.5 6h10M9.5 12h10M9.5 18h10" />
+          <path d="M4.8 6v0.1M4.8 12v0.1M4.8 18v0.1" />
+        </svg>
+      );
+  }
+}
+
+/** The template's tinted icon chip: a rounded square (stat
+    cards, item rows) or circle (menu rows) washed in its hue,
+    the glyph in the full-strength hue. */
+function BitIconChip({
+  tint,
+  kind,
+  round = false,
+  size = 40,
+}: {
+  tint: BitTint;
+  kind: BitGlyphKind;
+  round?: boolean;
+  size?: number;
+}) {
+  const t = BIT_TINTS[tint];
+  return (
+    <span
+      aria-hidden="true"
+      className={`flex shrink-0 items-center justify-center ${
+        round ? "rounded-full" : "rounded-2xl"
+      }`}
+      style={{
+        width: size,
+        height: size,
+        backgroundColor: t.bg,
+        color: t.fg,
+      }}
+    >
+      <BitGlyph kind={kind} size={Math.round(size * 0.56)} />
+    </span>
+  );
+}
+
+/** The leading chip on a template item card: the item's
+    category colour washed as a tint, the category's initial in
+    the full colour — the slot the template's product thumbnail
+    fills on its Inventory screen. */
+function BitCatChip({ color, name }: { color: string; name: string }) {
+  return (
+    <span
+      aria-hidden="true"
+      className="flex h-11 w-11 shrink-0 items-center justify-center self-start rounded-2xl text-base font-extrabold"
+      style={{
+        backgroundColor: `color-mix(in srgb, ${color} 18%, transparent)`,
+        color,
+      }}
+    >
+      {(name.trim()[0] ?? "•").toUpperCase()}
+    </span>
+  );
+}
+
 function roundDate(iso: string): string {
-  return new Date(iso).toLocaleString("en-CA", {
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  });
+  return fmtDateTimeDMY(iso);
 }
 
 /** Whole local calendar days from a date's day to today. */
@@ -545,7 +2894,7 @@ function daysAgoFrom(d: Date): number {
 }
 
 /** The counted-last stamp (audit #16), in plain words with the
-    date and its relative age: "Last counted: Sat Nov 15 · today",
+    date and its relative age: "Last counted: [15/11/26] · today",
     "· yesterday", "· 3 days ago" — or "Not counted yet" when
     there is no finished count to point at. */
 function lastCountedLabel(iso: string | null): string {
@@ -555,48 +2904,7 @@ function lastCountedLabel(iso: string | null): string {
   const days = daysAgoFrom(d);
   const rel =
     days <= 0 ? "today" : days === 1 ? "yesterday" : `${days} days ago`;
-  const date = d.toLocaleDateString("en-CA", {
-    weekday: "short",
-    month: "short",
-    day: "numeric",
-  });
-  return `Last counted: ${date} · ${rel}`;
-}
-
-/** A long-form date ("November 15, 2026") for the requisition
-    state lines; "" when the stamp is missing or invalid. */
-function longDateOrEmpty(iso: string | null): string {
-  if (!iso) return "";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  return d.toLocaleDateString("en-CA", {
-    year: "numeric",
-    month: "long",
-    day: "numeric",
-  });
-}
-
-/** A requisition's state, shown plainly (audit #15): Prepared by
-    (name, date) → Approved by (name, date) → Sent (date). Parts
-    never recorded are skipped — a requisition sent before the
-    approver step existed only knows its sent date. */
-function RequisitionStateLine({ req }: { req: BitRequisition }) {
-  const parts: string[] = [];
-  if (req.preparedBy) {
-    const d = longDateOrEmpty(req.preparedAt);
-    parts.push(`Prepared by ${req.preparedBy}${d ? ` · ${d}` : ""}`);
-  }
-  if (req.approvedBy) {
-    const d = longDateOrEmpty(req.approvedAt);
-    parts.push(`Approved by ${req.approvedBy}${d ? ` · ${d}` : ""}`);
-  }
-  const sent = longDateOrEmpty(req.sentAt);
-  parts.push(sent ? `Sent ${sent}` : "Sent");
-  return (
-    <p className="text-xs font-semibold text-[var(--dim)]">
-      {parts.join(" → ")}
-    </p>
-  );
+  return `Last counted: ${fmtDateDMY(d)} · ${rel}`;
 }
 
 /**
@@ -653,10 +2961,15 @@ interface ManifestImportProps {
   /**
    * Called when the user confirms the review. Returns the summary
    * line to show (e.g. "Imported 3 new items · updated 2 counts").
+   * `file` carries the uploaded manifest file itself (name + exact
+   * text) when the lines came from a file upload, so the caller
+   * can save it as a new file in the app's file storage (Beta
+   * 0.16); null for photo scans (the photo is saved at upload).
    */
   onConfirm: (
     rows: ManifestLine[],
     scanId: number | null,
+    file: { name: string; text: string } | null,
   ) => Promise<string>;
   onDismissScan: (scan: BitScan) => void;
 }
@@ -675,6 +2988,14 @@ function ManifestImport({
   const [summary, setSummary] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [fileName, setFileName] = useState<string | null>(null);
+  // The uploaded manifest file (name + exact text) behind the
+  // lines currently in review, when they came from a file upload
+  // (Beta 0.16): confirming hands it to onConfirm so it can be
+  // saved as a new file in the app's file storage.
+  const [uploadedFile, setUploadedFile] = useState<{
+    name: string;
+    text: string;
+  } | null>(null);
   const [photoPreview, setPhotoPreview] = useState<string | null>(null);
   const [photoNote, setPhotoNote] = useState<string | null>(null);
   const keyRef = useRef(1);
@@ -715,12 +3036,13 @@ function ManifestImport({
           supplier: r.supplier.trim(),
         }))
         .filter((r) => r.name.length > 0);
-      return await onConfirm(clean, activeScanId);
+      return await onConfirm(clean, activeScanId, uploadedFile);
     },
     onSuccess: (line) => {
       setSummary(line);
       setRows(null);
       setActiveScanId(null);
+      setUploadedFile(null);
       setError(null);
     },
     onError: () => setError("The import didn't go through. Try again."),
@@ -747,6 +3069,9 @@ function ManifestImport({
       }
       setRows(parsed.map((r) => ({ ...r, key: keyRef.current++ })));
       setActiveScanId(null);
+      // The uploaded file itself, kept so confirming the import
+      // can save it as a new file in the app's file storage.
+      setUploadedFile({ name: file.name, text });
     } catch {
       setError("That file couldn't be read. Try again.");
     }
@@ -767,17 +3092,18 @@ function ManifestImport({
     <div className="mt-2">
       <div className="grid gap-2 sm:grid-cols-2">
         <div
-          className="rounded-xl border p-3"
+          className="rounded-3xl border p-4"
           style={{
             borderColor: "var(--border)",
             backgroundColor: "var(--surface)",
           }}
         >
-          <p className="text-sm font-bold">Upload a file</p>
-          <p className="mt-1 text-xs text-[var(--dim)]">
-            CSV, TSV or plain-text list. A header row with name, category,
-            count, unit, par or supplier is picked up automatically; a
-            plain list of names, one per line, works too.
+          <p className="flex items-center gap-1.5 text-sm font-bold">
+            Upload a file
+            <BitInfoTextButton
+              ariaLabel="About uploading a manifest file"
+              text="CSV, TSV or plain-text list. A header row with name, category, count, unit, par or supplier is picked up automatically; a plain list of names, one per line, works too."
+            />
           </p>
           <label
             className="mt-2 inline-flex cursor-pointer items-center rounded-full px-3 py-1.5 text-sm font-bold"
@@ -804,16 +3130,18 @@ function ManifestImport({
           )}
         </div>
         <div
-          className="rounded-xl border p-3"
+          className="rounded-3xl border p-4"
           style={{
             borderColor: "var(--border)",
             backgroundColor: "var(--surface)",
           }}
         >
-          <p className="text-sm font-bold">Upload a photo</p>
-          <p className="mt-1 text-xs text-[var(--dim)]">
-            A photo of a printed or handwritten manifest, a supplier
-            sheet, or a shelf list — from your camera or photo library.
+          <p className="flex items-center gap-1.5 text-sm font-bold">
+            Upload a photo
+            <BitInfoTextButton
+              ariaLabel="About uploading a manifest photo"
+              text="A photo of a printed or handwritten manifest, a supplier sheet, or a shelf list — from your camera or photo library."
+            />
           </p>
           <label
             className="mt-2 inline-flex cursor-pointer items-center rounded-full px-3 py-1.5 text-sm font-bold"
@@ -865,7 +3193,7 @@ function ManifestImport({
       {proposedScans.map((scan) => (
         <div
           key={scan.id}
-          className="mt-2 flex flex-wrap items-center gap-2 rounded-xl border p-3"
+          className="mt-2 flex flex-wrap items-center gap-2 rounded-3xl border p-4"
           style={{
             borderColor: "var(--border)",
             backgroundColor: "var(--surface-alt)",
@@ -888,6 +3216,7 @@ function ManifestImport({
                 scan.lines.map((l) => ({ ...l, key: keyRef.current++ })),
               );
               setActiveScanId(scan.id);
+              setUploadedFile(null);
               setSummary(null);
               setError(null);
             }}
@@ -911,7 +3240,7 @@ function ManifestImport({
       )}
       {summary && (
         <p
-          className="mt-2 rounded-xl px-3 py-2 text-sm font-semibold"
+          className="mt-2 rounded-3xl px-3 py-2 text-sm font-semibold"
           style={{
             backgroundColor: "var(--ok-bg)",
             color: "var(--ok-text)",
@@ -923,11 +3252,13 @@ function ManifestImport({
 
       {rows && (
         <div className="mt-3">
-          <h4 className="text-base font-bold">Review before importing</h4>
-          <p className="text-xs text-[var(--dim)]">
-            Edit any line, remove lines you don't want, or add a row.
-            Nothing is saved until you confirm.
-          </p>
+          <h4 className="flex items-center gap-1.5 text-base font-bold">
+            Review before importing
+            <BitInfoTextButton
+              ariaLabel="About reviewing the import"
+              text="Edit any line, remove lines you don't want, or add a row. Nothing is saved until you confirm."
+            />
+          </h4>
           <datalist id="bit-manifest-cats">
             {categories.map((c) => (
               <option key={c} value={c} />
@@ -951,6 +3282,7 @@ function ManifestImport({
                     <label className="col-span-2 flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
                       Item name
                       <input
+                        {...FIELDS.importBitManifest.lines.name}
                         value={r.name}
                         aria-label="Manifest item name"
                         onChange={(e) =>
@@ -967,6 +3299,7 @@ function ManifestImport({
                     <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
                       Category
                       <input
+                        {...FIELDS.importBitManifest.lines.cat}
                         value={r.cat}
                         aria-label="Manifest item category"
                         onChange={(e) =>
@@ -985,8 +3318,8 @@ function ManifestImport({
                     <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
                       Count
                       <input
+                        {...FIELDS.importBitManifest.lines.count}
                         type="number"
-                        min={0}
                         step={1}
                         value={r.count}
                         aria-label="Manifest item count"
@@ -1005,6 +3338,7 @@ function ManifestImport({
                     <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
                       Unit
                       <input
+                        {...FIELDS.importBitManifest.lines.unit}
                         value={r.unit}
                         aria-label="Manifest item unit"
                         onChange={(e) =>
@@ -1021,8 +3355,8 @@ function ManifestImport({
                     <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
                       Par (optional)
                       <input
+                        {...FIELDS.importBitManifest.lines.par}
                         type="number"
-                        min={0}
                         step={1}
                         value={r.par ?? ""}
                         aria-label="Manifest item par"
@@ -1044,6 +3378,7 @@ function ManifestImport({
                     <label className="col-span-2 flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
                       Supplier
                       <input
+                        {...FIELDS.importBitManifest.lines.supplier}
                         value={r.supplier}
                         aria-label="Manifest item supplier"
                         onChange={(e) =>
@@ -1199,19 +3534,19 @@ const wizChipOff = {
 function BitSetupPreview({ rows }: { rows: [string, string][] }) {
   return (
     <div
-      className="mt-6 rounded-xl border px-3 py-2"
+      className="mt-6 rounded-3xl border px-3.5 py-3"
       style={{
         borderColor: "var(--border)",
         backgroundColor: "var(--surface-alt)",
-        fontSize: "11.5px",
-        lineHeight: "16px",
+        fontSize: "13px",
+        lineHeight: "19px",
       }}
       aria-label="Your setup so far"
     >
-      <p className="font-bold" style={{ fontSize: "11.5px" }}>
+      <p className="font-bold" style={{ fontSize: "13px" }}>
         Your setup so far — fills in as you answer
       </p>
-      <table className="mt-1 w-full" style={{ fontSize: "11.5px" }}>
+      <table className="mt-1 w-full" style={{ fontSize: "13px" }}>
         <tbody>
           {rows.map(([label, value]) => (
             <tr key={label}>
@@ -1272,7 +3607,7 @@ function BitSetupWizard({
   );
   // Categories are the ONLY organizing concept: the chosen
   // categories are the ones the user actually picks here (plus any
-  // added later with Add Category) — nothing is pre-picked, so a
+  // added later with Add section) — nothing is pre-picked, so a
   // completed setup stores exactly the picked set. A business
   // already set up keeps its existing groups as its categories —
   // the server presents them that way.
@@ -1283,25 +3618,50 @@ function BitSetupWizard({
   // Team-size step (Alpha 0.90): one of the eight bands, or a
   // custom entry typed through Other (stored exactly like a band).
   const [teamSize, setTeamSize] = useState("");
-  // Whether this business orders by requisition (asked on the
-  // Review step): true gives it the Requisition tab with the
-  // preparer / approver flow instead of the Order Email tab.
-  const [usesRequisition, setUsesRequisition] = useState(false);
+  // Shift-rotation step (Derek, 2026-11-19): the anchor date and
+  // repeating shift pattern, or null when the step is skipped —
+  // the business then simply has no rotation on file (it can be
+  // added later in the business's Settings Specifics).
+  const [rotation, setRotation] = useState<BitShiftRotation | null>(
+    null,
+  );
   const [teamOtherOpen, setTeamOtherOpen] = useState(false);
   const [teamOtherDraft, setTeamOtherDraft] = useState("");
+  const [teamOtherError, setTeamOtherError] = useState<string | null>(null);
   // Business-type Other entry (Alpha 0.90): a type typed through
   // the Other… button behaves exactly like a preset — it selects
   // the "Other" type with the typed text as its custom type, takes
   // a ✓ chip, and shows in the preview box and on Review.
   const [typeOtherOpen, setTypeOtherOpen] = useState(false);
   const [typeOtherDraft, setTypeOtherDraft] = useState("");
+  const [typeOtherError, setTypeOtherError] = useState<string | null>(null);
   const [typeCustomApplied, setTypeCustomApplied] = useState(false);
   const [wizLines, setWizLines] = useState<ManifestLine[]>([]);
+  // The manifest file uploaded during setup (Beta 0.16), saved
+  // as a new file in the app's file storage for the new business
+  // when setup finishes.
+  const [wizFile, setWizFile] = useState<{
+    name: string;
+    text: string;
+  } | null>(null);
   const [scanConfirm, setScanConfirm] = useState<{
     scanId: number;
     rows: ManifestLine[];
   } | null>(null);
   const [finishError, setFinishError] = useState<string | null>(null);
+  // Cloud step (Beta 0.18): "Do you want to connect a Cloud?" —
+  // the yes/no, the searchable provider picker + credential form
+  // (shared with the settings drawer's Connect Cloud panel), the
+  // id of the business Finish created (so a failed cloud connect
+  // can be retried, or skipped, without creating a second
+  // business), and the connect failure to show on Review.
+  const [cloudWanted, setCloudWanted] = useState<boolean | null>(
+    null,
+  );
+  const [cloudForm, setCloudForm] =
+    useState<CloudFormState>(emptyCloudForm);
+  const [createdId, setCreatedId] = useState<number | null>(null);
+  const [cloudError, setCloudError] = useState<string | null>(null);
 
   const pack = PACKS_TYPED[bizType] ?? PACKS_TYPED["Other"];
   if (!pack) return null;
@@ -1345,7 +3705,11 @@ function BitSetupWizard({
 
   function applyTypeOther() {
     const v = typeOtherDraft.trim();
-    if (!v) return;
+    if (!v) {
+      setTypeOtherError("Type a business type first — or tap Cancel.");
+      return;
+    }
+    setTypeOtherError(null);
     pickType("Other");
     setCustomType(v);
     setTypeCustomApplied(true);
@@ -1355,7 +3719,11 @@ function BitSetupWizard({
 
   function applyTeamOther() {
     const v = teamOtherDraft.trim();
-    if (!v) return;
+    if (!v) {
+      setTeamOtherError("Type a team size first — or tap Cancel.");
+      return;
+    }
+    setTeamOtherError(null);
     setTeamSize(v);
     setTeamOtherDraft("");
     setTeamOtherOpen(false);
@@ -1367,8 +3735,41 @@ function BitSetupWizard({
     );
   }
 
+  /** Connects the Cloud step's picked cloud to a business setup
+      just created; returns the failure message, or null when it
+      connected (or when no complete cloud form was filled in —
+      that choice is simply left for the Inventory tab). */
+  async function connectWizardCloud(
+    businessId: number,
+  ): Promise<string | null> {
+    if (
+      !cloudWanted ||
+      !cloudForm.provider ||
+      cloudFormMissing(cloudForm)
+    ) {
+      return null;
+    }
+    try {
+      const res = await api.connectBitCloud(
+        cloudConnectArgs(businessId, cloudForm),
+      );
+      return res.ok
+        ? null
+        : (res.error ?? "The cloud couldn't be connected.");
+    } catch {
+      return "The cloud couldn't be connected. Try again, or finish without it and connect later from the Inventory tab.";
+    }
+  }
+
   const finish = useMutation({
     mutationFn: async () => {
+      // A retry after a cloud-connect failure reuses the business
+      // the first attempt created — setup itself never runs
+      // twice, so no duplicate business can appear.
+      if (createdId != null) {
+        const cloudFailure = await connectWizardCloud(createdId);
+        return { businessId: createdId, cloudFailure };
+      }
       // Only the categories the user actually picked are included:
       // starter-pack items belonging to any other category are not
       // seeded at all, so the business ends up with exactly the
@@ -1386,6 +3787,9 @@ function BitSetupWizard({
           supplier: t[7] ? t[7] : null,
           sku: t[8] ? t[8] : null,
           tags: [...t[9]],
+          // Starter-pack items are picked by the user, so they
+          // start on the new business's active list (Beta 0.16).
+          onList: true,
         }));
       const byName = new Map(
         seedItems.map((it) => [it.name.toLowerCase(), it]),
@@ -1418,6 +3822,13 @@ function BitSetupWizard({
             supplier: line.supplier.trim() || null,
             sku: null,
             tags: [],
+            // A line that exists only on the uploaded manifest
+            // joins the new business's MANIFEST (Beta 0.16), not
+            // its list — it becomes list stock when picked from
+            // a search. (A line matching a starter-pack item
+            // above just sets that picked item's count, and the
+            // item stays on the list.)
+            onList: false,
           });
         }
       }
@@ -1431,7 +3842,7 @@ function BitSetupWizard({
           bizType === "Other" ? customType.trim() || null : null,
         name: name.trim() || pack.defaultName,
         teamSize: teamSize.trim() ? teamSize.trim() : null,
-        usesRequisition,
+        shiftRotation: rotation,
         // The business's categories are exactly the ones picked.
         categories: groups,
         // Freezer checks are only for food & beverage businesses.
@@ -1450,11 +3861,35 @@ function BitSetupWizard({
           scanId: scanConfirm.scanId,
         });
       }
-      return setup.businessId;
+      if (wizFile) {
+        // The manifest file uploaded during setup is saved as a
+        // new file in the app's file storage (Beta 0.16), under
+        // the business just created.
+        await api.saveBitManifestFile({
+          businessId: setup.businessId,
+          name: wizFile.name,
+          text: wizFile.text,
+          itemCount: wizLines.length,
+        });
+      }
+      // Cloud step (Beta 0.18): the business exists now, so the
+      // picked cloud can connect. A failure never undoes the
+      // setup — it is reported on Review, where the user can
+      // retry the connection or finish without it.
+      setCreatedId(setup.businessId);
+      const cloudFailure = await connectWizardCloud(
+        setup.businessId,
+      );
+      return { businessId: setup.businessId, cloudFailure };
     },
-    onSuccess: (newBusinessId) => {
+    onSuccess: (result) => {
       void queryClient.invalidateQueries({ queryKey: ["bit"] });
-      onDone(newBusinessId);
+      if (result.cloudFailure) {
+        setCloudError(result.cloudFailure);
+        return;
+      }
+      setCloudError(null);
+      onDone(result.businessId);
     },
     onError: () =>
       setFinishError("Setup didn't save. Please try again."),
@@ -1464,8 +3899,10 @@ function BitSetupWizard({
     "What kind of business is this for?",
     "What's the business called?",
     "How many people are on your team?",
+    "How does the shift rotation work?",
     "Which categories do you want?",
     "Already have an inventory list?",
+    "Do you want to connect a Cloud?",
     "Review your setup",
   ][step - 1];
 
@@ -1477,7 +3914,7 @@ function BitSetupWizard({
   return (
     <section aria-label="Business setup" className="pt-2 pb-12">
       <p className="text-xs font-bold tracking-wide text-[var(--dim)]">
-        BUSINESS SETUP · STEP {step} OF 6
+        BUSINESS SETUP · STEP {step} OF 8
       </p>
       <h2 className="mt-1 text-2xl font-bold">{stepTitle}</h2>
 
@@ -1538,6 +3975,7 @@ function BitSetupWizard({
           {typeOtherOpen && (
             <div className="mt-3 flex flex-wrap gap-2">
               <input
+                {...FIELDS.completeBitSetup.customType}
                 value={typeOtherDraft}
                 onChange={(e) => setTypeOtherDraft(e.target.value)}
                 onKeyDown={(e) => {
@@ -1573,16 +4011,23 @@ function BitSetupWizard({
                 onClick={() => {
                   setTypeOtherOpen(false);
                   setTypeOtherDraft("");
+                  setTypeOtherError(null);
                 }}
               >
                 Cancel
               </button>
             </div>
           )}
+          {typeOtherOpen && typeOtherError && (
+            <p className="mt-2 text-sm text-[var(--out-text)]">
+              {typeOtherError}
+            </p>
+          )}
           {bizType === "Other" && (
             <label className="mt-3 flex flex-col gap-1 text-sm font-semibold text-[var(--dim)]">
               What kind of business is it?
               <input
+                {...FIELDS.completeBitSetup.customType}
                 value={customType}
                 onChange={(e) => setCustomType(e.target.value)}
                 placeholder="e.g. Pet grooming salon"
@@ -1595,11 +4040,11 @@ function BitSetupWizard({
               />
             </label>
           )}
-          <p className="mt-3 text-sm text-[var(--dim)]">
-            Choosing a type populates the app with a starter pack
-            tailored to that business — its categories, items, pars,
-            units and suppliers. You can change everything
-            afterwards.
+          <p className="mt-3">
+            <BitInfoTextButton
+              ariaLabel="About choosing a business type"
+              text="Choosing a type populates the app with a starter pack tailored to that business — its categories, items, pars, units and suppliers. You can change everything afterwards."
+            />
           </p>
         </div>
       )}
@@ -1609,6 +4054,7 @@ function BitSetupWizard({
           <label className="flex flex-col gap-1 text-sm font-semibold text-[var(--dim)]">
             Business name
             <input
+              {...FIELDS.completeBitSetup.name}
               value={name}
               aria-label="Business name"
               onChange={(e) => setName(e.target.value)}
@@ -1620,17 +4066,22 @@ function BitSetupWizard({
               autoComplete="off"
             />
           </label>
-          <p className="mt-2 text-sm text-[var(--dim)]">
-            This name appears in the app header and on the order email.
+          <p className="mt-2">
+            <BitInfoTextButton
+              ariaLabel="About the business name"
+              text="This name appears in the app header and on the order email."
+            />
           </p>
         </div>
       )}
 
       {step === 3 && (
         <div className="mt-4">
-          <p className="text-sm text-[var(--dim)]">
-            Everyone who counts, receives or orders stock — team size
-            shapes how rounds and requisitions are set up.
+          <p>
+            <BitInfoTextButton
+              ariaLabel="About team size"
+              text="Everyone who counts, receives or orders stock — team size shapes how rounds and requisitions are set up."
+            />
           </p>
           <div className="mt-3 flex flex-wrap gap-2">
             {TEAM_SIZE_BANDS.map((band) => {
@@ -1672,6 +4123,7 @@ function BitSetupWizard({
           {teamOtherOpen && (
             <div className="mt-3 flex flex-wrap gap-2">
               <input
+                {...FIELDS.completeBitSetup.teamSize}
                 value={teamOtherDraft}
                 onChange={(e) => setTeamOtherDraft(e.target.value)}
                 onKeyDown={(e) => {
@@ -1707,21 +4159,40 @@ function BitSetupWizard({
                 onClick={() => {
                   setTeamOtherOpen(false);
                   setTeamOtherDraft("");
+                  setTeamOtherError(null);
                 }}
               >
                 Cancel
               </button>
             </div>
           )}
+          {teamOtherOpen && teamOtherError && (
+            <p className="mt-2 text-sm text-[var(--out-text)]">
+              {teamOtherError}
+            </p>
+          )}
         </div>
       )}
 
       {step === 4 && (
         <div className="mt-4">
-          <p className="text-sm text-[var(--dim)]">
-            Select all that apply — only the categories you pick are
-            added to the business, and only items in those categories
-            are included. Nothing is pre-picked.
+          <p className="pb-3">
+            <BitInfoTextButton
+              ariaLabel="About the shift rotation step"
+              text="Optional — if your team works in shifts or platoons, enter the rotation once here and the app can work out which shift is on duty on any date. Skip it if your team doesn't work shifts; it can be added later in Settings."
+            />
+          </p>
+          <ShiftRotationEditor value={rotation} onChange={setRotation} />
+        </div>
+      )}
+
+      {step === 5 && (
+        <div className="mt-4">
+          <p>
+            <BitInfoTextButton
+              ariaLabel="About choosing categories"
+              text="Select all that apply — only the categories you pick are added to the business, and only items in those categories are included. Nothing is pre-picked."
+            />
           </p>
           <div className="mt-3 flex flex-wrap gap-2">
             {groupOptions.map((g) => {
@@ -1772,6 +4243,7 @@ function BitSetupWizard({
           </div>
           <div className="mt-3 flex gap-2">
             <input
+              {...FIELDS.completeBitSetup.categories}
               value={customGroup}
               onChange={(e) => setCustomGroup(e.target.value)}
               placeholder="Add your own category…"
@@ -1802,13 +4274,13 @@ function BitSetupWizard({
         </div>
       )}
 
-      {step === 5 && (
+      {step === 6 && (
         <div className="mt-4">
-          <p className="text-sm text-[var(--dim)]">
-            Optional — import a manifest you already have and its items
-            fold into the setup: lines matching a starter-pack item set
-            that item's count, and new lines are added. Or skip this
-            step and import any time from the Inventory tab.
+          <p>
+            <BitInfoTextButton
+              ariaLabel="About importing a manifest in setup"
+              text="Optional — import a manifest you already have: the file is saved, lines matching a starter-pack item set that item's count, and the other lines join the business's searchable manifest — they join the list when you pick them from a search, instead of filling every category now. Or skip this step and import any time from the Inventory tab."
+            />
           </p>
           <ManifestImport
             businessId={businessId ?? business?.id ?? null}
@@ -1816,7 +4288,7 @@ function BitSetupWizard({
             categories={groups}
             scans={scans}
             onDismissScan={onDismissScan}
-            onConfirm={async (rows, scanId) => {
+            onConfirm={async (rows, scanId, file) => {
               setWizLines((prev) => {
                 const byName = new Map(
                   prev.map((l) => [l.name.toLowerCase(), l]),
@@ -1825,6 +4297,7 @@ function BitSetupWizard({
                 return [...byName.values()];
               });
               if (scanId != null) setScanConfirm({ scanId, rows });
+              if (file) setWizFile(file);
               return `${rows.length} manifest line${rows.length === 1 ? "" : "s"} added to this setup — they'll be included when you finish.`;
             }}
           />
@@ -1837,7 +4310,55 @@ function BitSetupWizard({
         </div>
       )}
 
-      {step === 6 && (
+      {step === 7 && (
+        <div className="mt-4">
+          <p>
+            <BitInfoTextButton
+              ariaLabel="About connecting a cloud account in setup"
+              text="Optional — connect a cloud account and every manifest you save in the app is also backed up there as a new file. Each business connects its own cloud with its own credentials; nothing is shared. Skip it and you can still connect any time later — the “Connect Cloud” entry in Settings (the gear at the top of the business side) opens the same choices."
+            />
+          </p>
+          <div className="mt-3 flex flex-wrap gap-2">
+            <button
+              type="button"
+              aria-pressed={cloudWanted === true}
+              className={wizChipBase}
+              style={cloudWanted === true ? wizChipOn : wizChipOff}
+              onClick={() => setCloudWanted(true)}
+            >
+              {cloudWanted === true
+                ? "✓ Yes, connect a cloud"
+                : "Yes, connect a cloud"}
+            </button>
+            <button
+              type="button"
+              aria-pressed={cloudWanted === false}
+              className={wizChipBase}
+              style={cloudWanted === false ? wizChipOn : wizChipOff}
+              onClick={() => setCloudWanted(false)}
+            >
+              {cloudWanted === false ? "✓ Not now" : "Not now"}
+            </button>
+          </div>
+          {cloudWanted && (
+            <div className="mt-4">
+              <CloudProviderFields
+                form={cloudForm}
+                onChange={setCloudForm}
+              />
+              {cloudForm.provider &&
+                !cloudFormMissing(cloudForm) && (
+                  <p className="mt-2 text-sm font-semibold">
+                    {cloudProviderName(cloudForm.provider)} will be
+                    connected when you finish setup.
+                  </p>
+                )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {step === 8 && (
         <div className="mt-4 flex flex-col gap-2">
           {[
             [
@@ -1848,6 +4369,12 @@ function BitSetupWizard({
             ],
             ["Business name", name.trim() || pack.defaultName],
             ["Team size", teamSize.trim() || "Not specified"],
+            [
+              "Shift rotation",
+              rotation
+                ? shiftRotationSummary(rotation)
+                : "Not entered",
+            ],
             [
               "Categories",
               groups.length > 0 ? groups.join(", ") : "None picked",
@@ -1873,15 +4400,17 @@ function BitSetupWizard({
                 ]
               : []),
             [
-              "Orders by requisition",
-              usesRequisition
-                ? "Yes — the Requisition tab with preparer / approver sign-off"
-                : "No — the Order Email tab",
+              "Cloud backup",
+              cloudWanted && cloudForm.provider
+                ? cloudFormMissing(cloudForm)
+                  ? `${cloudProviderName(cloudForm.provider)} picked, but the connection details weren't completed — nothing connects yet. You can connect any time from Settings (the gear at the top) under Connect Cloud.`
+                  : `${cloudProviderName(cloudForm.provider)} — connects when you finish`
+                : "No cloud — you can connect any time from Settings (the gear at the top) under Connect Cloud",
             ],
           ].map(([label, value]) => (
             <div
               key={label}
-              className="rounded-xl border px-3 py-2"
+              className="rounded-3xl border px-3.5 py-3"
               style={{
                 borderColor: "var(--border)",
                 backgroundColor: "var(--surface)",
@@ -1893,31 +4422,11 @@ function BitSetupWizard({
               <p className="text-base font-semibold">{value}</p>
             </div>
           ))}
-          <label
-            className="flex items-start gap-2 rounded-xl border px-3 py-2 text-sm font-semibold"
-            style={{
-              borderColor: "var(--border)",
-              backgroundColor: "var(--surface)",
-            }}
-          >
-            <input
-              type="checkbox"
-              checked={usesRequisition}
-              onChange={(e) => setUsesRequisition(e.target.checked)}
-              className="mt-0.5"
-              aria-label="Order by requisition"
-            />
-            <span>
-              Order by requisition — this business orders stock on a
-              requisition form, signed by a preparer and approved by
-              a different approver, instead of the Order Email tab.
-            </span>
-          </label>
           {/* The chosen type's needs profile (Alpha 0.75): the
               unique inventory needs researched for this kind of
               business, and the features they switch on. */}
           <div
-            className="rounded-xl border px-3 py-2"
+            className="rounded-3xl border px-3.5 py-3"
             style={{
               borderColor: "var(--accent)",
               backgroundColor: "var(--accent-soft)",
@@ -1935,18 +4444,39 @@ function BitSetupWizard({
               {finishError}
             </p>
           )}
+          {cloudError && createdId != null && (
+            <p role="alert" className="text-sm font-semibold text-[var(--red)]">
+              Your business is set up, but the cloud couldn't be
+              connected: {cloudError} Go back to the Cloud step to
+              fix the details, then press “Retry cloud connection” —
+              or finish without it and connect later from the
+              Inventory tab.
+            </p>
+          )}
         </div>
       )}
 
       {/* The preview box sits under the questions on every step but
           Review — the Review summary takes its place there. */}
-      {step < 6 && (
+      {step < 8 && (
         <BitSetupPreview
           rows={[
             ["Business type", typeDisplay],
             ["Business name", name],
             ["Team size", teamSize],
+            [
+              "Shift rotation",
+              rotation ? shiftRotationSummary(rotation) : "",
+            ],
             ["Categories", groups.join(", ")],
+            [
+              "Cloud",
+              cloudWanted && cloudForm.provider
+                ? cloudProviderName(cloudForm.provider)
+                : cloudWanted === false
+                  ? "Not now"
+                  : "",
+            ],
           ]}
         />
       )}
@@ -1979,7 +4509,7 @@ function BitSetupWizard({
             Cancel
           </button>
         )}
-        {step < 6 ? (
+        {step < 8 ? (
           <>
             <button
               type="button"
@@ -1992,29 +4522,44 @@ function BitSetupWizard({
             >
               Continue
             </button>
-            {step === 5 && (
+            {(step === 4 || step === 6 || step === 7) && (
               <button
                 type="button"
                 className="rounded-full px-4 py-2 text-sm font-bold text-[var(--dim)]"
-                onClick={() => setStep(6)}
+                onClick={() => setStep(step + 1)}
               >
                 Skip
               </button>
             )}
           </>
         ) : (
-          <button
-            type="button"
-            className="rounded-full px-5 py-2 text-sm font-bold"
-            style={{
-              backgroundColor: "var(--accent)",
-              color: "var(--accent-text)",
-            }}
-            disabled={finish.isPending}
-            onClick={() => finish.mutate()}
-          >
-            {finish.isPending ? "Setting up…" : "Finish setup"}
-          </button>
+          <>
+            <button
+              type="button"
+              className="rounded-full px-5 py-2 text-sm font-bold"
+              style={{
+                backgroundColor: "var(--accent)",
+                color: "var(--accent-text)",
+              }}
+              disabled={finish.isPending}
+              onClick={() => finish.mutate()}
+            >
+              {finish.isPending
+                ? "Setting up…"
+                : cloudError && createdId != null
+                  ? "Retry cloud connection"
+                  : "Finish setup"}
+            </button>
+            {cloudError && createdId != null && (
+              <button
+                type="button"
+                className="rounded-full px-4 py-2 text-sm font-bold text-[var(--dim)]"
+                onClick={() => onDone(createdId)}
+              >
+                Finish without cloud
+              </button>
+            )}
+          </>
         )}
       </div>
     </section>
@@ -2079,9 +4624,9 @@ function ParEditor({
         Par
       </label>
       <input
+        {...FIELDS.setBitItemPar.par}
         id={`par-input-${itemId}`}
         type="number"
-        min={0}
         step={1}
         inputMode="numeric"
         aria-label={`Par level for ${itemName}`}
@@ -2332,9 +4877,9 @@ function VarianceFollowUp({
             recount per item per check.
             <span className="flex items-center gap-2">
               <input
+                {...FIELDS.recountBitItem.counted}
                 id={`recount-input-${item.snapshotId}`}
                 type="number"
-                min={0}
                 step={fractional ? 0.1 : 1}
                 inputMode="decimal"
                 aria-label={`Blind recount for ${item.name}`}
@@ -2442,7 +4987,7 @@ function TrendsView({
       )}
       {data && !data.hasHistory && (
         <div
-          className="rounded-xl border p-4 text-center"
+          className="rounded-3xl border p-4 text-center"
           style={{
             borderColor: "var(--border)",
             backgroundColor: "var(--surface)",
@@ -2462,17 +5007,19 @@ function TrendsView({
           {(runningLow.length > 0 || data.notEnoughHistory > 0) && (
             <section
               aria-label="Running low"
-              className="rounded-xl border p-3"
+              className="rounded-3xl border p-4"
               style={{
                 borderColor: "var(--border)",
                 backgroundColor: "var(--surface)",
               }}
             >
-              <h4 className="text-base font-bold">Running low</h4>
-              <p className="text-xs text-[var(--dim)]">
-                Stockout forecasts from your count history: on-hand ÷
-                average daily usage between checks.
-              </p>
+              <h4 className="flex items-center gap-1.5 text-base font-bold">
+                Running low
+                <BitInfoTextButton
+                  ariaLabel="About Running low"
+                  text="Stockout forecasts from your count history: on-hand ÷ average daily usage between checks."
+                />
+              </h4>
               {runningLow.length > 0 && (
                 <ul className="mt-1 flex flex-col gap-1 text-sm">
                   {runningLow.map((r) => (
@@ -2509,7 +5056,7 @@ function TrendsView({
 
           <section
             aria-label="Counts over time"
-            className="rounded-xl border p-3"
+            className="rounded-3xl border p-4"
             style={{
               borderColor: "var(--border)",
               backgroundColor: "var(--surface)",
@@ -2554,17 +5101,19 @@ function TrendsView({
           {withUsage.length > 0 && (
             <section
               aria-label="Usage between checks"
-              className="rounded-xl border p-3"
+              className="rounded-3xl border p-4"
               style={{
                 borderColor: "var(--border)",
                 backgroundColor: "var(--surface)",
               }}
             >
-              <h4 className="text-base font-bold">Usage between checks</h4>
-              <p className="text-xs text-[var(--dim)]">
-                Previous count + stock received − next count, from the
-                checks and receipts on record.
-              </p>
+              <h4 className="flex items-center gap-1.5 text-base font-bold">
+                Usage between checks
+                <BitInfoTextButton
+                  ariaLabel="About Usage between checks"
+                  text="Previous count + stock received − next count, from the checks and receipts on record."
+                />
+              </h4>
               <ul className="mt-1 flex flex-col gap-0.5 text-sm">
                 {withUsage.map((it) => (
                   <li key={it.name} className="flex justify-between gap-2">
@@ -2582,7 +5131,7 @@ function TrendsView({
           {data.repeatVariances.length > 0 && (
             <section
               aria-label="Repeated variances"
-              className="rounded-xl border p-3"
+              className="rounded-3xl border p-4"
               style={{
                 borderColor: "var(--border)",
                 backgroundColor: "var(--surface)",
@@ -2618,7 +5167,7 @@ function TrendsView({
           {data.mostBelowPar.length > 0 && (
             <section
               aria-label="Most often at or below par"
-              className="rounded-xl border p-3"
+              className="rounded-3xl border p-4"
               style={{
                 borderColor: "var(--border)",
                 backgroundColor: "var(--surface)",
@@ -2644,21 +5193,19 @@ function TrendsView({
           {suggestions.length > 0 && (
             <section
               aria-label="Par suggestions"
-              className="rounded-xl border p-3"
+              className="rounded-3xl border p-4"
               style={{
                 borderColor: "var(--amber)",
                 backgroundColor: "var(--surface)",
               }}
             >
-              <h4 className="text-base font-bold">
+              <h4 className="flex items-center gap-1.5 text-base font-bold">
                 Par suggestions — suggestions only
+                <BitInfoTextButton
+                  ariaLabel="About par suggestions"
+                  text="Based on the heaviest usage seen between two checks. Nothing is changed automatically — set a par from a check's Finish summary or the Inventory tab when a suggestion looks right."
+                />
               </h4>
-              <p className="text-xs text-[var(--dim)]">
-                Based on the heaviest usage seen between two checks.
-                Nothing is changed automatically — set a par from a
-                check's Finish summary or the Inventory tab when a
-                suggestion looks right.
-              </p>
               <ul className="mt-1 flex flex-col gap-0.5 text-sm">
                 {suggestions.map((it) => (
                   <li key={it.name} className="flex justify-between gap-2">
@@ -2678,423 +5225,922 @@ function TrendsView({
   );
 }
 
+// ---- Swipe-to-delete row (Inventory Checks) -----------------------
+// A row in a check's populated list: sliding it to the left
+// exposes a red Delete box on the right; tapping Delete removes
+// the item from the day's list (Derek's request). The WHOLE item
+// box slides as one piece — the box's background and corners
+// live on the sliding layer itself, not on the content inside
+// it — and the sliding box carries NO outline / border (Derek's
+// follow-up: it doesn't need to be outlined). The red box it
+// reveals is an 88px target exactly as tall as the item box
+// (inset-y-0, so it tracks the row's compact height as the row
+// content decides it), showing just a small lowercase "x"
+// (Derek's wording; the button's accessible name still says
+// Delete) centred in the middle of the red box, both ways: the
+// button's min-height is zeroed so the global 48px button floor
+// can't stretch it past the box's height and push the "x"
+// off-centre.
+// The drag works with touch and mouse alike (pointer events),
+// snaps open past the halfway point, and a tap on the row while
+// it is open — or a slide back to the right — closes it without
+// deleting. The Delete box is a real button with its own
+// accessible name, so it can also be reached and used without
+// the gesture; focusing it slides the row open so it is
+// visible. A drag suppresses the click that would otherwise
+// land on the control the finger or mouse lets go over, so a
+// swipe never taps a stepper.
+const SWIPE_DELETE_WIDTH = 88;
+
+function SwipeToDeleteRow({
+  itemName,
+  onDelete,
+  deleteLabel,
+  children,
+}: {
+  itemName: string;
+  onDelete: () => void;
+  /** The Delete box's accessible name — defaults to the
+      Checks wording ("Delete … from this check"); other
+      lists (the Requisitions tab's rows) pass their own. */
+  deleteLabel?: string;
+  children: ReactNode;
+}) {
+  const [dx, setDx] = useState(0);
+  const [dragging, setDragging] = useState(false);
+  const dragRef = useRef<{
+    startX: number;
+    startY: number;
+    base: number;
+    active: boolean;
+    moved: boolean;
+  } | null>(null);
+  const suppressClickRef = useRef(false);
+
+  function onPointerDown(e: ReactPointerEvent<HTMLDivElement>) {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    dragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      base: dx,
+      active: false,
+      moved: false,
+    };
+  }
+  function onPointerMove(e: ReactPointerEvent<HTMLDivElement>) {
+    const drag = dragRef.current;
+    if (!drag) return;
+    const deltaX = e.clientX - drag.startX;
+    const deltaY = e.clientY - drag.startY;
+    if (!drag.active) {
+      // Only a mostly-horizontal pull takes over the gesture;
+      // a vertical one is the page scrolling and is left alone.
+      if (Math.abs(deltaX) < 8) return;
+      if (Math.abs(deltaY) > Math.abs(deltaX)) {
+        dragRef.current = null;
+        return;
+      }
+      drag.active = true;
+      setDragging(true);
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        /* capture is a nicety, not a requirement */
+      }
+    }
+    drag.moved = true;
+    setDx(
+      Math.max(
+        -SWIPE_DELETE_WIDTH,
+        Math.min(0, drag.base + deltaX),
+      ),
+    );
+  }
+  function endDrag() {
+    const drag = dragRef.current;
+    dragRef.current = null;
+    setDragging(false);
+    if (drag?.moved) {
+      suppressClickRef.current = true;
+      window.setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 50);
+    }
+    // Snap: past halfway stays open on the Delete box; anything
+    // less slides shut.
+    setDx((cur) => (cur <= -SWIPE_DELETE_WIDTH / 2 ? -SWIPE_DELETE_WIDTH : 0));
+  }
+  return (
+    <div
+      className="relative overflow-hidden rounded-xl"
+      onClickCapture={(e) => {
+        if (suppressClickRef.current) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }}
+    >
+      <button
+        type="button"
+        aria-label={deleteLabel ?? `Delete ${itemName} from this check`}
+        onFocus={() => setDx(-SWIPE_DELETE_WIDTH)}
+        onClick={() => {
+          setDx(0);
+          onDelete();
+        }}
+        className="absolute inset-y-0 right-0 flex min-h-0 items-center justify-center text-lg font-semibold leading-none"
+        style={{
+          width: SWIPE_DELETE_WIDTH,
+          backgroundColor: "var(--red)",
+          color: "#ffffff",
+        }}
+      >
+        x
+      </button>
+      <div
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+        onClickCapture={(e) => {
+          // A tap on the row while the Delete box is open just
+          // closes it — captured here so the tap never reaches
+          // the row's own controls underneath.
+          if (dx !== 0) {
+            e.preventDefault();
+            e.stopPropagation();
+            setDx(0);
+          }
+        }}
+        className="relative rounded-xl"
+        style={{
+          // No transform at rest (Derek's phone bug,
+          // 2026-11-19): a transform — even translateX(0) —
+          // makes this layer the containing block for any
+          // position:fixed pop-up rendered inside the row,
+          // and the row's overflow-hidden wrapper then clips
+          // that pop-up to the row's box. The saved-form
+          // panel in the Checks day view lives in one of
+          // these rows, and its Download PDF save pop-up came
+          // up CUT OFF for exactly that reason. With no
+          // transform at rest, the pop-up pins to the top of
+          // the visible screen as the top-popup spec intends;
+          // the transform returns the moment a swipe moves
+          // the row, so the slide and snap are unchanged.
+          transform:
+            dx !== 0 || dragging
+              ? `translateX(${dx}px)`
+              : undefined,
+          transition: dragging ? undefined : "transform 0.18s ease-out",
+          touchAction: "pan-y",
+          backgroundColor: "var(--surface)",
+        }}
+      >
+        {children}
+      </div>
+    </div>
+  );
+}
+
 // ---- Inventory Checks tab (formerly Rounds) --------------------------
+
+/** The BIT colour-key legend card (Derek, 2026-11-28):
+    every coloured distinguisher the BIT screens use —
+    this business's category dots, the A–D shift colours,
+    the stock-status dots, the Checks counted / not-counted
+    chips, and the Requisitions Outstanding pill. Only
+    groups the business actually uses are shown (no shift
+    row for a business with no shifts in play). It sits
+    under the BIT home dashboard counters AND beneath the
+    Checks calendar (Derek, 2026-11-28), and it is
+    collapsible in both places: the header row is a toggle
+    that folds the whole key away; it starts collapsed
+    (Derek, 2026-12-06: collapsed at app opening). Each
+    placement keeps its own open state. */
+function BitLegendCard({
+  business,
+  items,
+  showShifts,
+  idPrefix,
+}: {
+  business: BitBusiness;
+  items: BitItem[];
+  showShifts: boolean;
+  idPrefix: string;
+}) {
+  const [open, setOpen] = useState(false);
+                {/* Legend (Derek, 2026-11-28): the BIT side's
+                    colour key, at the bottom of the BIT home —
+                    every coloured distinguisher the BIT screens
+                    use, swatch first, then what it means: this
+                    business's category dots (the colours the
+                    Inventory and Checks rows and chips carry,
+                    from the business's own category→colour
+                    map), the A–D shift colours (the Checks and
+                    Requisitions shift pickers and the Checks
+                    calendar), the stock-status dots (in stock,
+                    need ordering, out), the
+                    Checks counted / not-counted chips, and the
+                    Requisitions Outstanding pill. Small, and
+                    only groups this business actually uses are
+                    shown (no shift row for a business with no
+                    shifts in play). Collapsible (Derek,
+                    2026-11-28): the header row is a toggle that
+                    folds the whole key away; it starts collapsed
+                    (Derek, 2026-12-06). */}
+                  const legendCats: string[] = [];
+                  for (const it of items) {
+                    if (!legendCats.includes(it.category))
+                      legendCats.push(it.category);
+                  }
+                  const legendShifts = SHIFT_LETTERS.filter(
+                    (s) => shiftColorVars(s) !== null,
+                  );
+                  const entryCls =
+                    "flex items-center gap-1.5 text-[13px] font-semibold";
+                  const groupLabelCls =
+                    "mt-2 text-[13px] font-extrabold first:mt-0";
+                  return (
+                    <div
+                      className="mt-2 rounded-3xl p-3.5"
+                      style={{ backgroundColor: "var(--surface)" }}
+                    >
+                      {/* Collapsible header (Derek, 2026-11-28):
+                          the whole "Legend" row is the toggle —
+                          tapping it folds the colour key away
+                          (chevron flips), tapping again brings
+                          it back. The card itself stays put. */}
+                      <button
+                        type="button"
+                        aria-expanded={open}
+                        aria-controls={`${idPrefix}-legend-body`}
+                        aria-label={
+                          open
+                            ? "Legend — collapse the colour key"
+                            : "Legend — expand the colour key"
+                        }
+                        onClick={() => setOpen((v) => !v)}
+                        className="flex w-full items-center justify-between gap-2 text-left"
+                      >
+                        <span
+                          className="text-[13px] font-extrabold uppercase tracking-wider"
+                          style={{ color: "var(--dim)" }}
+                        >
+                          Legend
+                        </span>
+                        <span
+                          aria-hidden="true"
+                          className="shrink-0 text-base font-bold leading-none"
+                          style={{
+                            color: "var(--dim)",
+                            transform: open
+                              ? "rotate(90deg)"
+                              : "none",
+                            transition: "transform 150ms ease",
+                          }}
+                        >
+                          ›
+                        </span>
+                      </button>
+                      {open && (
+                        <div id={`${idPrefix}-legend-body`} className="mt-2">
+                      {legendCats.length > 0 && (
+                        <>
+                          <p className={groupLabelCls}>Categories</p>
+                          <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1.5">
+                            {legendCats.map((cat) => (
+                              <span key={cat} className={entryCls}>
+                                <span
+                                  className="h-2.5 w-2.5 shrink-0 rounded-full"
+                                  style={{
+                                    backgroundColor: catColor(
+                                      business.colors,
+                                      cat,
+                                    ),
+                                  }}
+                                  aria-hidden
+                                />
+                                {cat}
+                              </span>
+                            ))}
+                          </div>
+                        </>
+                      )}
+                      {showShifts && (
+                        <>
+                          <p className={groupLabelCls}>Shifts</p>
+                          <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1.5">
+                            {legendShifts.map((s) => {
+                              const vars = shiftColorVars(s);
+                              if (!vars) return null;
+                              return (
+                                <span key={s} className={entryCls}>
+                                  <span
+                                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-extrabold"
+                                    style={{
+                                      backgroundColor: vars.bg,
+                                      color: vars.fg,
+                                    }}
+                                    aria-hidden
+                                  >
+                                    {s}
+                                  </span>
+                                  Shift {s}
+                                </span>
+                              );
+                            })}
+                          </div>
+                        </>
+                      )}
+                      <p className={groupLabelCls}>Stock</p>
+                      <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1.5">
+                        <span className={entryCls}>
+                          <span
+                            className="h-2.5 w-2.5 shrink-0 rounded-full"
+                            style={{
+                              backgroundColor: "var(--accent)",
+                            }}
+                            aria-hidden
+                          />
+                          In stock
+                        </span>
+                        <span className={entryCls}>
+                          <span
+                            className="h-2.5 w-2.5 shrink-0 rounded-full"
+                            style={{
+                              backgroundColor: "var(--amber)",
+                            }}
+                            aria-hidden
+                          />
+                          Need ordering
+                        </span>
+                        <span className={entryCls}>
+                          <span
+                            className="h-2.5 w-2.5 shrink-0 rounded-full"
+                            style={{ backgroundColor: "var(--red)" }}
+                            aria-hidden
+                          />
+                          Out of stock
+                        </span>
+                      </div>
+                      <p className={groupLabelCls}>Checks</p>
+                      <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1.5">
+                        <span className={entryCls}>
+                          <span
+                            className="shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-bold"
+                            style={{
+                              backgroundColor: "var(--ok-bg)",
+                              color: "var(--ok-text)",
+                            }}
+                            aria-hidden
+                          >
+                            Counted
+                          </span>
+                          a count is in for the item
+                        </span>
+                        <span className={entryCls}>
+                          <span
+                            className="shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-bold"
+                            style={{
+                              backgroundColor: "var(--unknown-bg)",
+                              color: "var(--unknown-text)",
+                            }}
+                            aria-hidden
+                          >
+                            {business.usesRequisition ? "Need" : "Count"}
+                          </span>
+                          not counted yet
+                        </span>
+                      </div>
+                      <p className={groupLabelCls}>Requisitions</p>
+                      <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1.5">
+                        <span className={entryCls}>
+                          <span
+                            className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-bold"
+                            style={{
+                              backgroundColor: "var(--accent-soft)",
+                              color: "var(--accent)",
+                            }}
+                            aria-hidden
+                          >
+                            Outstanding
+                          </span>
+                          requisition sent, still open
+                        </span>
+                      </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+}
 
 function RoundsTab({
   business,
   items,
+  manifestItems,
   rounds,
   resubmittedLines,
   draftExtras,
+  requisition,
+  requisitionHistory,
+  enterDayRequest,
 }: {
   business: BitBusiness;
   items: BitItem[];
+  manifestItems: BitItem[];
   rounds: BitState["rounds"];
   resubmittedLines: BitState["resubmittedLines"];
   draftExtras: BitState["draftExtras"];
+  requisition: BitState["requisition"];
+  requisitionHistory: BitState["requisitionHistory"];
+  /** A request from outside the tab to open a given calendar
+      day (the Requisitions tab's Edit button on a saved
+      requisition): the nonce makes each request distinct, so
+      re-entering the same day still lands. Consumed by the
+      effect below the state declarations. The requisitionId
+      names the ONE requisition being edited: the day opens
+      with only that requisition populated in the check (its
+      lines in the editing area, its saved-form panel alone
+      above it), never the day's other saved requisitions
+      (Derek, 2026-11-19). */
+  enterDayRequest?: {
+    day: Date;
+    requisitionId?: number | null;
+    nonce: number;
+  } | null;
 }) {
   const queryClient = useQueryClient();
   const [counterName, setCounterName] = useState("");
-  // A requisition business counts by shift, not by name
-  // (Alpha 0.80): the round's counter identity is the shift
+  // TFS (the requisition business) counts by shift, not by name
+  // (Alpha 0.80): the round's counter identity is the platoon
   // letter, defaulting to A. Other businesses keep the name field.
-  const usesRequisition = business.usesRequisition;
+  const isTfs = business.usesRequisition;
   const [shift, setShift] = useState("A");
   const [summaryShift, setSummaryShift] = useState<string | null>(null);
-  const counterMissing = !usesRequisition && counterName.trim() === "";
-  const [groupFilter, setGroupFilter] = useState("");
+  const counterMissing = !isTfs && counterName.trim() === "";
+  // No category filter, no dropdown sections and no item list
+  // in a check (Derek's request): the MEDICAL / GENERAL
+  // SUPPLIES section dropdowns and the flat walk list of items
+  // are both gone — items are reached through search and the
+  // barcode scan only.
   const [counts, setCounts] = useState<Record<number, number>>({});
+  // Amounts needed (Beta 0.24, TFS only): what this check's
+  // steppers record for the requisition business — how many of
+  // an item to order, not a count of what's on hand. Null until
+  // the first edit: the values then read from the items'
+  // standing order-list amounts (neededQty), so a check opens
+  // showing the order list as it stands and the walk adjusts
+  // it. Finishing saves the whole in-scope set back.
+  const [needs, setNeeds] = useState<Record<number, number> | null>(
+    null,
+  );
+  const standingNeeds = useMemo(() => {
+    const rec: Record<number, number> = {};
+    for (const it of items) {
+      if (it.neededQty > 0) rec[it.id] = it.neededQty;
+    }
+    return rec;
+  }, [items]);
+  const needValues = needs ?? standingNeeds;
+  function setNeed(id: number, value: number) {
+    const v = Math.max(0, Math.floor(value));
+    setNeeds((prev) => ({ ...(prev ?? standingNeeds), [id]: v }));
+  }
+  // Swipe-to-delete (Derek's request): removing an item from
+  // the day's populated list clears what this check holds for
+  // it — the amount needed back to zero for TFS (which also
+  // takes it off the standing order list when the check is
+  // finished, since finishing saves the whole set back), the
+  // count entry dropped for everyone else — and takes it out
+  // of the rows added from inside this check, so it leaves
+  // every list on the day at once.
+  function removeFromCheck(it: BitItem) {
+    if (isTfs) setNeed(it.id, 0);
+    else
+      setCounts((prev) => {
+        if (!(it.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[it.id];
+        return next;
+      });
+    setAddedIds((prev) => prev.filter((id) => id !== it.id));
+    markVoiceEntered(it.id, false);
+    setEditing((prev) => (prev?.id === it.id ? null : prev));
+  }
   const [editing, setEditing] = useState<{ id: number; text: string } | null>(
     null,
   );
-  const [remainingOnly, setRemainingOnly] = useState(false);
-  // Item search for the open check: a full-width bar under the
-  // Shift / Category row, above the "Counted …" row. It narrows
-  // the visible items (same word-based matching as the Items tab
-  // search) without touching the check's scope or counts.
+  // Short list / All items row moved to the Inventory tab
+  // (Alpha 0.23, Derek's request): a check no longer narrows
+  // to the short list — it always walks its full scope (this
+  // hall's active list, or the weekly cycle-count set).
+  // The Short list / All items toggle now lives in the
+  // Inventory tab, above the full-inventory sections, where
+  // it narrows that catalogue instead. The Priority / A–Z
+  // sort toggle is gone too (Derek's request, same pass as
+  // the Inventory tab's): a check always walks in priority
+  // order.
+  const sortMode: BitSortMode = "priority";
+  // Item search for the open check: the bar sits in the Shift
+  // row, in place of the removed Category dropdown, above the
+  // Scan a barcode dropdown. Since Beta 0.51 it searches the
+  // FULL inventory (see searchResults below) live as the text
+  // lands, without touching the check's scope or counts.
   const [search, setSearch] = useState("");
-  // Voice search for the bar above: the microphone button at the
-  // right end of the search row dictates into the search text via
-  // the browser's speech recognition, where the device offers it.
-  // Listening state + a short note line for "not available here"
-  // and recognition errors; the recognition object itself lives in
-  // a ref so re-renders never restart it.
-  const [listening, setListening] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  // Search submit (Beta 0.50; live results since Beta 0.51):
+  // typing (or dictating with the device keyboard's own
+  // microphone key) updates the full-inventory results live,
+  // and the right-arrow button at the end of the search row —
+  // or Enter on a physical keyboard — COMMITS the search: it
+  // closes the on-screen keyboard and scrolls the first match
+  // into view, with a short result-count line under the bar.
+  // The arrow replaced the old in-app microphone button
+  // (removed in Beta 0.50): the app's own hold-to-talk never
+  // worked inside the in-app view Derek uses, and device
+  // dictation into the bar plus this enter button covers the
+  // same job on device and desktop alike.
+  const [searchSubmittedFor, setSearchSubmittedFor] = useState<
+    string | null
+  >(null);
+  // Tap-away dismissal for the search results dropdown
+  // (Derek's request): the dropdown is derived from the bar
+  // holding text, so closing it on a tap away is remembered
+  // against the current text — typing more (or tapping back
+  // into the bar) brings the dropdown back.
+  const [searchDismissedFor, setSearchDismissedFor] = useState<
+    string | null
+  >(null);
+  function runSearch() {
+    const q = search.trim();
+    setSearchSubmittedFor(q ? q : null);
+    // Blur closes the device keyboard so the results are
+    // visible; on desktop it simply moves focus off the bar.
+    searchInputRef.current?.blur();
+    if (!q) return;
+    // Wait a frame for the keyboard-close reflow, then bring
+    // the first match (or the "no items match" line) into view.
+    requestAnimationFrame(() => {
+      document
+        .querySelector("[data-first-match='true']")
+        ?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  }
+  // Voice search (Derek's request): the microphone button sits
+  // in a small square at the right of the Scan a barcode row,
+  // spanning that row and the Total items row under it. It is
+  // TAP-to-talk: one tap activates the microphone and it
+  // listens, copying speech to text live into the search bar
+  // as it is heard; a second tap stops listening and commits
+  // the search, exactly as if the words had been typed and
+  // the arrow tapped. That uses the browser's speech
+  // recognition where the platform offers it (desktop Chrome
+  // / Safari). Where no speech service exists — the in-app
+  // view has none (see Beta 0.50) — tapping the button instead
+  // raises the phone's own keyboard with the search bar
+  // focused, so the microphone key on that keyboard starts
+  // the phone's own dictation straight into the search bar:
+  // a page cannot switch the phone's dictation on by itself,
+  // so the tap brings the keyboard up ready for it, and the
+  // search bar's placeholder switches to "Activate mic on
+  // keyboard (bottom right)" to say so (no note under the
+  // button).
+  const [voiceListening, setVoiceListening] = useState(false);
   const [voiceNote, setVoiceNote] = useState<string | null>(null);
-  // Microphone pop-up (the activation sequence): tapping the
-  // mic button first checks whether the microphone is allowed
-  // for this site/app, reading the kept-current permission
-  // state (micPermRef below). Allowed → voice search starts,
-  // synchronously in the tap. Not allowed → this pop-up opens:
-  // it says the microphone hasn't been activated yet and shows
-  // how to switch it on in the browser (the website) and in
-  // the phone's app settings (the app). When the user confirms
-  // they've activated it, checkMicAllowed runs again; if the
-  // mic is allowed now, the pop-up closes and voice search
-  // starts.
-  const [micBlockedOpen, setMicBlockedOpen] = useState(false);
-  const [unblockChecking, setUnblockChecking] = useState(false);
-  // Feedback for a confirmation check that still finds the mic
-  // off: without it a failed check changed nothing on screen
-  // (the pop-up was already showing the steps) and read as a
-  // dead button. Set on every failed check while the pop-up is
-  // open; cleared when the pop-up (re)opens or a check passes.
-  const [unblockNote, setUnblockNote] = useState<string | null>(null);
-  const unblockBusyRef = useRef(false);
-  const recognitionRef = useRef<{
-    stop: () => void;
+  // Set when the mic button has sent the user to the search
+  // bar in a view with no speech service: the bar's placeholder
+  // then reads "Activate mic on keyboard (bottom right)" — kept
+  // short enough to read in full at the bar's width — until words
+  // land in the bar (Derek's request: the hint lives in the
+  // search bar itself, with no explanatory note under the
+  // mic block saying the same thing).
+  const [voiceHint, setVoiceHint] = useState(false);
+  const voiceRecRef = useRef<{ stop: () => void } | null>(null);
+  // Voice update (Derek's request): an item + amount in the
+  // check's search ("gloves need six") proposes ONE edit on a
+  // confirmation card, and the item's Need / Count changes
+  // only when Confirm is tapped. voiceOriginRef records how
+  // the text arrived (recognition, or keyboard dictation
+  // after the mic button armed the hint); voiceIds holds the
+  // items whose current value came from a confirmed voice
+  // update, so finishing the check logs those entries as
+  // "Voice entry" and the rest as "Manual entry" — a manual
+  // stepper / typed edit on the item clears its mark again.
+  const voiceOriginRef = useRef(false);
+  const [voiceIds, setVoiceIds] = useState<ReadonlySet<number>>(
+    new Set(),
+  );
+  const [voiceDismissedFor, setVoiceDismissedFor] = useState<
+    string | null
+  >(null);
+  // "Did you mean…?" pick: aims the proposal at a suggested
+  // item for this exact search text.
+  const [voicePicked, setVoicePicked] = useState<{
+    text: string;
+    id: number;
   } | null>(null);
+  const markVoiceEntered = (id: number, voice: boolean) =>
+    setVoiceIds((prev) => {
+      if (prev.has(id) === voice) return prev;
+      const next = new Set(prev);
+      if (voice) next.add(id);
+      else next.delete(id);
+      return next;
+    });
   useEffect(
     () => () => {
-      recognitionRef.current?.stop();
-      recognitionRef.current = null;
+      try {
+        voiceRecRef.current?.stop();
+      } catch {
+        /* already stopped */
+      }
+      voiceRecRef.current = null;
     },
     [],
   );
-  // The last known microphone permission state, kept current for
-  // the life of this tab: queried on mount, updated whenever the
-  // browser reports a change, and set outright by a passed
-  // activation check below. The mic button reads it to decide —
-  // synchronously, inside the tap — whether voice search can
-  // start right away or the activation pop-up has to open.
-  // Starting the recognizer has to happen inside the tap handler
-  // itself: browsers that gate speech recognition on a fresh
-  // user gesture (Safari especially) drop the gesture across an
-  // awaited permission query, and the recognizer then never
-  // starts even though the microphone is allowed — the sequence
-  // completes, but the button reads as dead. "unknown" means no
-  // check has answered yet, or this browser has no Permissions
-  // API for the microphone.
-  const micPermRef = useRef<"granted" | "denied" | "prompt" | "unknown">(
-    "unknown",
-  );
-  useEffect(() => {
-    let status: PermissionStatus | null = null;
-    let cancelled = false;
-    const update = () => {
-      if (!status) return;
-      micPermRef.current =
-        status.state === "granted"
-          ? "granted"
-          : status.state === "denied"
-            ? "denied"
-            : "prompt";
-    };
-    navigator.permissions
-      ?.query({ name: "microphone" as PermissionName })
-      .then((s) => {
-        if (cancelled) return;
-        status = s;
-        update();
-        s.addEventListener("change", update);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-      status?.removeEventListener("change", update);
-    };
-  }, []);
-  // Stop voice search and clear the listening state right away,
-  // without waiting for the recognizer's end event: some
-  // browsers fire an error (or a stop) without an end, and a
-  // stuck "listening" flag turns the next tap into a no-op stop
-  // instead of a fresh start.
-  function stopRecognition() {
-    const rec = recognitionRef.current;
-    recognitionRef.current = null;
-    if (rec) {
-      try {
-        rec.stop();
-      } catch {
-        // Already stopped — nothing to do.
-      }
+  function stopVoiceSearch() {
+    if (!voiceListening) return;
+    try {
+      voiceRecRef.current?.stop();
+    } catch {
+      /* already stopped */
     }
-    setListening(false);
   }
-  function startRecognition() {
+  // Microphone permission, ask-once-and-remember (Derek,
+  // 2026-11-28): the live grant state in a ref, checked inside
+  // the mic tap in startVoiceSearch — a remembered grant
+  // proceeds with no confirmation; only a grant revoked in
+  // the phone's settings stops the start, with the reason
+  // said plainly. Same rule as the shared useVoiceSearch.
+  const voiceMicPermRef = useDevicePermissionRef("microphone");
+  // One tap on the microphone button toggles voice search:
+  // tap to activate the microphone, tap again to stop. The
+  // click handler is where the tap lands, so the keyboard
+  // focus in the no-recognizer fallback below happens inside
+  // the tap itself — the moment the platform accepts for
+  // bringing the phone keyboard up.
+  function toggleVoiceSearch() {
+    if (voiceListening) {
+      stopVoiceSearch();
+    } else {
+      startVoiceSearch();
+    }
+  }
+  function startVoiceSearch() {
+    if (voiceListening) return;
+    setVoiceNote(null);
+    setVoiceHint(false);
     const w = window as unknown as {
       SpeechRecognition?: new () => {
         lang: string;
+        continuous: boolean;
         interimResults: boolean;
-        onresult: ((e: unknown) => void) | null;
-        onerror: ((e: unknown) => void) | null;
+        maxAlternatives: number;
+        onresult:
+          | ((e: {
+              results: ArrayLike<
+                ArrayLike<{ transcript: string }> & {
+                  isFinal: boolean;
+                }
+              >;
+            }) => void)
+          | null;
+        onerror: (() => void) | null;
         onend: (() => void) | null;
         start: () => void;
         stop: () => void;
       };
       webkitSpeechRecognition?: new () => {
         lang: string;
+        continuous: boolean;
         interimResults: boolean;
-        onresult: ((e: unknown) => void) | null;
-        onerror: ((e: unknown) => void) | null;
+        maxAlternatives: number;
+        onresult:
+          | ((e: {
+              results: ArrayLike<
+                ArrayLike<{ transcript: string }> & {
+                  isFinal: boolean;
+                }
+              >;
+            }) => void)
+          | null;
+        onerror: (() => void) | null;
         onend: (() => void) | null;
         start: () => void;
         stop: () => void;
       };
     };
     const Ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition;
-    if (!Ctor) {
+    if (Ctor && voiceMicPermRef.current === "denied") {
+      // The microphone grant was revoked (or refused) in the
+      // phone's settings: say plainly why voice can't start
+      // and where to turn it back on, instead of failing
+      // opaquely. A grant in place — or never asked for —
+      // falls through and starts with no confirmation.
       setVoiceNote(
-        "Voice search isn't available in this browser — type to search instead.",
+        devicePermissionDeniedMessage(
+          "microphone",
+          "type the item name in the search bar",
+        ),
       );
       return;
     }
-    setVoiceNote(null);
-    // Clear out any earlier session that never reported its end
-    // (some webviews drop the end event): a stale recognizer left
-    // in the ref makes the fresh start below throw or no-op, and
-    // the button reads as dead.
-    if (recognitionRef.current) {
-      try {
-        recognitionRef.current.stop();
-      } catch {
-        // Already stopped — nothing to do.
-      }
-      recognitionRef.current = null;
+    if (!Ctor) {
+      // No speech service in this view: raise the phone's own
+      // keyboard with the search bar focused and scrolled into
+      // view above it, so the keyboard's microphone key starts
+      // the phone's own dictation straight into the search.
+      // The search bar itself carries the instruction — its
+      // placeholder switches to "Activate mic on keyboard
+      // (bottom right)" — so no note under the mic block repeats it.
+      const input = searchInputRef.current;
+      input?.focus();
+      input?.scrollIntoView({ behavior: "smooth", block: "center" });
+      setVoiceHint(true);
+      return;
     }
     const rec = new Ctor();
     rec.lang = "en-CA";
-    rec.interimResults = false;
-    rec.onresult = (e: unknown) => {
-      const ev = e as {
-        results: ArrayLike<ArrayLike<{ transcript: string }>>;
-      };
-      const first = ev.results[0]?.[0];
-      if (first?.transcript) setSearch(first.transcript.trim());
-    };
-    rec.onerror = (e: unknown) => {
-      const code = (e as { error?: string }).error;
-      // Clear the listening state here, not only in onend: some
-      // browsers fire the error without an end event, and a stuck
-      // "listening" flag turns the next tap into a no-op stop
-      // instead of a fresh start.
-      setListening(false);
-      if (code === "not-allowed") {
-        // The microphone itself isn't allowed: the activation
-        // pop-up takes over from the old one-line note.
-        setVoiceNote(null);
-        setUnblockNote(null);
-        setMicBlockedOpen(true);
-      } else if (code === "service-not-allowed") {
-        // The browser refused the speech-recognition service
-        // itself, which is a different problem from the
-        // microphone permission. If the mic is in fact allowed,
-        // this view can't run voice recognition at all (common
-        // inside an embedded app panel) — say so plainly instead
-        // of looping back into the activation pop-up, whose
-        // steps can't fix it. If the mic isn't allowed, the
-        // pop-up is the right next step after all.
-        void checkMicAllowed().then((allowed) => {
-          if (allowed === true) {
-            micPermRef.current = "granted";
-            setVoiceNote(
-              "Voice recognition isn't available in this view, even though the microphone is allowed. Open the app in a full browser tab to use voice search — typing works here.",
-            );
-          } else {
-            setVoiceNote(null);
-            setUnblockNote(null);
-            setMicBlockedOpen(true);
-          }
-        });
-      } else if (code === "audio-capture") {
-        setVoiceNote(
-          "No microphone could be reached — check the device microphone and try again.",
-        );
-      } else if (code === "aborted") {
-        // The session was ended on purpose (a stop tap): not an
-        // error, so no note.
-        setVoiceNote(null);
-      } else {
-        setVoiceNote(
-          "Voice search didn't catch that — try again or type instead.",
-        );
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.maxAlternatives = 1;
+    rec.onresult = (e) => {
+      // Copy speech to text live: interim words land in the
+      // search bar as they are heard; the final transcript
+      // commits the search.
+      let text = "";
+      let isFinal = false;
+      for (let i = 0; i < e.results.length; i++) {
+        const res = e.results[i];
+        const alt = res?.[0];
+        if (alt?.transcript) text += alt.transcript;
+        if (res?.isFinal) isFinal = true;
       }
+      text = text.trim();
+      if (!text) return;
+      voiceOriginRef.current = true;
+      setSearch(text);
+      if (isFinal) {
+        setSearchSubmittedFor(text);
+        requestAnimationFrame(() => {
+          document
+            .querySelector("[data-first-match='true']")
+            ?.scrollIntoView({ behavior: "smooth", block: "start" });
+        });
+      }
+    };
+    rec.onerror = () => {
+      setVoiceListening(false);
+      voiceRecRef.current = null;
+      setVoiceNote(
+        "That listen didn't come through — try again, or type the item name in the search bar.",
+      );
     };
     rec.onend = () => {
-      recognitionRef.current = null;
-      setListening(false);
+      setVoiceListening(false);
+      voiceRecRef.current = null;
     };
-    recognitionRef.current = rec;
+    voiceRecRef.current = rec;
+    setVoiceListening(true);
     try {
       rec.start();
-      setListening(true);
     } catch {
-      recognitionRef.current = null;
-      setVoiceNote("Voice search couldn't start — type to search instead.");
-    }
-  }
-  // The one microphone check, run by the pop-up's confirm
-  // button (and by the recognizer's service-refusal branch):
-  // read the saved microphone permission for this site/app.
-  // "granted" means activated; "denied" and "prompt" both mean
-  // it hasn't been activated yet. Returns null where the
-  // browser offers no Permissions API — there the recognition
-  // attempt itself is the check (it prompts, or reports the
-  // block through its error handler). The mic button itself
-  // doesn't await this: it reads the kept-current state in
-  // micPermRef, which this same query feeds on mount and on
-  // every permission change.
-  async function checkMicAllowed(): Promise<boolean | null> {
-    try {
-      const status = await navigator.permissions?.query({
-        name: "microphone" as PermissionName,
-      });
-      if (!status) return null;
-      return status.state === "granted";
-    } catch {
-      return null;
-    }
-  }
-  function toggleVoiceSearch() {
-    if (listening) {
-      stopRecognition();
-      return;
-    }
-    // Step 1 of the sequence: is the microphone allowed? The
-    // answer comes from the permission state this tab keeps
-    // current (micPermRef — checked on mount, on every browser
-    // permission change, and by the pop-up's confirm check), so
-    // the decision, and the recognition start when allowed,
-    // happen synchronously inside this tap. The previous flow
-    // awaited a fresh permission query between the tap and the
-    // start; on gesture-gated browsers (Safari especially) the
-    // tap's activation doesn't survive that await, so the
-    // recognizer never started even with the microphone
-    // allowed — the sequence completed and the button did
-    // nothing.
-    const perm = micPermRef.current;
-    if (perm === "granted" || perm === "unknown") {
-      // Allowed — we're good: start voice search. "unknown"
-      // covers browsers with no Permissions API for the
-      // microphone (and the first instant before the mount
-      // check answers): there the recognition attempt itself
-      // is the check — it prompts, or reports the block
-      // through its error handler, which opens the pop-up.
-      startRecognition();
-      return;
-    }
-    // "denied" or "prompt": the microphone hasn't been
-    // activated yet — cue the pop-up with the activation steps
-    // instead of starting a recognition attempt that can only
-    // fail the same way.
-    setUnblockNote(null);
-    setMicBlockedOpen(true);
-  }
-  // The pop-up's confirm button ("I've activated it — check
-  // again"): the user says they've switched the microphone on,
-  // so run the same check as the initial one again. If the mic
-  // is allowed now, close the pop-up and start voice search.
-  // The saved permission can lag behind a change made in the
-  // phone's Settings app, so a "not yet" answer to an explicit
-  // confirm gets one live probe — asking the browser for the
-  // microphone itself (which also surfaces the browser's own
-  // Allow prompt where one is pending) — before the pop-up
-  // reports back. The probe is raced against a timeout: in
-  // some embedded browsers it neither resolves nor rejects,
-  // which would leave the button stuck on "Checking…" forever.
-  // The quiet variant (the pop-up's automatic re-check when
-  // the user returns to the page) runs only the permission
-  // check — no probe, so returning never springs a prompt —
-  // and stays silent when the mic is still off.
-  async function confirmMicActivated(opts?: { quiet?: boolean }) {
-    if (unblockBusyRef.current) return;
-    unblockBusyRef.current = true;
-    setUnblockChecking(true);
-    let granted = (await checkMicAllowed()) === true;
-    let noAnswer = false;
-    if (!granted && !opts?.quiet) {
-      try {
-        const md = navigator.mediaDevices;
-        if (md?.getUserMedia) {
-          let timedOut = false;
-          const request = md.getUserMedia({ audio: true });
-          // If the request only answers after the timeout below,
-          // stop its tracks so the microphone isn't left running.
-          request.then(
-            (s) => {
-              if (timedOut) s.getTracks().forEach((t) => t.stop());
-            },
-            () => {},
-          );
-          const stream = await Promise.race([
-            request.catch(() => null),
-            new Promise<null>((resolve) =>
-              setTimeout(() => {
-                timedOut = true;
-                resolve(null);
-              }, 10000),
-            ),
-          ]);
-          if (stream) {
-            stream.getTracks().forEach((t) => t.stop());
-            granted = true;
-          } else if (timedOut) {
-            noAnswer = true;
-          }
-        }
-      } catch {
-        granted = false;
-      }
-    }
-    unblockBusyRef.current = false;
-    setUnblockChecking(false);
-    if (granted) {
-      // Record the pass in the kept-current state, so the mic
-      // button's next tap starts recognition synchronously
-      // instead of re-checking.
-      micPermRef.current = "granted";
-      setUnblockNote(null);
-      setMicBlockedOpen(false);
-      startRecognition();
-    } else if (!opts?.quiet) {
-      setUnblockNote(
-        noAnswer
-          ? "The browser didn't answer the microphone request. If this app is open inside another app's panel, open it in a full browser tab instead, then tap the button again."
-          : "Still not activated — checked just now. Work through the steps above once more, then tap the button again. If you set Microphone to Allow and it still says this, tap Reload the app below: browsers often apply a changed setting only to a freshly loaded page.",
+      setVoiceListening(false);
+      voiceRecRef.current = null;
+      setVoiceNote(
+        "Voice couldn't start here — type the item name in the search bar instead.",
       );
     }
   }
-  const confirmMicRef = useRef(confirmMicActivated);
-  useEffect(() => {
-    confirmMicRef.current = confirmMicActivated;
-  });
-  // While the pop-up is open, re-run the same check quietly on
-  // its own when the user returns to the page (e.g. back from
-  // the browser's or phone's settings) or when the browser
-  // reports the microphone permission changed — if the mic is
-  // allowed now, the pop-up closes and voice search starts
-  // without another tap.
-  useEffect(() => {
-    if (!micBlockedOpen) return;
-    const recheck = () => {
-      if (document.visibilityState === "visible") {
-        void confirmMicRef.current({ quiet: true });
+  // The manifest item whose add-to-list card is expanded inside
+  // its own box (Beta 0.16; inline expansion in Checks by
+  // Derek's request): picked from this check's search results,
+  // the barcode card.
+  const [listPopupItem, setListPopupItem] = useState<BitItem | null>(null);
+  // The item whose Edit card is open (Derek's request): picked
+  // from an Edit button on the item's counting row or on its
+  // row in this check's search dropdown.
+  const [editPopupItem, setEditPopupItem] = useState<BitItem | null>(null);
+  // The "delete the whole requisition" confirmation (Derek's
+  // request): the ✕ in the "In this check" panel's top right
+  // opens it; confirming empties the check's whole list at
+  // once (clearWholeCheck below).
+  const [clearAllOpen, setClearAllOpen] = useState(false);
+  // Items added to the list from inside this check (search or
+  // barcode → Add to list): their ids, in add order. They are
+  // listed as counting rows directly under the "Total items"
+  // line (Derek's request) so an item just added can be
+  // counted right there instead of searched for again.
+  const [addedIds, setAddedIds] = useState<number[]>([]);
+  // The item most recently added to the list from inside this
+  // check: once its counting row lands under "Total items",
+  // the view goes straight to that row's need counter (Derek's
+  // request) — see the effect at addedItems below.
+  const [focusAddedId, setFocusAddedId] = useState<number | null>(
+    null,
+  );
+  // Selecting an item out of the search (Derek's request):
+  // the search bar depopulates — text cleared, dropdown
+  // closed — so the next search can start at once, and the
+  // view lands on the item's counting row in the check with
+  // its counter ready (see the focus effect at addedItems).
+  // Adding from the search and counting a result in the
+  // search both select this way.
+  function selectFromSearch(it: BitItem) {
+    setSearch("");
+    setSearchSubmittedFor(null);
+    voiceOriginRef.current = false;
+    setFocusAddedId(it.id);
+  }
+  const noteAdded = (added: BitItem) => {
+    setAddedIds((prev) =>
+      prev.includes(added.id) ? prev : [...prev, added.id],
+    );
+    // Requisition business (Derek's request): an item added
+    // from inside a check goes straight onto the requisition
+    // list — the add flagged it needed on the server, and the
+    // same flag is mirrored here so its row in this check
+    // stands at 1 (adjustable with its Need counter) even
+    // before the refreshed list lands.
+    if (isTfs) {
+      setNeed(added.id, Math.max(1, needValues[added.id] ?? 0));
+    }
+    // Adding selects the item out of the search (above): the
+    // search closes so the item's need counter under Total
+    // items is what the user lands on, not the results list.
+    selectFromSearch(added);
+  };
+  // The search dropdown's add on a requisition business
+  // (Derek's request): the manifest result's own Need counter
+  // IS the "Add to requisition list" action — its first +
+  // puts the item on the requisition list at Need 1
+  // (addBitItemToList flags it needed), and noteAdded lands
+  // the check on the item's counting row under Total items,
+  // where the counter keeps adjusting. No separate add card
+  // or confirm step in the dropdown.
+  const addToRequisitionFromSearch = useMutation({
+    mutationFn: async (it: BitItem) =>
+      await api.addBitItemToList({
+        itemId: it.id,
+        par: it.par,
+        neededQty: 1,
+      }),
+    onSuccess: (res, it) => {
+      if (res.ok) {
+        void queryClient.invalidateQueries({ queryKey: ["bit"] });
+        noteAdded(it);
       }
-    };
-    document.addEventListener("visibilitychange", recheck);
-    let permStatus: PermissionStatus | null = null;
-    let cancelled = false;
-    navigator.permissions
-      ?.query({ name: "microphone" as PermissionName })
-      .then((s) => {
-        if (cancelled) return;
-        permStatus = s;
-        s.addEventListener("change", recheck);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-      document.removeEventListener("visibilitychange", recheck);
-      permStatus?.removeEventListener("change", recheck);
-    };
-  }, [micBlockedOpen]);
+    },
+  });
+  // Delete the whole requisition (Derek's request): the ✕ in
+  // the "In this check" panel empties the check's entire list
+  // at once — every entered amount goes, including the rows
+  // added from inside this check. For the requisition business
+  // the clear is also saved on the spot (clearBitOrderList
+  // zeroes the standing order list), so the requisition is
+  // gone from the Requisition tab too, not just from this
+  // check when it finishes; other businesses simply drop this
+  // check's counts, which were never saved anywhere else.
+  const clearOrderList = useMutation({
+    mutationFn: async () =>
+      await api.clearBitOrderList({ businessId: business.id }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["bit"] });
+    },
+  });
+  function clearWholeCheck() {
+    if (isTfs) {
+      setNeeds(() => {
+        const rec: Record<number, number> = {};
+        for (const id of Object.keys(standingNeeds)) rec[Number(id)] = 0;
+        for (const it of scope) rec[it.id] = 0;
+        return rec;
+      });
+      clearOrderList.mutate();
+    } else {
+      setCounts({});
+    }
+    setAddedIds([]);
+    setVoiceIds(new Set());
+    setEditing(null);
+    setClearAllOpen(false);
+  }
   const [temps, setTemps] = useState<Record<string, string>>({});
   const [summary, setSummary] = useState<RoundSummary | null>(null);
-  // Requisition review pop-up (the submission flow): for a requisition
+  // Finish selected (Derek's request): from the moment Finish
+  // check is tapped, the "In this check" box leaves the screen
+  // — the finish / review flow takes over, and the box does not
+  // come back when the summary is dismissed (the check's needs
+  // now stand on the items, which would otherwise re-populate
+  // it). A failed finish brings the box back so the check can
+  // be fixed and finished again; a new day or a new check
+  // resets it.
+  const [finishingCheck, setFinishingCheck] = useState(false);
+  // Requisition review pop-up (the submission flow): for the TFS
   // requisition business, the moment a check finishes, the draft
-  // it produced (everything now at or below par) opens as the
-  // filled requisition form for review; approving saves the form and
-  // records the requisition as sent.
+  // it produced (the amounts the check flagged as needed) opens
+  // as the filled REQ form for review; approving saves the form
+  // and records the requisition as sent.
   const [reviewLines, setReviewLines] = useState<ReqBuildLine[] | null>(
     null,
   );
@@ -3106,29 +6152,138 @@ function RoundsTab({
     number | null
   >(null);
   const [finishError, setFinishError] = useState<string | null>(null);
+  // Offline counting (2026-11-27 build): a check finished with
+  // no connection is saved on the device and syncs later — the
+  // note says so where the summary would have appeared.
+  const [finishBusy, setFinishBusy] = useState(false);
+  const [checkSavedNote, setCheckSavedNote] = useState(false);
   const [showTrends, setShowTrends] = useState(false);
-  // Inventory Checks collapsibles: every category group in the
-  // check (Medical Supplies, First Aid, Office Supplies, etc.),
-  // the weekly cycle-count panel, the freezer check, the recent
-  // checks list and the Finish summary's par groups all start
-  // COLLAPSED when the app is launched — empty sets / false by
-  // default, view-only state that never affects counting.
-  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(
-    new Set(),
-  );
+  // Requisition-day calendar (TFS only): the tab STARTS on a
+  // month calendar showing the days the requisition is due
+  // (see isRequisitionDay below), labelled REQ DAY. EVERY day
+  // is tappable — picking any day goes straight into the
+  // check for that day (enteredDay set), so a check or
+  // requisition made on an off-schedule day can be reopened
+  // and taken off; the check's "← Calendar" row comes back
+  // here. The calendar's month can be paged back and forth;
+  // it opens on the current month.
+  const [enteredDay, setEnteredDay] = useState<Date | null>(null);
+  const [calMonth, setCalMonth] = useState(() => {
+    const n = new Date();
+    return { y: n.getFullYear(), m: n.getMonth() };
+  });
+  // Inventory Checks collapsibles: the weekly cycle-count
+  // panel, the freezer check, the recent checks list and the
+  // Finish summary's par groups all start COLLAPSED when the
+  // app is launched — empty sets / false by default, view-only
+  // state that never affects counting. The check itself shows
+  // no item list at all (Derek's request — the flat walk list
+  // and the MEDICAL / GENERAL SUPPLIES dropdowns are removed).
   const [summaryExpanded, setSummaryExpanded] = useState<Set<string>>(
     new Set(),
   );
   const [weeklyOpen, setWeeklyOpen] = useState(false);
   const [freezerOpen, setFreezerOpen] = useState(false);
   const [recentOpen, setRecentOpen] = useState(false);
-  function toggleCheckGroup(category: string) {
-    setExpandedGroups((prev) => {
-      const next = new Set(prev);
-      if (next.has(category)) next.delete(category);
-      else next.add(category);
-      return next;
-    });
+  // The day's saved requisition forms sit under ONE
+  // collapsible "Saved requisition form" header (Derek,
+  // 2026-11-19). It starts OPEN — on a completed day the
+  // panels' Edit buttons are the way into the day, so they
+  // stay one tap away — and collapses to tidy the day view.
+  const [savedFormsOpen, setSavedFormsOpen] = useState(true);
+  // Swipe-to-delete on a saved-form panel (Derek, 2026-11-19):
+  // the day's saved requisitions — completed or outstanding —
+  // slide left onto the same red Delete box the Requisitions
+  // tab's shift-dropdown rows use, and deleting runs the same
+  // deleteBitRequisition: the requisition, its lines and its
+  // saved form go for good, and the day's ✓ Done on the
+  // calendar goes with it when no other requisition was sent
+  // that day (the Done marks derive from the sent
+  // requisitions on file, refreshed by the invalidation).
+  const [savedFormMsg, setSavedFormMsg] = useState<string | null>(
+    null,
+  );
+  const deleteSavedReq = useMutation({
+    mutationFn: async (req: BitRequisition) =>
+      await api.deleteBitRequisition({
+        businessId: business.id,
+        requisitionId: req.id,
+      }),
+    onSuccess: (res, req) => {
+      if (res.ok) {
+        forgetReqFormSave(business.id, req.id);
+        setSavedFormMsg(`Requisition ${req.reqNo} deleted.`);
+        if (editingReqId === req.id) setEditingReqId(null);
+        void queryClient.invalidateQueries({ queryKey: ["bit"] });
+      } else {
+        setSavedFormMsg(
+          res.error ?? "The requisition couldn't be deleted.",
+        );
+      }
+    },
+    onError: () =>
+      setSavedFormMsg("The requisition couldn't be deleted."),
+  });
+  // The "New requisition" dropdown (Derek, 2026-11-19): on a
+  // TFS day with no requisition done yet, the check's working
+  // area (Shift, search, barcode, counting, Finish) sits
+  // behind this dropdown at the top of the day view and starts
+  // collapsed; a day that already has its requisition shows
+  // the working area as before, no dropdown.
+  const [newReqOpen, setNewReqOpen] = useState(false);
+  // The uploaded SOG opened from the calendar blurb's SOG
+  // link (Derek, 2026-11-19): the link toggles the document
+  // open right under the blurb so it can be followed without
+  // leaving the calendar.
+  const [sogOpen, setSogOpen] = useState(false);
+  // A completed day unlocked for editing (Derek, 2026-11-19):
+  // a day that already has a completed requisition form is
+  // not a fresh check — its working area stays hidden until
+  // the day is entered through the edit of that requisition
+  // form: the Edit button on its saved-form panel here, or
+  // the same Edit button in the Requisitions tab, which lands
+  // here through enterDayRequest unlocked.
+  const [dayEditUnlocked, setDayEditUnlocked] = useState(false);
+  // The ONE requisition being edited in this day (Derek,
+  // 2026-11-19): set when the day is entered through a
+  // specific requisition's Edit button — in the Requisitions
+  // tab's shift dropdown, or on that requisition's own
+  // saved-form panel here. While it is set, the day shows
+  // only that requisition: its saved-form panel alone (its
+  // preview collapsed to start) and its own lines populated
+  // in the editing area below. A plain calendar tap clears
+  // it — the day then shows every saved requisition it has,
+  // as before.
+  const [editingReqId, setEditingReqId] = useState<number | null>(
+    null,
+  );
+  // The top of the day view, scrolled into view when a
+  // requisition's Edit lands here from the Requisitions tab,
+  // so the editing area for that requisition is what shows —
+  // not wherever the previous tab happened to be scrolled to.
+  const dayRootRef = useRef<HTMLDivElement | null>(null);
+  /** Enter a requisition's edit (shared by the day panel's
+      Edit button and the enterDayRequest effect): unlock the
+      completed day, name the one requisition being edited,
+      and populate the check's editing area with exactly that
+      requisition's lines — each line's item at the quantity
+      it was ordered at — so the check opens holding the
+      requisition being edited and nothing else. Its recorded
+      shift becomes the check's shift. */
+  function beginEditRequisition(req: BitRequisition) {
+    setEditingReqId(req.id);
+    setDayEditUnlocked(true);
+    const rec: Record<number, number> = {};
+    for (const line of req.lines) {
+      if (line.itemId != null && line.qtyOrdered > 0) {
+        rec[line.itemId] = line.qtyOrdered;
+      }
+    }
+    setNeeds(rec);
+    const s = (req.shift ?? "").trim().toUpperCase();
+    if (s === "A" || s === "B" || s === "C" || s === "D") {
+      setShift(s);
+    }
   }
   function toggleSummaryGroup(category: string) {
     setSummaryExpanded((prev) => {
@@ -3151,11 +6306,31 @@ function RoundsTab({
   const weeklySet = weeklyIds ? new Set(weeklyIds) : null;
 
   // The check runs by category: only the categories chosen in the
-  // setup questionnaire (plus any added later with Add Category)
+  // setup questionnaire (plus any added later with Add section)
   // are shown — the business's stored categories, nothing derived
   // from item rows.
-  const groupOf = (it: BitItem) => it.category;
   const bizGroups = business.categories;
+  // Section mapping (Beta 0.51): a search result's section
+  // label still uses the SAME sections the Inventory tab shows
+  // — for a requisition business with a manifest, the
+  // manifest's sections (for TFS: MEDICAL, STATIONARY, GENERAL
+  // SUPPLIES) via the shared bitSectionOf mapping. The check
+  // renders no sections and no item list (Derek's request: the
+  // MEDICAL and GENERAL SUPPLIES dropdown sections and the
+  // flat walk list are removed from Inventory Checks), and
+  // there is no category filter to pick one.
+  const manifestSections = useMemo(
+    () => bitManifestSections(bizGroups, manifestItems),
+    [manifestItems, bizGroups],
+  );
+  const useManifestSections = isTfs && manifestSections.length > 0;
+  const sectionOf = (it: BitItem): string =>
+    bitSectionOf(it, useManifestSections, manifestSections);
+  const groupOf = sectionOf;
+  // Hall-specific checks (Beta 0.32): a check walks THIS hall's
+  // active list only — `items` is exactly that list, and the
+  // full manifest never enters the check's scope (it lives on
+  // the Inventory tab now).
   const isFoodBusiness = isFoodAndBeverageType(business.type);
   const showFreezerCheck = isFoodBusiness && business.freezers.length > 0;
   // Fractional counting (Alpha 0.75, Bar / Pub profile): counts
@@ -3163,94 +6338,762 @@ function RoundsTab({
   // fill level. Every other business keeps whole-number counts.
   const fractional = business.needs.fractionalCounting;
 
-  // The check only covers inventory in the chosen groups.
-  const groupItems = items.filter((it) =>
-    bizGroups.includes(groupOf(it)),
-  );
+  // The check only covers inventory in the chosen groups. A
+  // manifest-section business files every active item under one
+  // of its sections (bitSectionOf always lands somewhere), so
+  // its whole active list is in scope; other businesses cover
+  // the items whose category is one of the business's groups.
+  const groupItems = useManifestSections
+    ? items
+    : items.filter((it) => bizGroups.includes(groupOf(it)));
   // A weekly cycle-count check (Alpha 0.85) is scoped to exactly
-  // its proposed set instead of the category filter.
+  // its proposed set; every other check walks its full scope —
+  // there is no category filter anymore.
   const scope = weeklySet
     ? items.filter((it) => weeklySet.has(it.id))
-    : groupFilter
-      ? groupItems.filter((it) => groupOf(it) === groupFilter)
-      : groupItems;
-  const countedCount = scope.filter((it) => counts[it.id] != null).length;
+    : groupItems;
+  // For TFS the check records amounts needed, not counts: an
+  // item is "entered" when an amount above zero stands for it.
+  const enteredFor = (it: BitItem) =>
+    isTfs ? (needValues[it.id] ?? 0) > 0 : counts[it.id] != null;
+  const countedCount = scope.filter(enteredFor).length;
   const searching = search.trim().length > 0;
-  const visible = scope.filter(
-    (it) =>
-      (!remainingOnly || counts[it.id] == null) &&
-      (!searching || bitItemMatchesSearch(search, it.name, it.sku)),
+  // No item list in a check (Derek's request): the flat walk
+  // list of counting rows is removed — items are reached only
+  // through the search bar's dropdown results and the barcode
+  // scan, whose rows count through the same state. The search
+  // never touches the check's scope or counts.
+  // "Items populate once counted" (Beta 0.31, To-Do item 18):
+  // the items entered in this check collect in a flat list
+  // below — the check's own short list, built as you go —
+  // empty until the first item is counted / flagged.
+  const enteredItems = useMemo(
+    () => sortBitItems(scope.filter(enteredFor), sortMode, isTfs),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [scope, counts, needValues, sortMode, isTfs],
   );
-  const groups = groupByCategory(visible);
+  // The items added to the list during this check, resolved
+  // against the check's live scope (the add invalidates the
+  // bit query, so the refreshed rows land here) in add order.
+  // Rendered as counting rows under the "Total items" line.
+  const addedItems = addedIds
+    .map((id) => scope.find((it) => it.id === id))
+    .filter((it): it is BitItem => it != null);
+  // "Straight to the need counter" (Derek's request): when
+  // the item just selected out of the search — added to the
+  // list, so it stands among the added rows under Total
+  // items, or counted from a search result, so it stands in
+  // the "In this check" panel — appears in either list,
+  // scroll its counting row into view and open its need /
+  // count box ready for the amount.
+  useEffect(() => {
+    if (focusAddedId == null) return;
+    if (
+      !addedItems.some((it) => it.id === focusAddedId) &&
+      !enteredItems.some((it) => it.id === focusAddedId)
+    )
+      return;
+    const id = focusAddedId;
+    setFocusAddedId(null);
+    requestAnimationFrame(() => {
+      document
+        .querySelector(`[data-check-row="${id}"]`)
+        ?.scrollIntoView({ behavior: "smooth", block: "center" });
+      setEditing({ id, text: "" });
+    });
+  }, [focusAddedId, addedItems, enteredItems]);
+  // Search results (Beta 0.51): the check's search reads the
+  // FULL inventory — the active list and the manifest together,
+  // exactly what the Inventory tab shows — never just this
+  // check's own scope, and it updates
+  // live as each keystroke (or dictated word) lands. Matching
+  // has wiggle room: every result is scored by how many of the
+  // query's words it matches (bitItemSearchScore) and ranked
+  // best-first, so a dictated phrase whose wording differs from
+  // the catalogue's ("50 millimeter oropharyngeal airway" for
+  // "AIRWAY, ORAL,GUEDEL,50MM") still surfaces the item instead
+  // of "no items". A result on the list AND in this check's
+  // scope renders with its counting row; a manifest result
+  // carries Add to list (the add card — a par step only for
+  // par-based businesses; on a requisition business the
+  // result's own Need counter is the add, straight onto the
+  // requisition list).
+  const searchWordCount = searching ? bitQueryWords(search).length : 0;
+  const scopeIds = useMemo(
+    () => new Set(scope.map((it) => it.id)),
+    [scope],
+  );
+  const searchResults = useMemo(() => {
+    if (!searching) return [];
+    const scored: { it: BitItem; score: number }[] = [];
+    for (const it of [...items, ...manifestItems]) {
+      const score = bitItemSearchScore(search, it.name, it.sku);
+      if (score > 0) scored.push({ it, score });
+    }
+    scored.sort(
+      (a, b) =>
+        b.score - a.score ||
+        Number(b.it.onList) - Number(a.it.onList) ||
+        Number(b.it.starred) - Number(a.it.starred) ||
+        a.it.name.localeCompare(b.it.name),
+    );
+    return scored;
+  }, [searching, search, items, manifestItems]);
+  // Voice update proposal (Derek's request): when the search
+  // text reads as an item in this check + an amount ("gloves
+  // need six"), the confirmation card at the top of the
+  // results proposes setting that item's Need (TFS) or Count
+  // to the amount — and the value changes ONLY when Confirm
+  // is tapped (confirmCheckVoiceUpdate below). Only items in
+  // this check's scope can be proposed; a manifest item still
+  // goes through Add to list first. When the item words match
+  // nothing in scope unambiguously, the closest scope items
+  // are offered as "Did you mean…?" suggestions instead.
+  const checkVoiceParse = useMemo(
+    () => parseVoiceUpdate(search),
+    [search],
+  );
+  const checkVoiceProposal = useMemo(() => {
+    if (!checkVoiceParse) return null;
+    if (voiceDismissedFor != null && voiceDismissedFor === search)
+      return null;
+    const picked =
+      voicePicked && voicePicked.text === search
+        ? (scope.find((it) => it.id === voicePicked.id) ?? null)
+        : null;
+    const item =
+      picked ??
+      bestVoiceMatch(checkVoiceParse.phrase, scope, (p, it) =>
+        bitItemSearchScore(p, it.name, it.sku),
+      );
+    if (!item) return null;
+    const current = isTfs
+      ? (needValues[item.id] ?? 0)
+      : (counts[item.id] ?? item.onHand);
+    const target =
+      checkVoiceParse.mode === "add"
+        ? current + checkVoiceParse.amount
+        : checkVoiceParse.mode === "subtract"
+          ? Math.max(0, current - checkVoiceParse.amount)
+          : checkVoiceParse.amount;
+    return {
+      item,
+      current,
+      target,
+      mode: checkVoiceParse.mode,
+      amount: checkVoiceParse.amount,
+    };
+  }, [
+    checkVoiceParse,
+    voiceDismissedFor,
+    search,
+    voicePicked,
+    scope,
+    isTfs,
+    needValues,
+    counts,
+  ]);
+  const checkVoiceSuggestions = useMemo(() => {
+    if (!checkVoiceParse || checkVoiceProposal) return [];
+    if (voiceDismissedFor != null && voiceDismissedFor === search)
+      return [];
+    return scope
+      .map((it) => ({
+        it,
+        score: bitItemSearchScore(checkVoiceParse.phrase, it.name, it.sku),
+      }))
+      .filter((s) => s.score > 0)
+      .sort(
+        (a, b) => b.score - a.score || a.it.name.localeCompare(b.it.name),
+      )
+      .slice(0, 3)
+      .map((s) => s.it);
+  }, [
+    checkVoiceParse,
+    checkVoiceProposal,
+    voiceDismissedFor,
+    search,
+    scope,
+  ]);
+  const confirmCheckVoiceUpdate = () => {
+    if (!checkVoiceProposal) return;
+    const { item, target } = checkVoiceProposal;
+    if (isTfs) setNeed(item.id, target);
+    else setCount(item.id, target);
+    markVoiceEntered(item.id, voiceOriginRef.current);
+    setVoiceDismissedFor(search);
+    setVoicePicked(null);
+  };
+  // The search results dropdown's open state: it shows while
+  // the bar holds text, unless a tap away dismissed it for
+  // exactly this text. Tap-away dismissal (Derek's request)
+  // closes it from anywhere outside the search bar's wrapper —
+  // but never while a voice-counting confirmation card or its
+  // "Did you mean…?" picker is showing: that card closes only
+  // on its own Confirm or Cancel.
+  const searchDropdownOpen = searching && searchDismissedFor !== search;
+  const checksSearchRef = useRef<HTMLDivElement | null>(null);
+  useTapAwayDismiss(
+    searchDropdownOpen &&
+      !checkVoiceProposal &&
+      checkVoiceSuggestions.length === 0,
+    checksSearchRef,
+    () => setSearchDismissedFor(search),
+  );
+  // Tap-out ends a voice session too (Derek, 2026-11-28): the
+  // same tap away from the search bar's area that dismisses
+  // the dropdown and the keyboard also turns the microphone
+  // off — capture stops and the bar keeps the words it holds.
+  // It carries the dropdown's own protection: never while a
+  // voice-counting confirmation card or its "Did you mean…?"
+  // picker is showing. Covers both session shapes — a live
+  // recognizer (voiceListening) and the armed keyboard-
+  // dictation hint (voiceHint), which the tap-out disarms.
+  useTapAwayDismiss(
+    (voiceListening || voiceHint) &&
+      !checkVoiceProposal &&
+      checkVoiceSuggestions.length === 0,
+    checksSearchRef,
+    () => {
+      stopVoiceSearch();
+      setVoiceHint(false);
+    },
+  );
+  // ---- Barcode scan (Beta 0.20; decoder fixed in Beta 0.21) --------
+  // A barcode reader for the check, working the same way as the
+  // receipt scan: examine an image and cross-reference what it
+  // holds. Three ways in — a live camera view, a photo, or a
+  // typed / pasted code. Decoding runs through barcodeDecode.ts:
+  // the platform's BarcodeDetector where the browser offers one,
+  // and a bundled ZXing decoder everywhere else — Safari has no
+  // BarcodeDetector, so before Beta 0.21 the camera button on an
+  // iPhone stopped at "Camera scanning isn't available here"
+  // even though the camera itself works there. A photo the app
+  // still can't decode goes to scanBitBarcode, whose model read
+  // pulls the printed digits, any SKU / Material # and the
+  // label's product name off the image.
+  // The server cross-references against the business's SKUs /
+  // Material #s and item names, on the list and in the manifest.
+  // A scan records nothing: a matched on-list item can be counted
+  // right from its result card, through the same counts state the
+  // item rows use.
+  const [barcodeCode, setBarcodeCode] = useState("");
+  const [barcodeResult, setBarcodeResult] =
+    useState<BitBarcodeScan | null>(null);
+  const [barcodeError, setBarcodeError] = useState<string | null>(null);
+  const [barcodeNote, setBarcodeNote] = useState<string | null>(null);
+  const [barcodeCameraOn, setBarcodeCameraOn] = useState(false);
+  // Unrecognized-barcode follow-ups (Derek, 2026-11-19): whether
+  // the manual add-to-inventory form is open inside the scan's
+  // no-match card, and the name of an item just added that way
+  // (shown as the card's confirmation, with a jump into the
+  // check so it can be counted on the spot).
+  const [barcodeManualAddOpen, setBarcodeManualAddOpen] =
+    useState(false);
+  const [barcodeManualAdded, setBarcodeManualAdded] = useState<
+    string | null
+  >(null);
+  // The barcode dropdown under the Category row (Alpha
+  // 0.23): closed until tapped open.
+  const [barcodeOpen, setBarcodeOpen] = useState(false);
+  // The located barcode's highlight box (fractions of the
+  // camera frame), reported by the live decoder while it locks
+  // on; null while it's still looking.
+  const [barcodeFound, setBarcodeFound] = useState<BarcodeBox | null>(
+    null,
+  );
+  const barcodeVideoRef = useRef<HTMLVideoElement | null>(null);
+  const barcodeStreamRef = useRef<MediaStream | null>(null);
+  const barcodeDecodeStopRef = useRef<(() => void) | null>(null);
+  // Camera zoom (Derek, 2026-11-19): pinch on the viewfinder
+  // or the slider under it; the camera's own zoom where the
+  // device offers it, digital centre-zoom otherwise — the
+  // live decode maps the framed region through the zoom, so
+  // the zoomed view is what gets scanned and snapped.
+  const barcodeZoom = useCameraZoom();
+  // The camera block, scrolled into view when the camera
+  // opens (Derek, 2026-11-19) so the capture area is on
+  // screen without hunting for it.
+  const barcodeFinderRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!barcodeCameraOn) return;
+    const t = window.setTimeout(() => {
+      barcodeFinderRef.current?.scrollIntoView({
+        behavior: "smooth",
+        block: "center",
+      });
+    }, 80);
+    return () => window.clearTimeout(t);
+  }, [barcodeCameraOn]);
+  // The photo behind a code-only scan: when a photo the app
+  // decoded itself comes back with no match, the photo itself is
+  // sent for the full read (its printed SKU / Material # and the
+  // label's product name) before "no match" is reported — the
+  // check that the right info was extracted from the barcode.
+  const barcodePhotoFileRef = useRef<File | null>(null);
 
-  const finish = useMutation({
-    mutationFn: async () =>
-      await api.finishBitRound({
+  const barcodeScan = useMutation({
+    mutationFn: async (input: {
+      code: string | null;
+      image: { dataBase64: string; mimeType: string } | null;
+    }) =>
+      await api.scanBitBarcode({
         businessId: business.id,
-        // Requisition-business rounds store the shift letter as the
-        // counter identity; every other business stores the
-        // counter's name.
-        counterName: usesRequisition ? shift : counterName.trim(),
-        // The filter names one of the business's categories; the
-        // server scopes the check to that category. A weekly
-        // cycle-count check (Alpha 0.85) instead sends its exact
-        // proposed item set, and the server scopes to that.
-        zoneFilter: weeklyIds
-          ? "This week's count"
-          : groupFilter || null,
-        itemIds: weeklyIds,
-        counts: Object.entries(counts)
-          .filter(([id]) =>
-            scope.some((it) => it.id === Number(id)),
-          )
-          .map(([id, counted]) => ({ itemId: Number(id), counted })),
-        freezerTemps: showFreezerCheck
-          ? business.freezers.map((f) => {
-              const raw = (temps[f] ?? "").trim();
-              const v = raw === "" ? null : Number(raw);
-              return {
-                freezer: f,
-                tempC: v != null && Number.isFinite(v) ? v : null,
-              };
-            })
-          : [],
+        code: input.code,
+        image: input.image,
       }),
-    onSuccess: (res) => {
-      setSummary(res);
-      setSummaryShift(usesRequisition ? shift : null);
+    onSuccess: (res, variables) => {
+      if (res.ok) {
+        // No match from a photo's decoded code alone: fall back
+        // to the full photo read before reporting no match. The
+        // fallback's own result lands through this same handler
+        // (its variables carry the image, so it can't loop).
+        const photoFile = barcodePhotoFileRef.current;
+        if (
+          res.matchedItemId == null &&
+          variables.image == null &&
+          photoFile
+        ) {
+          barcodePhotoFileRef.current = null;
+          setBarcodeNote(
+            "The code alone matched nothing — reading the photo itself for the printed SKU and the label's name…",
+          );
+          void (async () => {
+            const image = await prepareManifestImage(photoFile);
+            barcodeScan.mutate({
+              code: res.code ?? variables.code,
+              image,
+            });
+          })();
+          return;
+        }
+        barcodePhotoFileRef.current = null;
+        setBarcodeNote(null);
+        setBarcodeResult(res);
+        setBarcodeManualAddOpen(false);
+        setBarcodeManualAdded(null);
+        setBarcodeError(null);
+        if (res.code) setBarcodeCode(res.code);
+      } else {
+        barcodePhotoFileRef.current = null;
+        setBarcodeNote(null);
+        setBarcodeResult(null);
+        setBarcodeError(res.error ?? "That barcode couldn't be read.");
+      }
+    },
+    onError: () => {
+      barcodePhotoFileRef.current = null;
+      setBarcodeNote(null);
+      setBarcodeError("That scan couldn't be completed. Try again.");
+    },
+  });
+
+  function stopBarcodeCamera() {
+    barcodeDecodeStopRef.current?.();
+    barcodeDecodeStopRef.current = null;
+    barcodeStreamRef.current?.getTracks().forEach((t) => t.stop());
+    barcodeStreamRef.current = null;
+    barcodeZoom.detach();
+    setBarcodeCameraOn(false);
+    setBarcodeFound(null);
+  }
+  useEffect(() => stopBarcodeCamera, []);
+
+  async function startBarcodeCamera() {
+    // Only a device with no camera API at all is truly
+    // unavailable now: decoding no longer depends on the
+    // platform's BarcodeDetector (see barcodeDecode.ts).
+    if (!barcodeCameraSupported()) {
+      setBarcodeError(
+        "Camera scanning isn't available here — upload a photo of the barcode or type its code instead.",
+      );
+      return;
+    }
+    // Camera permission is ask-once-and-remember (Derek,
+    // 2026-11-28): a grant already in place opens the camera
+    // with no prompt (getUserMedia just returns the stream);
+    // only a grant revoked in the phone's settings is stopped
+    // here, with the reason said plainly.
+    if ((await devicePermissionState("camera")) === "denied") {
+      setBarcodeError(
+        devicePermissionDeniedMessage(
+          "camera",
+          "upload a photo of the barcode or type its code instead",
+        ),
+      );
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: "environment",
+          // Ask for the camera's higher resolutions: pattern
+          // detection reads the whole view from a normal
+          // holding distance, so the label's pixels come from
+          // the sensor, not from moving in close.
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+        },
+      });
+      barcodeStreamRef.current = stream;
+      // The stream is attached and the live decode started by
+      // the effect below, once the viewfinder has mounted —
+      // not from here.
+      setBarcodeError(null);
+      setBarcodeCameraOn(true);
+    } catch (e) {
+      setBarcodeError(
+        e instanceof DOMException && e.name === "NotAllowedError"
+          ? devicePermissionDeniedMessage(
+              "camera",
+              "upload a photo of the barcode or type its code instead",
+            )
+          : "The camera couldn't be opened — upload a photo of the barcode or type its code instead.",
+      );
+    }
+  }
+
+  // Attach the stream and start the live decode once the
+  // viewfinder is on screen. This effect runs after the
+  // <video> element has mounted, so the element is always
+  // there to receive the stream — the same pattern the HIT
+  // numbers scanner uses. The previous version attached from
+  // a requestAnimationFrame callback in startBarcodeCamera:
+  // the frame could fire before the element mounted (most
+  // reliably just after the system camera-permission prompt),
+  // the attach then found no element and silently stopped the
+  // camera it had just started — or left the view sitting
+  // there with no decode loop behind it, so the zoom worked
+  // and the frame showed but the looking highlight never
+  // appeared and nothing ever scanned (Derek's phone report,
+  // 2026-11-19). If the element or stream is somehow missing
+  // here, the failure is said out loud, never silent.
+  useEffect(() => {
+    if (!barcodeCameraOn) return;
+    const video = barcodeVideoRef.current;
+    const stream = barcodeStreamRef.current;
+    if (!video || !stream) {
+      stopBarcodeCamera();
+      setBarcodeError(
+        "The camera couldn't be opened — upload a photo of the barcode or type its code instead.",
+      );
+      return;
+    }
+    video.srcObject = stream;
+    barcodeZoom.attachStream(stream);
+    void video.play().catch(() => undefined);
+    barcodeDecodeStopRef.current = startLiveBarcodeDecode(
+      video,
+      (code) => {
+        stopBarcodeCamera();
+        setBarcodeCode(code);
+        setBarcodeResult(null);
+        setBarcodeNote(null);
+        barcodePhotoFileRef.current = null;
+        barcodeScan.mutate({ code, image: null });
+      },
+      (box) => setBarcodeFound(box),
+      { getDigitalZoom: () => barcodeZoom.digitalZoom },
+    );
+    return () => {
+      barcodeDecodeStopRef.current?.();
+      barcodeDecodeStopRef.current = null;
+    };
+    // barcodeZoom's attachStream is stable across renders;
+    // the decode starts once per camera opening.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [barcodeCameraOn]);
+
+  // Snap a photo from the live camera view: the fallback for a
+  // label the live feed keeps missing. The frame goes through
+  // the exact photo path an uploaded photo takes (decode in the
+  // app, then the server's read of the photo itself). With a
+  // digital zoom on the view, the photo is the zoomed view —
+  // the centre crop the user is actually looking at (with the
+  // camera's own zoom the frame already is the zoomed view).
+  async function snapBarcodePhoto() {
+    const video = barcodeVideoRef.current;
+    if (!video || video.videoWidth === 0) {
+      setBarcodeError(
+        "The camera view isn't ready yet — give it a second and try again.",
+      );
+      return;
+    }
+    const visible = digitalZoomRegion(
+      { x: 0, y: 0, w: 1, h: 1 },
+      barcodeZoom.digitalZoom,
+    );
+    const sx = visible.x * video.videoWidth;
+    const sy = visible.y * video.videoHeight;
+    const sw = visible.w * video.videoWidth;
+    const sh = visible.h * video.videoHeight;
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(sw));
+    canvas.height = Math.max(1, Math.round(sh));
+    const c2d = canvas.getContext("2d");
+    if (!c2d) return;
+    c2d.drawImage(
+      video,
+      sx,
+      sy,
+      sw,
+      sh,
+      0,
+      0,
+      canvas.width,
+      canvas.height,
+    );
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, "image/jpeg", 0.92),
+    );
+    stopBarcodeCamera();
+    if (!blob) {
+      setBarcodeError(
+        "That photo couldn't be taken — upload a photo of the barcode instead.",
+      );
+      return;
+    }
+    const file = new File([blob], "barcode-photo.jpg", {
+      type: "image/jpeg",
+    });
+    void handleBarcodePhoto(file);
+  }
+
+  // A barcode photo: decode it in the app first (the platform
+  // detector where offered, the bundled ZXing decoder otherwise
+  // — fast, and the code is exact); when neither finds a code,
+  // the photo itself goes to the server, whose read pulls the
+  // digits printed under the barcode, any other printed SKU /
+  // Material #, and the product name on the label — the same
+  // examine-the-image process as the receipt scan. When the
+  // decoded code alone matches nothing, the photo follows for
+  // that full read before "no match" is reported (see the
+  // barcodeScan onSuccess), so a name on the label still gets its
+  // chance to cross-reference.
+  async function handleBarcodePhoto(file: File) {
+    setBarcodeError(null);
+    setBarcodeNote(null);
+    setBarcodeResult(null);
+    barcodePhotoFileRef.current = null;
+    try {
+      const bitmap = await createImageBitmap(file);
+      try {
+        const code = await decodeBarcodeFromBitmap(bitmap);
+        if (code) {
+          setBarcodeCode(code);
+          barcodePhotoFileRef.current = file;
+          barcodeScan.mutate({ code, image: null });
+          return;
+        }
+      } finally {
+        bitmap.close();
+      }
+    } catch {
+      // Fall through to the server read of the photo itself.
+    }
+    const image = await prepareManifestImage(file);
+    barcodeScan.mutate({ code: null, image });
+  }
+
+  // Finishing a check (offline counting, 2026-11-27 build):
+  // the payload is built once, exactly as it would be sent.
+  // Online it goes straight to finishBitRound and the summary
+  // is the server's, as before. With no connection — or while
+  // earlier counts are still waiting in the outbox, so the
+  // replay order stays exact — the SAME payload is recorded in
+  // the on-device outbox under the op id minted for the attempt
+  // and replays when the connection returns; the check closes
+  // the same way, with a note that it's saved on this device
+  // (the sync confirmation replaces the summary later — a TFS
+  // check's requisition review pop-up can't open for a check
+  // that hasn't synced yet; its needs stand on the Requisition
+  // tab once it lands). A send that dies on the way queues the
+  // same way — the op id makes the replay safe.
+  const buildFinishPayload = () => ({
+    businessId: business.id,
+    // TFS rounds store the shift letter as the counter
+    // identity; every other business stores the counter's name.
+    counterName: isTfs ? shift : counterName.trim(),
+    // No category filter anymore: a normal check sends no
+    // zone filter and the server scopes it to the business's
+    // whole list. A weekly cycle-count check (Alpha 0.85)
+    // instead sends its exact proposed item set, and the
+    // server scopes to that.
+    zoneFilter: weeklyIds ? "This week's count" : null,
+    itemIds: weeklyIds ?? null,
+    counts: isTfs
+      ? []
+      : Object.entries(counts)
+          .filter(([id]) => scope.some((it) => it.id === Number(id)))
+          .map(([id, counted]) => ({
+            itemId: Number(id),
+            counted,
+            // Logged as a "Voice entry" in the Finish
+            // summary when a confirmed voice update set it.
+            viaVoice: voiceIds.has(Number(id)),
+          })),
+    // Beta 0.24: TFS sends the amount needed for the order
+    // for every item in the check's scope (0 = not needed)
+    // instead of counts — the crew doesn't count the whole
+    // inventory, they flag what to order and how much.
+    needs: isTfs
+      ? scope.map((it) => ({
+          itemId: it.id,
+          qty: needValues[it.id] ?? 0,
+          viaVoice: voiceIds.has(it.id),
+        }))
+      : null,
+    freezerTemps: showFreezerCheck
+      ? business.freezers.map((f) => {
+          const raw = (temps[f] ?? "").trim();
+          const v = raw === "" ? null : Number(raw);
+          return {
+            freezer: f,
+            tempC: v != null && Number.isFinite(v) ? v : null,
+          };
+        })
+      : [],
+  });
+  const finishCheck = () => {
+    const payload = buildFinishPayload();
+    const opId = mintOpId();
+    const clearCheck = () => {
       setRecountOpenItemId(null);
       setCounts({});
+      setNeeds(null);
+      setVoiceIds(new Set());
       setTemps({});
       setFinishError(null);
       // A finished weekly check clears the weekly scope; the
-      // snapshots it just wrote move the proposal forward.
+      // snapshots it writes move the proposal forward.
       setWeeklyIds(null);
-      // The requisition review pop-up opens the moment the check
-      // finishes: the counts just written back decide the draft
-      // (counted items at their new on-hand, everything else as
-      // it stands), built exactly the way the Requisition tab
-      // builds it. No draft — nothing at or below par — no pop-up.
-      if (usesRequisition) {
-        const countedById = new Map(
-          res.countedItems.map((ci) => [ci.itemId, ci.counted]),
-        );
-        const effective = items.map((it) => {
-          const counted = countedById.get(it.id);
-          return counted != null ? { ...it, onHand: counted } : it;
-        });
-        const lines = buildReqAutoLines(
-          effective,
-          resubmittedLines,
-          draftExtras,
-        ).filter((l) => l.qty >= 1);
-        if (lines.length > 0) setReviewLines(lines);
-      }
-      void queryClient.invalidateQueries({ queryKey: ["bit"] });
-      void queryClient.invalidateQueries({ queryKey: ["bit-weekly"] });
-    },
-    onError: () =>
-      setFinishError("The check didn't save. Please try again."),
-  });
+    };
+    const queueIt = () => {
+      enqueueOutbox({
+        id: opId,
+        kind: "bitCheck",
+        businessId: payload.businessId,
+        counterName: payload.counterName,
+        zoneFilter: payload.zoneFilter,
+        itemIds: payload.itemIds,
+        counts: payload.counts,
+        needs: payload.needs,
+        freezerTemps: payload.freezerTemps,
+        label: isTfs
+          ? `Inventory check at ${business.name} — order needs`
+          : `Inventory check at ${business.name} — ${payload.counts.length} items counted`,
+      });
+      clearCheck();
+      setCheckSavedNote(true);
+    };
+    if (navigator.onLine === false || outboxPendingCount() > 0) {
+      queueIt();
+      return;
+    }
+    setFinishBusy(true);
+    void api
+      .finishBitRound({ ...payload, clientOpId: opId })
+      .then((res) => {
+        setSummary(res);
+        setSummaryShift(isTfs ? shift : null);
+        clearCheck();
+        // The requisition review pop-up opens the moment the
+        // check finishes: the draft is the amounts the check
+        // just flagged as needed, at exactly those quantities,
+        // built exactly the way the Requisition tab builds it.
+        // No draft — nothing flagged — no pop-up.
+        if (isTfs) {
+          const lines = buildReqNeedLines(
+            items,
+            res.neededItems,
+            resubmittedLines,
+            draftExtras,
+          ).filter((l) => l.qty >= 1);
+          if (lines.length > 0) setReviewLines(lines);
+        }
+        void queryClient.invalidateQueries({ queryKey: ["bit"] });
+        void queryClient.invalidateQueries({ queryKey: ["bit-weekly"] });
+      })
+      .catch(() => queueIt())
+      .finally(() => setFinishBusy(false));
+  };
+
+  // The in-progress check draft (offline counting, 2026-11-27
+  // build): while a check is being walked, every count, need,
+  // temperature and the counter identity persist on the device
+  // as they're entered — the count is on the device the moment
+  // it's tapped — and come back if the app closes or reloads
+  // mid-check. Keyed by business and by the day being checked
+  // (the calendar day for TFS, the open check otherwise). A
+  // requisition-day edit (enterDayRequest) is server-backed
+  // already, so it neither reads nor writes a draft.
+  const draftDayKey = enteredDay ? dayKeyInZone(enteredDay) : "open";
+  const checkDraftKey = `hitbit-bit-check-draft-v1-${business.id}-${draftDayKey}`;
+  const checkDraftActive = enterDayRequest == null;
+  const restoredDraftKey = useRef<string | null>(null);
+  useEffect(() => {
+    if (!checkDraftActive) return;
+    if (restoredDraftKey.current === checkDraftKey) return;
+    restoredDraftKey.current = checkDraftKey;
+    try {
+      const raw = window.localStorage.getItem(checkDraftKey);
+      if (!raw) return;
+      const d = JSON.parse(raw) as {
+        counts?: Record<number, number>;
+        needs?: Record<number, number> | null;
+        temps?: Record<string, string>;
+        counterName?: string;
+        shift?: string;
+        weeklyIds?: number[] | null;
+        addedIds?: number[];
+        voiceIds?: number[];
+      };
+      setCounts(d.counts ?? {});
+      setNeeds(d.needs ?? null);
+      setTemps(d.temps ?? {});
+      if (typeof d.counterName === "string")
+        setCounterName(d.counterName);
+      if (typeof d.shift === "string") setShift(d.shift);
+      setWeeklyIds(d.weeklyIds ?? null);
+      setAddedIds(d.addedIds ?? []);
+      setVoiceIds(new Set(d.voiceIds ?? []));
+    } catch {
+      // An unreadable draft is simply no draft.
+    }
+  }, [checkDraftKey, checkDraftActive]);
+  useEffect(() => {
+    if (!checkDraftActive) return;
+    // Never overwrite a stored draft before it was restored.
+    if (restoredDraftKey.current !== checkDraftKey) return;
+    try {
+      window.localStorage.setItem(
+        checkDraftKey,
+        JSON.stringify({
+          counts,
+          needs,
+          temps,
+          counterName,
+          shift,
+          weeklyIds,
+          addedIds,
+          voiceIds: [...voiceIds],
+        }),
+      );
+    } catch {
+      // Storage unavailable: the check still works this session.
+    }
+  }, [
+    checkDraftActive,
+    checkDraftKey,
+    counts,
+    needs,
+    temps,
+    counterName,
+    shift,
+    weeklyIds,
+    addedIds,
+    voiceIds,
+  ]);
 
   function setCount(id: number, value: number) {
     setCounts((prev) => ({
@@ -3265,13 +7108,812 @@ function RoundsTab({
   function commitEdit(id: number) {
     if (!editing) return;
     const v = Number(editing.text);
-    if (editing.text.trim() !== "" && Number.isFinite(v)) setCount(id, v);
+    if (editing.text.trim() !== "" && Number.isFinite(v)) {
+      // TFS boxes hold the amount needed; everyone else's hold
+      // a count.
+      const it = items.find((x) => x.id === id);
+      const wasEntered = it ? enteredFor(it) : false;
+      if (isTfs) setNeed(id, v);
+      else setCount(id, v);
+      // A hand-typed value is a manual entry, even on an item
+      // a voice update set earlier.
+      markVoiceEntered(id, false);
+      // Typing the amount for a search result selects it the
+      // same way the steppers do (see checkItemRow): the
+      // search depopulates so the next search starts at once.
+      if (it && searching && !wasEntered && (isTfs ? v > 0 : true))
+        selectFromSearch(it);
+    }
     setEditing(null);
   }
+
+  // One check row (Beta 0.51: shared by the category walk and
+  // the live search results, so an in-scope item counts the
+  // same way wherever it is found).
+  function checkItemRow(
+    it: BitItem,
+    plainName = false,
+    fromSearch = false,
+  ) {
+    // TFS rows hold the amount needed for the order;
+    // everyone else's hold a count (Beta 0.24).
+    const counted = isTfs ? needValues[it.id] : counts[it.id];
+    const isCounted =
+      counted != null && (!isTfs || counted > 0);
+    const applyEntered = (v: number) => {
+      const wasEntered = isTfs
+        ? (needValues[it.id] ?? 0) > 0
+        : counts[it.id] != null;
+      if (isTfs) setNeed(it.id, v);
+      else setCount(it.id, v);
+      // The steppers are manual entries: they clear any
+      // voice-entry mark the item was carrying.
+      markVoiceEntered(it.id, false);
+      // Counting a search result selects it into the check
+      // (Derek's request): the first entry from the dropdown
+      // depopulates the search bar so the next search can
+      // start at once, and the view lands on the item's row
+      // in the check, where counting continues.
+      if (fromSearch && !wasEntered && (isTfs ? v > 0 : true))
+        selectFromSearch(it);
+    };
+    return (
+      <SwipeToDeleteRow
+        key={it.id}
+        itemName={it.name}
+        onDelete={() => removeFromCheck(it)}
+      >
+      <div
+        data-check-row={it.id}
+        className="flex items-center gap-2.5 rounded-3xl px-3 py-2"
+        style={{
+          opacity: isCounted ? 0.75 : 1,
+          backgroundColor: "var(--surface-alt)",
+        }}
+      >
+        {/* Template item card (template-led rebuild, Derek,
+            2026-11-27): the counting row rides in the
+            template's item-card shape, led by the item's
+            category chip — the same card the Inventory tab's
+            rows wear. The counting controls inside it are
+            unchanged. */}
+        <BitCatChip
+          color={catColor(business.colors, groupOf(it))}
+          name={groupOf(it)}
+        />
+        <div className="min-w-0 flex-1">
+          {/* Item name sized to the width its row box gives
+              it (the space beside the steppers), growing up
+              to 18px at most (a bit under the category font size) and
+              shrinking to fit in full — Derek's request, same
+              as the Inventory tab rows. In the search-results
+              dropdown the name instead renders at ONE plain
+              fixed size (plainName): the fit-to-width scaling
+              made neighbouring results jump between sizes —
+              big, small, tiny — which Derek found hard to
+              read, so the dropdown's names all sit at the same
+              15px semibold and wrap when long, over the same
+              small muted section · unit line as every other
+              row. */}
+          <div className="flex min-w-0 items-start gap-1">
+            <div className="min-w-0 flex-1">
+              {plainName ? (
+                <span className="block text-[15px] font-semibold leading-snug text-[var(--text)]">
+                  {it.name}
+                </span>
+              ) : (
+                <FitItemName text={it.name} />
+              )}
+            </div>
+            <TagChips tags={it.tags} />
+          </div>
+          {/* Compact row (Derek's request): the item row
+              itself decides the row's height — the Edit sits
+              right beside the section · unit line on the same
+              line, and the small text controls drop the 48px
+              height floor (min-h-0) so nothing stretches the
+              row past its own content. */}
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+            <p className="text-xs text-[var(--dim)]">
+              {groupOf(it)} · {it.unit}
+            </p>
+            <button
+              type="button"
+              aria-label={`Edit ${it.name}`}
+              className="min-h-0 px-1 text-xs font-bold"
+              style={{ color: "var(--accent)" }}
+              onClick={() => setEditPopupItem(it)}
+            >
+              Edit
+            </button>
+            {!isTfs && (
+              <button
+                type="button"
+                className="min-h-0 px-1 text-xs font-bold"
+                style={{ color: "var(--accent)" }}
+                onClick={() => {
+                  const wasEntered = counts[it.id] != null;
+                  setCount(it.id, it.onHand);
+                  markVoiceEntered(it.id, false);
+                  if (fromSearch && !wasEntered) selectFromSearch(it);
+                }}
+              >
+                Matches book count
+              </button>
+            )}
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            aria-label={`${isTfs ? "Decrease amount needed for" : "Decrease count for"} ${it.name}`}
+            // Compact steppers (Derek's request): the tabs
+            // fit the item row instead of sizing it — 36px
+            // visible, with the .hit24 overlay keeping the
+            // tappable area at the 48px standard.
+            className="hit24 h-9 w-9 min-h-0 shrink-0 rounded-full text-base font-bold"
+            style={{ backgroundColor: "var(--surface-alt)" }}
+            disabled={!isCounted || counted <= 0}
+            onClick={() => applyEntered((counted ?? 0) - 1)}
+          >
+            −
+          </button>
+          {editing?.id === it.id ? (
+            <input
+              {...FIELDS.finishBitRound.counts.counted}
+              type="number"
+              step={fractional ? 0.1 : 1}
+              autoFocus
+              aria-label={`${isTfs ? "Exact amount needed for" : "Exact count for"} ${it.name}`}
+              value={editing.text}
+              onChange={(e) =>
+                setEditing({ id: it.id, text: e.target.value })
+              }
+              onBlur={() => commitEdit(it.id)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") commitEdit(it.id);
+              }}
+              className="min-h-0 w-14 rounded-lg border px-1 py-1 text-center text-sm font-bold"
+              style={{
+                borderColor: "var(--accent)",
+                backgroundColor: "var(--surface)",
+              }}
+            />
+          ) : (
+            <button
+              type="button"
+              aria-label={`${isTfs ? "Enter amount needed for" : "Enter count for"} ${it.name}`}
+              className="min-h-0 min-w-14 rounded-lg px-2 py-1 text-center text-sm font-bold"
+              style={{
+                backgroundColor: isCounted
+                  ? "var(--ok-bg)"
+                  : "var(--unknown-bg)",
+                color: isCounted
+                  ? "var(--ok-text)"
+                  : "var(--unknown-text)",
+              }}
+              onClick={() =>
+                setEditing({
+                  id: it.id,
+                  text: isCounted ? String(counted) : "",
+                })
+              }
+            >
+              {isCounted
+                ? fmtCount(counted)
+                : isTfs
+                  ? "Need"
+                  : "Count"}
+            </button>
+          )}
+          <button
+            type="button"
+            aria-label={`${isTfs ? "Increase amount needed for" : "Increase count for"} ${it.name}`}
+            className="hit24 h-9 w-9 min-h-0 shrink-0 rounded-full text-base font-bold"
+            style={{ backgroundColor: "var(--surface-alt)" }}
+            onClick={() => applyEntered((counted ?? 0) + 1)}
+          >
+            +
+          </button>
+        </div>
+      </div>
+      </SwipeToDeleteRow>
+    );
+  }
+
+  // Requisition days (SOG F-SUPP "Supplies and Ordering"):
+  // the Duty Officer takes the Fire Station Supply Inventory
+  // on the Sunday shift, and ordering Sundays alternate by
+  // Command — East and South order on the 1st and 3rd
+  // Sundays of the month, North and West on the 2nd and 4th.
+  // A division recorded with its command named ("East
+  // Command") picks its pair from the name; no command named
+  // falls back to the 1st-and-3rd pair — this requisition
+  // flow is Station 226's, and 226 is East Command.
+  const divisionText = (business.division ?? "").toLowerCase();
+  const secondFourthSundays = /\b(north|west)\b/.test(divisionText);
+  function isRequisitionDay(d: Date): boolean {
+    if (d.getDay() !== 0) return false;
+    const nthSunday = Math.ceil(d.getDate() / 7);
+    return secondFourthSundays
+      ? nthSunday === 2 || nthSunday === 4
+      : nthSunday === 1 || nthSunday === 3;
+  }
+  // Done days (Derek's rule): the calendar's green ✓ marks
+  // a day only when a requisition was actually SENT for it —
+  // sent to populate the filled form (the review pop-up's
+  // "Approve & save form" after a check is finished) or sent
+  // from the Requisition tab. Both write a requisition with a
+  // sent stamp, and every sent requisition is on file as the
+  // outstanding one or in the closed history, so the Done
+  // days are exactly those requisitions' sent days. A
+  // finished check alone does NOT mark the day: if the day's
+  // items were deleted completely, or the review pop-up was
+  // answered "Not yet", nothing was sent and the day stays
+  // unmarked, however the check itself ended.
+  const doneDayKeys = new Set<string>();
+  // The shift that sent each Done day's requisition, for the
+  // calendar's shift colour coding (Derek's refinement): a
+  // completed requisition's day highlights in its shift's
+  // colour — on a recommended requisition day and on any
+  // other day alike. Only recorded shifts colour a day; a
+  // requisition with no shift recorded leaves the day's
+  // plain green ✓ uncoloured, and no future day's working
+  // shift is projected (the app holds no rotation to
+  // project from).
+  const doneShiftByDay = new Map<string, string>();
+  for (const req of [requisition, ...requisitionHistory]) {
+    if (!req) continue;
+    const d = new Date(req.sentAt);
+    if (!Number.isNaN(d.getTime())) {
+      const key = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+      doneDayKeys.add(key);
+      if (req.shift?.trim()) doneShiftByDay.set(key, req.shift.trim());
+    }
+  }
+  const dayKey = (d: Date) =>
+    `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
 
   if (showTrends) {
     return (
       <TrendsView business={business} onBack={() => setShowTrends(false)} />
+    );
+  }
+
+  // Entering a day from outside the tab (the Requisitions
+  // tab's Edit button on a saved requisition, Derek,
+  // 2026-11-19): land in Inventory Checks on that
+  // requisition's day, the calendar paged to its month for
+  // the way back, with ONLY the requisition that was picked
+  // populated in the check — its lines in the editing area,
+  // its saved-form panel alone above — never the day's other
+  // saved requisitions stacked over the editing area.
+  const enterNonceRef = useRef(0);
+  useEffect(() => {
+    if (!enterDayRequest) return;
+    if (enterDayRequest.nonce === enterNonceRef.current) return;
+    enterNonceRef.current = enterDayRequest.nonce;
+    const d = enterDayRequest.day;
+    setEnteredDay(d);
+    setCalMonth({ y: d.getFullYear(), m: d.getMonth() });
+    setCounts({});
+    setNeeds(null);
+    setAddedIds([]);
+    setSummary(null);
+    setSummaryShift(null);
+    setFinishError(null);
+    setFinishingCheck(false);
+    setCheckSavedNote(false);
+    setSearch("");
+    setSearchSubmittedFor(null);
+    setNewReqOpen(false);
+    setEditingReqId(null);
+    // Entering through a requisition's Edit button IS going
+    // through the edit — the day opens unlocked, populated
+    // with that requisition alone.
+    const reqId = enterDayRequest.requisitionId ?? null;
+    const req =
+      reqId != null
+        ? [requisition, ...requisitionHistory].find(
+            (r): r is BitRequisition => !!r && r.id === reqId,
+          )
+        : undefined;
+    if (req) {
+      beginEditRequisition(req);
+    } else {
+      setDayEditUnlocked(true);
+    }
+    // Land on the day view itself: the editing area for the
+    // chosen requisition is the first thing on screen.
+    requestAnimationFrame(() => {
+      dayRootRef.current?.scrollIntoView({
+        behavior: "smooth",
+        block: "start",
+      });
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [enterDayRequest]);
+
+  // The tab starts on the requisition-day calendar (TFS
+  // only): a month grid — a fixed six rows, neighbour-month
+  // days spilling in at both ends like the Meal Planner's
+  // month calendar — where every day is a button —
+  // picking one goes straight into the check below, opened
+  // fresh for that day. Requisition days carry REQ DAY under
+  // the date number and a border in the working shift's
+  // colour; a day a requisition was sent for adds just a
+  // green ✓ (beside REQ DAY, or alone under the number on an
+  // off-schedule day, whose border takes the completing
+  // shift's colour). Today's square wears the colour of
+  // the shift on duty today (from the rotation) as its one
+  // full-perimeter border; with no rotation entered it
+  // wears the shared template's marker instead — the filled
+  // accent circle on the date number, as in the Meal
+  // Planner. The whole calendar — header, weekday row,
+  // grid and day boxes — follows the Meal Planner month
+  // calendar's template exactly (Derek, 2026-11-22).
+  if (isTfs && !enteredDay) {
+    const { y: calYear, m: calMon } = calMonth;
+    // Six rows of seven, always (Derek, 2026-11-19 — the
+    // Meal Planner month calendar's layout): the grid starts
+    // on the Sunday on or before the 1st and runs a fixed 42
+    // days, so the previous month's last days and the next
+    // month's first days fill the first and last rows instead
+    // of leaving blanks, and the grid's height never changes
+    // from month to month. Spill-over days are real days in
+    // every way — tappable into their check, shift-colour
+    // borders, REQ DAY labels where they fall — drawn dimmed
+    // like the Meal Planner's neighbour-month days.
+    const gridStart = new Date(
+      calYear,
+      calMon,
+      1 - new Date(calYear, calMon, 1).getDay(),
+    );
+    const cells: { date: Date; inMonth: boolean }[] = Array.from(
+      { length: 42 },
+      (_, i) => {
+        const date = new Date(
+          gridStart.getFullYear(),
+          gridStart.getMonth(),
+          gridStart.getDate() + i,
+        );
+        return { date, inMonth: date.getMonth() === calMon };
+      },
+    );
+    // "Today" is the app's configured time zone's today
+    // (dateFormat.ts — the one app-wide clock, default
+    // America/Toronto), never the device's own date. The cell
+    // dates are calendar dates built from parts, so their
+    // local part getters name the cell's own day; comparing
+    // them against the zone's today key is calendar math.
+    const [zoneYear = 0, zoneMonth = 1, zoneDay = 1] = todayKeyInZone()
+      .split("-")
+      .map(Number);
+    const isToday = (d: Date) =>
+      d.getFullYear() === zoneYear &&
+      d.getMonth() === zoneMonth - 1 &&
+      d.getDate() === zoneDay;
+    // Calendar title: the FULL month name and year
+    // ("November 2026"). The calendar's structure is the
+    // shared HIT/BIT template, but the title format differs
+    // by side at Derek's direction (2026-11-22): HIT's Meal
+    // Planner uses the short "NOV/26" format, enlarged; BIT
+    // keeps the full month word — there is room for it here.
+    const monthTitle = new Date(calYear, calMon, 1).toLocaleDateString(
+      "en-CA",
+      { month: "long", year: "numeric" },
+    );
+    const pageMonth = (delta: number) =>
+      setCalMonth(({ y, m }) => {
+        const t = m + delta;
+        return { y: y + Math.floor(t / 12), m: ((t % 12) + 12) % 12 };
+      });
+    return (
+      <div className="flex flex-col gap-2 pt-2">
+        <p className="text-sm font-semibold text-[var(--dim)]">
+          {lastCountedLabel(rounds[0]?.createdAt ?? null)}
+        </p>
+        {/* Template-led rebuild (Derek, 2026-11-27): the whole
+            calendar — header, SOG blurb, grid and shift legend —
+            now sits inside one of the template's big borderless
+            cards, the slot the Statistics screen's chart card
+            fills, and its pager buttons take the chart card's
+            circular-arrow form. The calendar's own structure
+            and cell layout are untouched (the shared HIT/BIT
+            calendar template and Derek's cell spec stand). */}
+        <div
+          className="flex flex-col gap-2 rounded-3xl p-3.5"
+          style={{ backgroundColor: "var(--surface)" }}
+        >
+        {/* Calendar header — the SAME template as the HIT
+            Meal Planner month calendar (Derek, 2026-11-22: the
+            calendar template is identical between BIT and HIT):
+            the [‹] Title [›] group on the left, a Today button
+            on the right of the same row. BIT has no week view,
+            so the Meal Planner's Month/Week toggle slot is a
+            plain spacer here. */}
+        <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              aria-label="Previous month"
+              onClick={() => pageMonth(-1)}
+              className="hit24 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-xl leading-none text-[var(--text)]"
+              style={{ backgroundColor: "var(--surface-alt)" }}
+            >
+              ‹
+            </button>
+            <h3 className="whitespace-nowrap text-[15px] font-bold leading-tight text-[var(--text)]">
+              {monthTitle}
+            </h3>
+            <button
+              type="button"
+              aria-label="Next month"
+              onClick={() => pageMonth(1)}
+              className="hit24 flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-xl leading-none text-[var(--text)]"
+              style={{ backgroundColor: "var(--surface-alt)" }}
+            >
+              ›
+            </button>
+          </div>
+          <div className="min-w-0 flex-1" />
+          <button
+            type="button"
+            onClick={() => {
+              const t = new Date();
+              setCalMonth({ y: t.getFullYear(), m: t.getMonth() });
+            }}
+            className="shrink-0 rounded-full px-4 py-2 text-[13px] font-bold text-[var(--text)]"
+            style={{ backgroundColor: "var(--surface-alt)" }}
+          >
+            Today
+          </button>
+        </div>
+        <p className="text-xs text-[var(--dim)]">
+          Requisition days are the{" "}
+          {secondFourthSundays ? "2nd and 4th" : "1st and 3rd"}{" "}
+          Sundays of the month — the SOG has the Duty Officer
+          take the supply inventory on the Sunday shift.{" "}
+          {/* The SOG code, stated with a link to the SOG
+              (Derek's requests): when the business has an SOG
+              uploaded (Settings → Business → Specifics), the
+              link is the connector to that uploaded document
+              and opens it right under this blurb, so it can be
+              followed without leaving the calendar. With no
+              SOG uploaded, the link goes to the SOG on the
+              Union website: it lands on the Union's Member
+              Resources page, where the SOGs live — signed in,
+              a member reaches the SOG from there; signed out,
+              the site asks for sign-in first and carries on to
+              the resources after. That one opens in a new tab. */}
+          {business.sog ? (
+            <button
+              type="button"
+              aria-expanded={sogOpen}
+              onClick={() => setSogOpen((o) => !o)}
+              className="min-h-0 font-bold underline"
+              style={{ color: "var(--accent)" }}
+            >
+              SOG F-SUPP — Supplies and Ordering
+            </button>
+          ) : (
+            <a
+              href="https://www.torontofirefighters.org/member-resources/"
+              target="_blank"
+              rel="noreferrer"
+              className="font-bold underline"
+              style={{ color: "var(--accent)" }}
+            >
+              SOG F-SUPP — Supplies and Ordering
+            </a>
+          )}
+        </p>
+        {sogOpen && business.sog && (
+          <div className="flex flex-col gap-1">
+            <SogDocumentView sog={business.sog} />
+            <p className="text-xs text-[var(--dim)]">
+              {business.sog.name}
+              {business.sog.uploadedAt
+                ? ` · Uploaded ${fmtDateDMY(business.sog.uploadedAt)}`
+                : ""}
+            </p>
+          </div>
+        )}
+        <div
+          role="group"
+          aria-label={`Requisition calendar for ${monthTitle}`}
+        >
+          {/* Weekday header row and row-by-row grid — the
+              Meal Planner month calendar's template, verbatim:
+              a separate header row, then six rows of seven in
+              a flex column. */}
+          <div className="grid grid-cols-7 gap-1 text-center text-xs font-medium text-[var(--dim)]">
+            {["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map(
+              (w) => (
+                <div key={w} className="py-1">
+                  {w}
+                </div>
+              ),
+            )}
+          </div>
+          <div className="mt-1 flex flex-col gap-1">
+            {Array.from({ length: 6 }, (_, r) =>
+              cells.slice(r * 7, r * 7 + 7),
+            ).map((row, ri) => (
+              <div key={ri} className="grid grid-cols-7 gap-1">
+                {row.map(({ date: d, inMonth }) => {
+            const done = doneDayKeys.has(dayKey(d));
+            const doneShift = doneShiftByDay.get(dayKey(d));
+            const doneColors = shiftColorVars(doneShift);
+            const today = isToday(d);
+            const reqDay = isRequisitionDay(d);
+            // The shift on duty (Derek, 2026-11-19): with a
+            // shift rotation entered, a requisition day with
+            // no requisition yet takes the colour of the shift
+            // the rotation puts on duty that day (its border,
+            // below). A completed day keeps its recorded
+            // shift's colour (doneShift above) — the recorded
+            // fact wins over the projection.
+            const rotationShift =
+              reqDay && !done
+                ? shiftOnDuty(business.shiftRotation, d)
+                : null;
+            // A 12- or 8-hour rotation's day names several
+            // crews ("day/night", "morning/afternoon/night"):
+            // the cell's border colours by the first crew (the
+            // day / morning crew); no crew is named in the cell
+            // itself — the aria label spells the crews out and
+            // the legend under the calendar maps the colours.
+            const rotationCrews = rotationShift
+              ? rotationShift.split("/")
+              : [];
+            const rotationColors = shiftColorVars(rotationCrews[0]);
+            // Today's own shift (Derek, 2026-11-19): with a
+            // rotation entered, today wears the colour of
+            // the shift on duty TODAY as its border — the
+            // full-perimeter border below, exactly like a
+            // requisition day's — whatever kind of day today
+            // is. (On the verified 28-day rotation, Thu
+            // Nov 19 2026 is a D day, so today's border is
+            // D's yellow.) The day/morning crew colours the
+            // border when the rotation names several crews.
+            const todayShift = today
+              ? shiftOnDuty(business.shiftRotation, d)
+              : null;
+            const todayColors = shiftColorVars(
+              todayShift ? (todayShift.split("/")[0] ?? null) : null,
+            );
+            // Whether the cell's border (style below) carries
+            // a shift colour: a completed day in its
+            // completing shift's colour, a requisition day
+            // in the working shift's colour from the rotation,
+            // or today in today's shift colour.
+            const hasShiftBorder = Boolean(
+              (done && doneColors) ||
+                (reqDay && rotationColors) ||
+                (today && todayColors),
+            );
+            const rotationAria =
+              rotationShift == null
+                ? ""
+                : rotationCrews.length === 3
+                  ? `, morning shift ${rotationCrews[0]}, afternoon shift ${rotationCrews[1]} and night shift ${rotationCrews[2]} on duty`
+                  : rotationCrews.length === 2
+                    ? `, day shift ${rotationCrews[0]} and night shift ${rotationCrews[1]} on duty`
+                    : `, Shift ${rotationShift} on duty`;
+            const dayLabel = d.toLocaleDateString("en-CA", {
+              weekday: "long",
+              month: "long",
+              day: "numeric",
+              year: "numeric",
+            });
+            // Every day opens its check the same way a
+            // requisition day does (Derek's fix): a check or
+            // requisition can land on any day — e.g. the 19th
+            // tapped by mistake instead of the 15th — and must
+            // stay reachable to review or take off. The cell
+            // SHELL is the Meal Planner month calendar's cell,
+            // verbatim (Derek, 2026-11-22: one calendar
+            // template for both sides): a fixed-height bordered
+            // surface box, the date number at the top left, and
+            // today marked by the filled accent circle on the
+            // number when nothing else marks it. Inside that
+            // shell the BIT content keeps Derek's final layout
+            // (2026-11-19): REQ DAY under the number on
+            // suggested requisition days only, and — when a
+            // requisition was actually sent that day — just a
+            // green ✓, beside REQ DAY on a requisition day or
+            // alone under the number on an off-schedule day; no
+            // "Done" word and no shift name anywhere in the
+            // cell. The shift colour-coding rides on the cell's
+            // BORDER (see the style below); the legend under
+            // the calendar maps colours to shifts. Other days
+            // are plain buttons.
+            return (
+              <button
+                key={dayKey(d)}
+                type="button"
+                aria-label={`Start the inventory check for ${dayLabel}${reqDay ? " — requisition day" : ""}${rotationAria}${done ? `, a requisition was sent that day${doneShift ? ` by Shift ${doneShift}` : ""}` : ""}`}
+                onClick={() => {
+                  setEnteredDay(d);
+                  setCounts({});
+                  setNeeds(null);
+                  setAddedIds([]);
+                  setSummary(null);
+                  setSummaryShift(null);
+                  setFinishError(null);
+                  setFinishingCheck(false);
+                  setCheckSavedNote(false);
+                  setSearch("");
+                  setSearchSubmittedFor(null);
+                  setNewReqOpen(false);
+                  setDayEditUnlocked(false);
+                  setEditingReqId(null);
+                }}
+                className={`flex h-[64px] flex-col items-stretch overflow-hidden rounded-[var(--radius)] border bg-[var(--surface)] p-1 text-left text-[var(--text)] sm:h-[84px] sm:p-1.5 ${inMonth ? "" : "opacity-45"}`}
+                style={{
+                  // The shift colour-coding rides on the
+                  // BORDER (Derek's final layout, 2026-11-19):
+                  // no shift name is written in the cell — the
+                  // legend under the calendar maps colours to
+                  // shifts. A completed day's border takes the
+                  // completing shift's colour (requisition day
+                  // or off-schedule alike); a requisition day
+                  // not yet done takes the working shift's
+                  // colour from the entered rotation, or the
+                  // plain accent border when no rotation colour
+                  // applies. Today's square takes today's
+                  // on-duty shift colour the same way (the
+                  // todayColors branch), whatever kind of day
+                  // today is. A plain day takes the template's
+                  // standard border colour.
+                  border:
+                    done && doneColors
+                      ? `2px solid ${doneColors.fg}`
+                      : reqDay && rotationColors
+                        ? `2px solid ${rotationColors.fg}`
+                        : today && todayColors
+                          ? `2px solid ${todayColors.fg}`
+                          : reqDay
+                            ? "1px solid var(--accent)"
+                            : "1px solid var(--border)",
+                  fontWeight: reqDay ? 700 : undefined,
+                  // Today (Derek, 2026-11-19): one marker
+                  // only. When today's border carries a shift
+                  // colour — its completing shift's, its
+                  // requisition shift's, or simply the shift
+                  // on duty today under the rotation — that
+                  // colour IS today's marker: the full
+                  // perimeter of the square, the same border
+                  // a requisition day wears, never a second
+                  // ring around it. A today with no shift
+                  // colour at all (no rotation entered) takes
+                  // the template's marker instead: the filled
+                  // accent circle on the date number, exactly
+                  // as the Meal Planner marks today (see the
+                  // number row below).
+                }}
+              >
+                <span className="flex items-start justify-between">
+                  <span
+                    className={`text-sm font-medium ${
+                      today && !hasShiftBorder
+                        ? "flex h-6 w-6 items-center justify-center rounded-full bg-[var(--accent)] text-[var(--accent-text)]"
+                        : ""
+                    }`}
+                  >
+                    {d.getDate()}
+                  </span>
+                </span>
+                {reqDay ? (
+                  // Legibility floor (12px helper text): REQ DAY
+                  // and its done ✓ render at a full 12px. The
+                  // label reclaims the cell's horizontal padding
+                  // (-mx-1 / sm:-mx-1.5) so it keeps its whole
+                  // width with tight letter tracking, and the
+                  // template cell's fixed height leaves the 12px
+                  // line room under the day number without
+                  // clipping at phone width.
+                  <span
+                    aria-hidden="true"
+                    className="-mx-1 mt-1 text-center font-bold whitespace-nowrap sm:-mx-1.5"
+                    style={{
+                      fontSize: 12,
+                      lineHeight: 1.1,
+                      letterSpacing: "-0.08em",
+                    }}
+                  >
+                    REQ DAY
+                    {done ? (
+                      <span style={{ color: "var(--ok-text)" }}>
+                        {" "}
+                        ✓
+                      </span>
+                    ) : null}
+                  </span>
+                ) : done ? (
+                  <span
+                    aria-hidden="true"
+                    className="mt-1 text-center font-bold"
+                    style={{
+                      fontSize: 12,
+                      lineHeight: 1.1,
+                      color: "var(--ok-text)",
+                    }}
+                  >
+                    ✓
+                  </span>
+                ) : null}
+              </button>
+            );
+                })}
+              </div>
+            ))}
+          </div>
+        </div>
+        {/* Shift colour legend (Derek's request): a swatch
+            per shift under the calendar, so a completed
+            requisition's day colour reads at a glance. The
+            swatches are filled letter chips in the shift's
+            own bg/fg pairing — the same colour coding as
+            the HIT Meal Planner calendar's meal legend
+            (Derek, 2026-11-26) — with the shift's full name
+            beside each chip, so colour is never the only
+            signal. (The chips were border-only rings in the
+            shift's fg colour until this change; the calendar
+            day squares themselves keep their border-only
+            colour coding.) (The old explanatory text block
+            under the calendar, removed at Derek's direction
+            earlier, stays removed — this legend is a
+            separate, requested element.) */}
+        <div
+          className="flex flex-wrap items-center gap-x-3 gap-y-1 px-1"
+          role="group"
+          aria-label="Shift colour legend"
+        >
+          <span className="text-xs font-bold text-[var(--dim)]">
+            Shifts:
+          </span>
+          {(["A", "B", "C", "D"] as const).map((s) => {
+            const colors = shiftColorVars(s);
+            return (
+              <span key={s} className="flex items-center gap-1.5">
+                <span
+                  aria-hidden="true"
+                  className="flex shrink-0 items-center justify-center rounded leading-none font-extrabold"
+                  style={{
+                    backgroundColor: colors?.bg ?? "var(--surface-alt)",
+                    color: colors?.fg ?? "var(--text)",
+                    fontSize: 10,
+                    width: 15,
+                    height: 15,
+                  }}
+                >
+                  {s}
+                </span>
+                <span className="text-xs font-bold">Shift {s}</span>
+              </span>
+            );
+          })}
+        </div>
+        {/* The full BIT legend beneath the calendar too
+            (Derek, 2026-11-28): the same collapsible
+            colour-key card as under the BIT home dashboard
+            counters — Categories, Shifts, Stock, Checks,
+            Requisitions — so every colour on this screen
+            reads from the calendar itself. It keeps its own
+            open state, independent of the home one. */}
+        <BitLegendCard
+          business={business}
+          items={items}
+          showShifts={
+            business.shiftRotation != null ||
+            (requisition?.shift ?? null) !== null
+          }
+          idPrefix="bit-checks-calendar"
+        />
+        </div>
+      </div>
     );
   }
 
@@ -3340,8 +7982,230 @@ function RoundsTab({
       countedGroups.push({ category, items: list });
   }
 
+  // The "New requisition" dropdown gate (Derek, 2026-11-19):
+  // on a TFS day with no requisition done yet, the day view's
+  // working area — the Shift selector, the search, Scan a
+  // barcode, the counting panels and Finish — sits behind the
+  // dropdown at the top of the working-area card, starting
+  // collapsed.
+  // The completed-day gate (Derek, 2026-11-19): a day that
+  // already has a completed requisition form is not a fresh
+  // check — adding items has to go through the edit of that
+  // requisition form, so the working area stays hidden until
+  // the day is unlocked by its Edit button (on the day's
+  // saved-form panel above, or the same button in the
+  // Requisitions tab, which enters the day unlocked). Every
+  // non-TFS check shows the working area as before.
+  const dayHasRequisition =
+    isTfs && enteredDay ? doneDayKeys.has(dayKey(enteredDay)) : false;
+  const gateCompletedDay = dayHasRequisition && !dayEditUnlocked;
+  const gateNewReq = isTfs && !!enteredDay && !dayHasRequisition;
+  const showWorkArea =
+    !gateCompletedDay && (!gateNewReq || newReqOpen);
+  // The entered day's sent requisitions that carry a saved
+  // form — each gets its saved-form panel below, and the
+  // panel's Edit button is what unlocks a completed day.
+  // While one requisition is being edited (editingReqId),
+  // only ITS panel shows (Derek, 2026-11-19): the day's other
+  // saved requisitions no longer stack above the editing
+  // area the edit opened.
+  const daySavedFormReqs =
+    isTfs && enteredDay
+      ? [requisition, ...requisitionHistory].filter(
+          (r): r is BitRequisition =>
+            !!r &&
+            !!r.hasSavedForm &&
+            dayKey(new Date(r.sentAt)) === dayKey(enteredDay) &&
+            (editingReqId == null || r.id === editingReqId),
+        )
+      : [];
+
+  // The collapsed saved-form gate (Derek, 2026-11-19): while
+  // the day's "Saved requisition form" section is collapsed,
+  // the day offers no way to search for items — the Search
+  // bar, the Scan a barcode block and the voice-search
+  // microphone all stay hidden until the section is opened
+  // again. What is already in the check — its items, their
+  // steppers and Finish — stays exactly as it is; only
+  // finding new items is gated. A day with no saved form has
+  // nothing to collapse, so its search shows as before.
+  const savedFormCollapsed =
+    daySavedFormReqs.length > 0 && !savedFormsOpen;
+  const showItemSearch = !savedFormCollapsed;
+
+  // There is no "Start a new check" button anymore (Derek,
+  // 2026-11-19, later the same day): the button that briefly
+  // sat in the day view's header row — and its older copy in
+  // the finished box — was redundant next to the "New
+  // requisition" dropdown above the working area, which is
+  // what opens a fresh check on a day with no requisition
+  // sent yet. A completed day is re-entered through the Edit
+  // button on its saved-form panel (or the same button in
+  // the Requisitions tab), as before.
+
   return (
-    <div className="flex flex-col gap-2 pt-2">
+    <div ref={dayRootRef} className="flex flex-col gap-2 pt-2">
+      {isTfs && enteredDay && (
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setEnteredDay(null);
+              setEditingReqId(null);
+            }}
+            className="shrink-0 rounded-full px-3 py-1.5 text-sm font-bold"
+            style={{
+              backgroundColor: "var(--surface-alt)",
+              color: "var(--text)",
+            }}
+          >
+            ← Calendar
+          </button>
+          <p className="min-w-0 text-right text-xs font-bold leading-tight">
+            {isRequisitionDay(enteredDay)
+              ? "Requisition day: "
+              : "Check day: "}
+            {enteredDay.toLocaleDateString("en-CA", {
+              weekday: "long",
+            })}{" "}
+            {fmtDateDMY(enteredDay)}
+          </p>
+        </div>
+      )}
+      {/* Saved-form access from the day (Derek's request):
+          a requisition sent on the entered day can be reached
+          right here — the same preview / Download PDF / Send
+          email / saved-place access as the Requisitions tab.
+          Every saved form for the day sits under ONE
+          collapsible "Saved requisition form" header (Derek,
+          2026-11-19): the old per-panel "Saved requisition
+          form — REQ…" title line is gone; each panel under
+          the header is titled by its requisition number, date
+          and shift, so several forms for one day stay
+          tellable apart. Each panel swipes left to delete,
+          exactly like the Requisitions tab's rows, and its
+          Preview form button sits in the title row itself,
+          sized to that row's text like the Edit pill (Derek,
+          2026-11-19). */}
+      {daySavedFormReqs.length > 0 && (
+        <section
+          aria-label="Saved requisition form"
+          className="rounded-3xl border p-4"
+          style={{
+            borderColor: "var(--border)",
+            backgroundColor: "var(--surface)",
+          }}
+        >
+          <button
+            type="button"
+            aria-expanded={savedFormsOpen}
+            aria-label="Saved requisition form"
+            onClick={() => setSavedFormsOpen((v) => !v)}
+            className="flex w-full items-center gap-2 text-left"
+          >
+            <Chevron collapsed={!savedFormsOpen} />
+            <span className="min-w-0 flex-1 text-base font-bold">
+              Saved requisition form
+            </span>
+            <span className="shrink-0 text-xs font-bold text-[var(--dim)]">
+              {savedFormsOpen ? "Hide" : "Show"}
+            </span>
+          </button>
+          {savedFormMsg && (
+            <p role="status" className="mt-1 text-xs font-semibold text-[var(--dim)]">
+              {savedFormMsg}
+            </p>
+          )}
+          {savedFormsOpen && (
+            <div className="mt-2 flex flex-col gap-2">
+              {daySavedFormReqs.map((req) => (
+                <SwipeToDeleteRow
+                  key={req.id}
+                  itemName={`requisition ${req.reqNo}`}
+                  deleteLabel={`Delete requisition ${req.reqNo}`}
+                  onDelete={() => deleteSavedReq.mutate(req)}
+                >
+                  <div
+                    className="rounded-3xl border p-4"
+                    style={{
+                      borderColor: "var(--border)",
+                      backgroundColor: "var(--surface)",
+                    }}
+                  >
+                    <DayRequisitionFormPanel
+                      business={business}
+                      req={req}
+                      onEdit={() => beginEditRequisition(req)}
+                      titleSlot={
+                        // No truncate: the line wraps inside its
+                        // share of the row rather than ellipsizing
+                        // — "Saved by Shift …" is the part that
+                        // tells two same-day forms apart, so it
+                        // must always stay readable beside the
+                        // Preview form button.
+                        <span className="block text-sm font-bold">
+                          {req.reqNo} · {fmtDateDMY(req.sentAt)}
+                          {req.shift
+                            ? ` · Saved by Shift ${req.shift}`
+                            : ""}
+                          {editingReqId === req.id
+                            ? " · Editing below"
+                            : ""}
+                        </span>
+                      }
+                    />
+                  </div>
+                </SwipeToDeleteRow>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+      {/* A completed day whose requisition carries no saved
+          form has no form panel to hold the Edit button, so
+          the unlock stands on its own here — the way into the
+          day is still through the edit, never a fresh check. */}
+      {gateCompletedDay && daySavedFormReqs.length === 0 && (
+        <div
+          className="rounded-3xl border p-4"
+          style={{
+            borderColor: "var(--border)",
+            backgroundColor: "var(--surface)",
+          }}
+        >
+          <p className="text-sm font-bold">
+            A requisition was already sent for this day.
+          </p>
+          <p className="mt-0.5 text-sm text-[var(--dim)]">
+            To add items, go through the edit of that requisition.
+          </p>
+          <button
+            type="button"
+            aria-label="Edit this day's requisition"
+            onClick={() => {
+              // Populate the editing area with this day's
+              // requisition when the day holds exactly one —
+              // the same single-requisition edit as its panel
+              // would give; otherwise just unlock the day.
+              const dayReqs = enteredDay
+                ? [requisition, ...requisitionHistory].filter(
+                    (r): r is BitRequisition =>
+                      !!r &&
+                      dayKey(new Date(r.sentAt)) ===
+                        dayKey(enteredDay),
+                  )
+                : [];
+              const only = dayReqs.length === 1 ? dayReqs[0] : undefined;
+              if (only) beginEditRequisition(only);
+              else setDayEditUnlocked(true);
+            }}
+            className={`${REQ_EDIT_BUTTON_CLASS} mt-2`}
+            style={REQ_EDIT_BUTTON_STYLE}
+          >
+            Edit
+          </button>
+        </div>
+      )}
       {/* Counted-last stamp (audit #16): the business's most
           recent finished check round — "Not counted yet" until
           the first real check is finished. */}
@@ -3371,14 +8235,21 @@ function RoundsTab({
           📈 Trends
         </button>
       </div>
-      <p className="text-xs text-[var(--dim)]">
-        Par levels (your reorder thresholds) are set on the Finish
-        summary after a check and in the Inventory tab — counting
-        itself stays blind.
-      </p>
-      {!weeklyIds && (
+      {/* The TFS "doesn't use par levels" explanation that
+          stood here is removed (Derek's direction) — the
+          no-par behaviour itself is unchanged. The par-based
+          businesses keep their pointer to where pars live. */}
+      {!isTfs && (
+        <p>
+          <BitInfoTextButton
+            ariaLabel="About par levels"
+            text="Par levels (your reorder thresholds) are set on the Finish summary after a check and in the Inventory tab — counting itself stays blind."
+          />
+        </p>
+      )}
+      {!isTfs && !weeklyIds && (
         <div
-          className="rounded-xl border p-3"
+          className="rounded-3xl border p-4"
           style={{
             borderColor: "var(--border)",
             backgroundColor: "var(--surface)",
@@ -3404,12 +8275,11 @@ function RoundsTab({
           </button>
           {weeklyOpen && (
             <>
-          <p className="mt-1 text-xs text-[var(--dim)]">
-            Cycle counting: busy or problem items (A) are due
-            weekly, items with some activity (B) every 4 weeks,
-            and quiet items (C) every 12 weeks — so a big
-            inventory gets counted in small weekly sets instead
-            of all at once.
+          <p className="mt-1">
+            <BitInfoTextButton
+              ariaLabel="About cycle counting"
+              text="Cycle counting: busy or problem items (A) are due weekly, items with some activity (B) every 4 weeks, and quiet items (C) every 12 weeks — so a big inventory gets counted in small weekly sets instead of all at once."
+            />
           </p>
           {weekly.isPending && (
             <p className="mt-2 text-sm text-[var(--dim)]">
@@ -3467,11 +8337,9 @@ function RoundsTab({
                   setWeeklyIds(
                     (weekly.data?.due ?? []).map((d) => d.itemId),
                   );
-                  setGroupFilter("");
                   setCounts({});
                   setSummary(null);
                   setSummaryShift(null);
-                  setRemainingOnly(false);
                   setFinishError(null);
                   setWeeklyOpen(false);
                 }}
@@ -3486,7 +8354,7 @@ function RoundsTab({
       )}
       {summary && (
         <div
-          className="rounded-xl border p-3"
+          className="rounded-3xl border p-4"
           style={{
             borderColor: "var(--accent)",
             backgroundColor: "var(--surface)",
@@ -3494,11 +8362,19 @@ function RoundsTab({
           role="status"
         >
           <h3 className="text-lg font-bold">Inventory check finished</h3>
-          <p className="text-sm text-[var(--dim)]">
-            Counted {summary.counted} of {summary.total}
-            {summaryShift ? ` · Shift ${summaryShift}` : ""} · counts
-            written back to the inventory.
-          </p>
+          {isTfs ? (
+            <p className="text-sm text-[var(--dim)]">
+              Flagged {summary.counted} of {summary.total} for the
+              order{summaryShift ? ` · Shift ${summaryShift}` : ""}{" "}
+              · the amounts are saved on the order list.
+            </p>
+          ) : (
+            <p className="text-sm text-[var(--dim)]">
+              Counted {summary.counted} of {summary.total}
+              {summaryShift ? ` · Shift ${summaryShift}` : ""} · counts
+              written back to the inventory.
+            </p>
+          )}
           {showFreezerCheck && summary.freezerReadings.some((f) => f.alert) && (
             <p
               className="mt-2 rounded-lg px-3 py-2 text-sm font-bold"
@@ -3516,7 +8392,41 @@ function RoundsTab({
               needed.
             </p>
           )}
-          {summary.variances.length > 0 ? (
+          {isTfs ? (
+            summary.neededItems.length > 0 ? (
+              <div className="mt-2">
+                <p className="text-sm font-bold">
+                  On the order list ({summary.neededItems.length})
+                </p>
+                <ul className="mt-1 flex flex-col gap-1 text-sm">
+                  {summary.neededItems.map((n) => (
+                    <li
+                      key={n.itemId}
+                      className="flex flex-wrap justify-between gap-2 border-b pb-1.5 last:border-b-0"
+                      style={{ borderColor: "var(--border)" }}
+                    >
+                      <span className="min-w-0">
+                        {n.name}{" "}
+                        <span className="text-xs font-semibold text-[var(--dim)]">
+                          ·{" "}
+                          {n.entryMethod === "voice"
+                            ? "Voice entry"
+                            : "Manual entry"}
+                        </span>
+                      </span>
+                      <span className="shrink-0 font-semibold">
+                        {n.qty} {n.unit}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : (
+              <p className="mt-2 text-sm">
+                Nothing was flagged for the order in this check.
+              </p>
+            )
+          ) : summary.variances.length > 0 ? (
             <div className="mt-2">
               <p className="text-sm font-bold">
                 Variances ({summary.variances.length})
@@ -3550,7 +8460,18 @@ function RoundsTab({
                       style={{ borderColor: "var(--border)" }}
                     >
                       <div className="flex flex-wrap justify-between gap-2">
-                        <span className="min-w-0">{v.item}</span>
+                        <span className="min-w-0">
+                          {v.item}
+                          {ci && (
+                            <span className="text-xs font-semibold text-[var(--dim)]">
+                              {" "}
+                              ·{" "}
+                              {ci.entryMethod === "voice"
+                                ? "Voice entry"
+                                : "Manual entry"}
+                            </span>
+                          )}
+                        </span>
                         {recounting ? (
                           <span className="shrink-0 font-semibold text-[var(--dim)]">
                             variance — counts hidden during recount
@@ -3604,7 +8525,7 @@ function RoundsTab({
               No variances — every count matched the book count.
             </p>
           )}
-          {summary.countedItems.length > 0 && (
+          {!isTfs && summary.countedItems.length > 0 && (
             <div className="mt-3">
               <p className="text-sm font-bold">
                 Set par levels for this check
@@ -3624,14 +8545,15 @@ function RoundsTab({
                     aria-expanded={isOpen}
                     aria-label={g.category}
                     onClick={() => toggleSummaryGroup(g.category)}
-                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left"
-                    style={{ backgroundColor: "var(--accent-soft)" }}
+                    className="flex w-full items-center gap-2.5 rounded-2xl px-3 py-2 text-left"
+                    style={{ backgroundColor: "var(--surface-alt)" }}
                   >
                     <Chevron collapsed={!isOpen} />
-                    <span
-                      className="min-w-0 flex-1 truncate text-xs font-bold tracking-wide"
-                      style={{ color: "var(--accent)" }}
-                    >
+                    <BitCatChip
+                      color={catColor(business.colors, g.category)}
+                      name={g.category}
+                    />
+                    <span className="min-w-0 flex-1 truncate text-sm font-bold">
                       {g.category} - {g.items.length}
                     </span>
                   </button>
@@ -3678,7 +8600,7 @@ function RoundsTab({
               })}
             </div>
           )}
-          {summary.belowPar.length > 0 && (
+          {!isTfs && summary.belowPar.length > 0 && (
             <p className="mt-2 text-sm">
               <strong>At or below par ({summary.belowPar.length}):</strong>{" "}
               {summary.belowPar.map((b) => b.name).join(", ")} — see the{" "}
@@ -3697,21 +8619,6 @@ function RoundsTab({
                 .join(" · ")}
             </p>
           )}
-          <button
-            type="button"
-            className="mt-3 rounded-full px-4 py-2 text-sm font-bold"
-            style={{
-              backgroundColor: "var(--accent)",
-              color: "var(--accent-text)",
-            }}
-            onClick={() => {
-              setSummary(null);
-              setSummaryShift(null);
-              setRecountOpenItemId(null);
-            }}
-          >
-            Start a new check
-          </button>
         </div>
       )}
       {reviewMsg && (
@@ -3719,15 +8626,30 @@ function RoundsTab({
           {reviewMsg}
         </p>
       )}
+      {/* No add-to-list pop-up in Checks: picking a manifest
+          item's "Add to list" expands the add card inside that
+          item's own box — in the search dropdown, the barcode
+          result card alike
+          (listPopupItem names the item whose box is expanded;
+          no par step for TFS). */}
       {reviewLines && (
         <ReqFormReviewPopup
           business={business}
           lines={reviewLines}
+          shift={summaryShift ?? shift}
+          editingRequisitionId={editingReqId}
+          savedFillout={
+            editingReqId != null
+              ? ([requisition, ...requisitionHistory].find(
+                  (r) => r && r.id === editingReqId,
+                )?.formFillout ?? null)
+              : null
+          }
           onClose={() => setReviewLines(null)}
           onApproved={(reqNo) => {
             setReviewLines(null);
             setReviewMsg(
-              `Requisition ${reqNo} approved — the filled form is saved. Download it any time with the Requisition tab's “Download PDF” button.`,
+              `Requisition ${reqNo} sent — the filled form is saved. Open it any time from the Requisitions tab to download it or send it by email.`,
             );
             void queryClient.invalidateQueries({ queryKey: ["bit"] });
             void queryClient.invalidateQueries({
@@ -3736,14 +8658,114 @@ function RoundsTab({
           }}
         />
       )}
+      {/* Delete-the-whole-requisition confirmation (Derek's
+          request): opened by the ✕ in the "In this check"
+          panel; a pop-up at the top of the screen, like every
+          pop-up in this app. Confirming runs clearWholeCheck. */}
+      {clearAllOpen && (
+        <VoiceUpdateTopPopup
+          label={
+            isTfs
+              ? "Delete the whole requisition"
+              : "Remove every item from this check"
+          }
+        >
+          <div
+            className="rounded-3xl border p-4"
+            style={{
+              borderColor: "var(--border)",
+              backgroundColor: "var(--surface)",
+            }}
+          >
+            <p className="text-sm font-bold">
+              {isTfs
+                ? "Delete the whole requisition?"
+                : "Remove every item from this check?"}
+            </p>
+            <p className="mt-0.5 text-xs text-[var(--dim)]">
+              {isTfs
+                ? "Every item in this check comes off the requisition list, and the list is cleared in the Requisition tab too. Items can be added again from a search."
+                : "Every counted item leaves this check. Nothing is saved for them when the check is finished."}
+            </p>
+            <div className="mt-3 flex justify-end gap-2">
+              <button
+                type="button"
+                aria-label="Cancel"
+                onClick={() => setClearAllOpen(false)}
+                className="rounded-full border px-4 py-2 text-sm font-bold"
+                style={{
+                  borderColor: "var(--border)",
+                  backgroundColor: "var(--surface)",
+                  color: "var(--text)",
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                aria-label={
+                  isTfs
+                    ? "Confirm: delete the whole requisition"
+                    : "Confirm: remove every item from this check"
+                }
+                disabled={clearOrderList.isPending}
+                onClick={clearWholeCheck}
+                className="rounded-full px-4 py-2 text-sm font-bold disabled:opacity-50"
+                style={{
+                  backgroundColor: "var(--red)",
+                  color: "#ffffff",
+                }}
+              >
+                {isTfs ? "Delete requisition" : "Remove all"}
+              </button>
+            </div>
+          </div>
+        </VoiceUpdateTopPopup>
+      )}
 
       <div
-        className="rounded-xl border p-3"
+        className="rounded-3xl border p-4"
         style={{
           borderColor: "var(--border)",
           backgroundColor: "var(--surface)",
         }}
       >
+        {gateNewReq && (
+          <div className="mb-1 flex items-center gap-1">
+            <button
+              type="button"
+              aria-expanded={newReqOpen}
+              aria-label="New requisition"
+              onClick={() => setNewReqOpen((v) => !v)}
+              className="flex min-w-0 items-center gap-2 text-left"
+            >
+              <Chevron collapsed={!newReqOpen} />
+              <span className="text-base font-bold">
+                New requisition
+              </span>
+            </button>
+            {/* The walk-the-storage-areas guidance lives in
+                an ⓘ beside this title (Derek, 2026-11-19) —
+                removed in the 2026-11-22 header-ⓘ pass and
+                restored the same day, that removal having been
+                meant only for the top two HIT Shopping List
+                section banners. */}
+            <BitInfoTextButton
+              text="Walk the storage areas and search or scan for each item to enter how many to order — order liberally. Use the steppers, or tap the box to type the amount. Finishing saves the list and builds the requisition from it."
+              ariaLabel="About new requisition checks"
+            />
+            <button
+              type="button"
+              aria-expanded={newReqOpen}
+              onClick={() => setNewReqOpen((v) => !v)}
+              className="ml-auto shrink-0 text-xs font-bold text-[var(--dim)]"
+            >
+              {newReqOpen ? "Hide" : "Show"}
+            </button>
+          </div>
+        )}
+        {showWorkArea && (
+          <>
         {weeklyIds && (
           <div
             className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg px-3 py-2"
@@ -3770,42 +8792,56 @@ function RoundsTab({
           </div>
         )}
         <div className="grid gap-2 sm:grid-cols-2">
-          {usesRequisition ? (
+          {isTfs ? (
             <div className="flex flex-col gap-0.5">
               <span className="text-xs font-semibold text-[var(--dim)]">
                 Shift
               </span>
               <div className="flex gap-1" role="group" aria-label="Shift">
-                {["A", "B", "C", "D"].map((s) => (
-                  <button
-                    key={s}
-                    type="button"
-                    aria-pressed={shift === s}
-                    onClick={() => setShift(s)}
-                    className="flex-1 rounded-lg border px-2 py-1.5 text-sm font-bold"
-                    style={
-                      shift === s
-                        ? {
-                            backgroundColor: "var(--accent)",
-                            color: "var(--accent-text)",
-                            borderColor: "var(--accent)",
-                          }
-                        : {
-                            borderColor: "var(--border)",
-                            backgroundColor: "var(--surface)",
-                            color: "var(--text)",
-                          }
-                    }
-                  >
-                    {s}
-                  </button>
-                ))}
+                {["A", "B", "C", "D"].map((s) => {
+                  const colors = shiftColorVars(s);
+                  const selected = shift === s;
+                  return (
+                    <button
+                      key={s}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => setShift(s)}
+                      className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 text-sm font-bold"
+                      style={
+                        selected && colors
+                          ? {
+                              backgroundColor: colors.bg,
+                              color: colors.fg,
+                              borderColor: colors.fg,
+                            }
+                          : {
+                              borderColor: "var(--border)",
+                              backgroundColor: "var(--surface)",
+                              color: "var(--text)",
+                            }
+                      }
+                    >
+                      <span
+                        aria-hidden="true"
+                        className="shrink-0 rounded-full"
+                        style={{
+                          width: 8,
+                          height: 8,
+                          backgroundColor: colors?.fg,
+                        }}
+                      />
+                      {s}
+                    </button>
+                  );
+                })}
               </div>
             </div>
           ) : (
             <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
               Who's counting?
               <input
+                {...FIELDS.finishBitRound.counterName}
                 value={counterName}
                 onChange={(e) => setCounterName(e.target.value)}
                 placeholder="Counter's name"
@@ -3818,460 +8854,1471 @@ function RoundsTab({
               />
             </label>
           )}
-          <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
-            Category
-            <select
-              value={groupFilter}
-              onChange={(e) => setGroupFilter(e.target.value)}
-              disabled={weeklyIds != null}
-              className="rounded-lg border px-2 py-1.5 text-sm font-normal text-[var(--text)]"
-              style={{
-                borderColor: "var(--border)",
-                backgroundColor: "var(--surface)",
-              }}
-              aria-label="Category filter"
-            >
-              <option value="">All categories</option>
-              {bizGroups.map((g) => (
-                <option key={g} value={g}>
-                  {g}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
-        {/* Search row: the bar and the microphone button together
-            fill the whole row, under the Shift / Category row and
-            above the "Counted …" row. Typing narrows the items
-            below to matches (name or Material #); the category
-            groups auto-open while searching so matches are visible
-            without tapping each one. The microphone button at the
-            right end dictates into the same search text. */}
-        <div className="mt-2 flex w-full items-stretch gap-2">
-          <input
-            type="search"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search items in this check…"
-            aria-label="Search items in this check"
-            className="min-w-0 flex-1 rounded-lg border px-3 py-2 text-sm"
-            style={{
-              borderColor: "var(--border)",
-              backgroundColor: "var(--surface)",
-            }}
-          />
-          <button
-            type="button"
-            onClick={toggleVoiceSearch}
-            aria-label={
-              listening ? "Stop voice search" : "Search by voice"
-            }
-            aria-pressed={listening}
-            title={listening ? "Stop voice search" : "Search by voice"}
-            className="flex shrink-0 items-center justify-center rounded-lg border px-3"
-            style={{
-              borderColor: listening
-                ? "var(--red)"
-                : "var(--border)",
-              backgroundColor: listening
-                ? "var(--red-soft)"
-                : "var(--surface)",
-              color: listening ? "var(--red)" : "var(--dim)",
-            }}
-          >
-            <svg
-              viewBox="0 0 24 24"
-              width="20"
-              height="20"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <rect x="9" y="2" width="6" height="12" rx="3" />
-              <path d="M5 10a7 7 0 0 0 14 0" />
-              <line x1="12" y1="19" x2="12" y2="22" />
-            </svg>
-          </button>
-        </div>
-        {listening && (
-          <p className="mt-1 text-xs font-semibold text-[var(--red)]">
-            Listening… speak the item name, or tap the microphone
-            again to stop.
-          </p>
-        )}
-        {voiceNote && (
-          <p className="mt-1 text-xs font-semibold text-[var(--dim)]">
-            {voiceNote}
-          </p>
-        )}
-        {/* Microphone activation pop-up: cued by the mic button
-            whenever the pre-check finds the microphone isn't
-            allowed yet. It says the microphone hasn't been
-            activated yet and shows how to switch it on in the
-            browser (the website) and in the phone's app settings
-            (the app). The confirm button re-runs the same check
-            as the mic button's initial one; if the mic is
-            allowed now the pop-up closes and voice search
-            starts, and if it still isn't, the pop-up says so
-            (never a silent no-op). While it's open the check
-            also re-runs quietly when the user returns to the
-            page, and Reload the app covers browsers that only
-            apply a changed site setting to a freshly loaded
-            page. */}
-        {micBlockedOpen && (
-          <div
-            className="fixed inset-0 z-50 flex items-end justify-center p-4 sm:items-center"
-            style={{ backgroundColor: "rgba(0, 0, 0, 0.45)" }}
-            onClick={() => setMicBlockedOpen(false)}
-          >
-            <div
-              role="dialog"
-              aria-modal="true"
-              aria-label="Microphone hasn't been activated yet"
-              className="max-h-[85vh] w-full max-w-md overflow-y-auto rounded-2xl border p-4"
-              style={{
-                borderColor: "var(--border)",
-                backgroundColor: "var(--surface)",
-              }}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <h3 className="flex items-center gap-2 text-base font-bold">
+          {showItemSearch && (
+          <div className="flex flex-col gap-0.5">
+            <span className="text-xs font-semibold text-[var(--dim)]">
+              Search
+            </span>
+          {/* Search: the bar and the enter (right-arrow) button
+              sit in the Shift row, in place of the removed
+              Category dropdown (Derek's request), above the Scan
+              a barcode dropdown. Typing — or dictating with the
+              device keyboard's own microphone key — searches
+              LIVE as the text lands (Beta 0.51): the results drop
+              down under the bar as a floating dropdown (the same
+              shape as the Inventory tab's search), over the
+              check's walk list, which stays put underneath. The
+              results are the FULL inventory (the Inventory tab's
+              list and manifest), ranked by how many of the
+              search's words each item matches, so they update on
+              every keystroke; clearing the bar (or pressing
+              Escape) closes the dropdown. The arrow button (Beta
+              0.50, replacing the old in-app microphone button)
+              COMMITS the search: it closes the on-screen keyboard
+              and scrolls the first match into view, with the
+              match-count line under the bar. Pressing Enter in
+              the bar, or the keyboard's Search key (enterKeyHint),
+              does the same — tap, mouse click and physical
+              keyboard all work. The dropdown itself is
+              height-bounded (half the visible screen) and
+              scrolls internally — rows never shrink to fit —
+              so a result near the bottom is reached by
+              scrolling the dropdown, never by tapping at the
+              very bottom of the screen (Derek's request). */}
+          <div className="relative" ref={checksSearchRef}>
+            <div className="no-callout flex w-full items-stretch gap-2">
+              <input
+                ref={searchInputRef}
+                type="search"
+                enterKeyHint="search"
+                value={search}
+                onFocus={() => setSearchDismissedFor(null)}
+                onChange={(e) => {
+                  // Text landing while the mic hint is armed is
+                  // the phone keyboard's dictation — a voice
+                  // entry (see voiceOriginRef above).
+                  if (voiceHint) voiceOriginRef.current = true;
+                  if (e.target.value === "")
+                    voiceOriginRef.current = false;
+                  setSearch(e.target.value);
+                  setSearchSubmittedFor(null);
+                  setVoiceHint(false);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    runSearch();
+                  } else if (e.key === "Escape") {
+                    setSearch("");
+                    setSearchSubmittedFor(null);
+                    setVoiceHint(false);
+                    voiceOriginRef.current = false;
+                  }
+                }}
+                placeholder={
+                  voiceHint
+                    ? "Activate mic on keyboard (bottom right)"
+                    : "Search items in this check…"
+                }
+                aria-label="Search items in this check"
+                className="no-callout min-w-0 flex-1 rounded-lg border px-3 py-2 text-sm"
+                style={{
+                  borderColor: "var(--border)",
+                  backgroundColor: "var(--surface)",
+                }}
+              />
+              <button
+                type="button"
+                onClick={runSearch}
+                aria-label="Search"
+                title="Search"
+                className="flex min-w-12 shrink-0 items-center justify-center rounded-lg border px-3"
+                style={{
+                  borderColor: "var(--border)",
+                  backgroundColor: "var(--surface)",
+                  color: "var(--dim)",
+                }}
+              >
                 <svg
                   viewBox="0 0 24 24"
                   width="20"
                   height="20"
                   fill="none"
-                  stroke="var(--red)"
+                  stroke="currentColor"
                   strokeWidth="2"
                   strokeLinecap="round"
                   strokeLinejoin="round"
                   aria-hidden="true"
                 >
-                  <rect x="9" y="2" width="6" height="12" rx="3" />
-                  <path d="M5 10a7 7 0 0 0 14 0" />
-                  <line x1="12" y1="19" x2="12" y2="22" />
-                  <line x1="3" y1="3" x2="21" y2="21" />
+                  <line x1="4" y1="12" x2="20" y2="12" />
+                  <polyline points="13 5 20 12 13 19" />
                 </svg>
-                Microphone hasn&apos;t been activated yet
-              </h3>
-              <p className="mt-1 text-sm text-[var(--dim)]">
-                Voice search needs the microphone, and it
-                isn&apos;t switched on for this app yet. Here&apos;s
-                how to activate it — on the website and in the
-                app. Once you&apos;ve switched it on, tap the
-                confirm button below and the app will check again.
-              </p>
-              <p className="mt-3 text-sm font-bold">
-                On the website (in your browser)
-              </p>
-              <ol className="mt-1 list-decimal space-y-1.5 pl-5 text-sm">
-                <li>
-                  Tap the tune (sliders) or padlock icon at the
-                  left of the address bar.
-                </li>
-                <li>
-                  Open <strong>Site settings</strong>.
-                </li>
-                <li>
-                  Set <strong>Microphone</strong> to{" "}
-                  <strong>Allow</strong>.
-                </li>
-              </ol>
-              <p className="mt-3 text-sm font-bold">
-                In the app (your phone&apos;s settings)
-              </p>
-              <ol className="mt-1 list-decimal space-y-1.5 pl-5 text-sm">
-                <li>
-                  Open your phone&apos;s <strong>Settings</strong>{" "}
-                  app.
-                </li>
-                <li>
-                  Tap <strong>Apps</strong>, then the app you
-                  opened HitBit in — your browser, or the app whose
-                  window you&apos;re reading this in. On iPhone,
-                  scroll to that app in Settings instead.
-                </li>
-                <li>
-                  Tap <strong>Permissions</strong> →{" "}
-                  <strong>Microphone</strong> →{" "}
-                  <strong>Allow</strong>. On iPhone, turn the{" "}
-                  <strong>Microphone</strong> switch on.
-                </li>
-                <li>
-                  Come back here and tap the confirm button below.
-                </li>
-              </ol>
-              <p className="mt-2 text-sm text-[var(--dim)]">
-                If this app is open inside another app&apos;s panel
-                rather than a full browser tab, open it in the
-                browser first — an embedded panel can block the mic
-                on its own. Typing in the search bar works either
-                way.
-              </p>
-              {unblockNote && (
-                <p
-                  role="status"
-                  className="mt-2 text-sm font-semibold"
-                  style={{ color: "var(--red)" }}
-                >
-                  {unblockNote}
-                </p>
-              )}
-              <button
-                type="button"
-                onClick={() => window.location.reload()}
-                className="mt-3 w-full rounded-lg border px-3 py-2 text-sm font-bold"
+              </button>
+            </div>
+            <AnimatedDropdown open={searchDropdownOpen}>
+              <div
+                role="region"
+                aria-label="Search results"
+                className="absolute inset-x-0 top-full z-30 mt-1 flex max-h-[50dvh] flex-col gap-1 overflow-y-auto overscroll-contain rounded-xl border p-2 pb-3 shadow-lg [-webkit-overflow-scrolling:touch] [touch-action:pan-y] [&>*]:shrink-0"
                 style={{
                   borderColor: "var(--border)",
-                  color: "var(--dim)",
+                  backgroundColor: "var(--surface)",
                 }}
               >
-                Reload the app
-              </button>
-              <div className="mt-3 flex gap-2">
-                <button
-                  type="button"
-                  onClick={() => setMicBlockedOpen(false)}
-                  className="flex-1 rounded-lg border px-3 py-2 text-sm font-bold"
-                  style={{
-                    borderColor: "var(--border)",
-                    color: "var(--dim)",
-                  }}
+                <p className="px-1 text-sm font-bold text-[var(--dim)]">
+                  Search results — full inventory
+                </p>
+                <p className="px-1 text-sm text-[var(--dim)]">
+                  {`Searching the full inventory — ${searchResults.length} ${
+                    searchResults.length === 1 ? "match" : "matches"
+                  } so far, best word matches first.`}
+                </p>
+              {/* Voice update (Derek's request): an item in
+                  this check + an amount proposes ONE edit on
+                  this card; the Need / Count changes only on
+                  Confirm. An item the words didn't pin down
+                  gets "Did you mean…?" suggestions instead —
+                  picking one aims the same card at it. */}
+              {checkVoiceProposal && (
+                <VoiceUpdateTopPopup
+                  label="Confirm the update before it is applied"
                 >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void confirmMicActivated()}
-                  disabled={unblockChecking}
-                  className="flex-1 rounded-lg px-3 py-2 text-sm font-bold"
-                  style={{
-                    backgroundColor: "var(--accent)",
-                    color: "var(--accent-text)",
-                    opacity: unblockChecking ? 0.6 : 1,
+                <VoiceUpdateConfirmCard
+                  viaVoice={voiceOriginRef.current}
+                  confirmDisabled={
+                    checkVoiceProposal.target ===
+                    checkVoiceProposal.current
+                  }
+                  actionText={
+                    checkVoiceProposal.mode === "add"
+                      ? `Add ${checkVoiceProposal.amount} to the ${isTfs ? "need" : "count"} for ${checkVoiceProposal.item.name}`
+                      : checkVoiceProposal.mode === "subtract"
+                        ? `Take ${checkVoiceProposal.amount} off the ${isTfs ? "need" : "count"} for ${checkVoiceProposal.item.name}`
+                        : `Set ${isTfs ? "need" : "count"} for ${checkVoiceProposal.item.name} to ${checkVoiceProposal.target}`
+                  }
+                  detailText={
+                    checkVoiceProposal.target ===
+                    checkVoiceProposal.current
+                      ? `${checkVoiceProposal.item.name} is already at ${checkVoiceProposal.current} — nothing to change.`
+                      : `${isTfs ? "Need" : "Count"}: ${fmtCount(checkVoiceProposal.current)} → ${fmtCount(checkVoiceProposal.target)} ${checkVoiceProposal.item.unit}`
+                  }
+                  onConfirm={confirmCheckVoiceUpdate}
+                  onCancel={() => {
+                    setVoiceDismissedFor(search);
+                    setVoicePicked(null);
                   }}
+                />
+                </VoiceUpdateTopPopup>
+              )}
+              {!checkVoiceProposal &&
+                checkVoiceParse &&
+                voiceDismissedFor !== search &&
+                (checkVoiceSuggestions.length > 0 ? (
+                  <VoiceUpdateTopPopup
+                    label="Did you mean one of these items"
+                  >
+                  <div
+                    role="group"
+                    aria-label="Did you mean one of these items"
+                    className="rounded-3xl border p-4"
+                    style={{
+                      borderColor: "var(--border)",
+                      backgroundColor: "var(--surface)",
+                    }}
+                  >
+                    <p className="text-sm font-bold">
+                      Did you mean…?
+                    </p>
+                    <p className="mt-0.5 text-xs text-[var(--dim)]">
+                      That item didn&rsquo;t come up exactly in
+                      this check. Tap the one you meant and the
+                      update will be ready to confirm.
+                    </p>
+                    <div className="mt-2 flex flex-col gap-1">
+                      {checkVoiceSuggestions.map((s) => (
+                        <button
+                          key={s.id}
+                          type="button"
+                          aria-label={`Use ${s.name} for this update`}
+                          onClick={() =>
+                            setVoicePicked({ text: search, id: s.id })
+                          }
+                          className="flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left"
+                          style={{
+                            borderColor: "var(--border)",
+                            backgroundColor: "var(--surface-alt)",
+                          }}
+                        >
+                          <span className="min-w-0 truncate text-sm font-semibold">
+                            {s.name}
+                          </span>
+                          <span className="shrink-0 text-xs text-[var(--dim)]">
+                            {groupOf(s)} · {s.unit}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                    {/* The picker's own Cancel — the pop-up
+                        no longer dismisses on a backdrop tap
+                        (that lost the proposal when Derek
+                        tapped away to scroll or close the
+                        keyboard), so every pop-up carries its
+                        own way out. */}
+                    <div className="mt-3 flex justify-end">
+                      <button
+                        type="button"
+                        aria-label="Cancel the update"
+                        onClick={() => {
+                          setVoiceDismissedFor(search);
+                          setVoicePicked(null);
+                        }}
+                        className="rounded-full border px-4 py-2 text-sm font-bold"
+                        style={{
+                          borderColor: "var(--border)",
+                          backgroundColor: "var(--surface)",
+                          color: "var(--text)",
+                        }}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                  </VoiceUpdateTopPopup>
+                ) : (
+                  voiceOriginRef.current && (
+                    <p
+                      role="status"
+                      className="px-1 text-xs font-semibold text-[var(--dim)]"
+                    >
+                      That item didn&rsquo;t come up in this
+                      check — say the item name again, or type
+                      it in the search bar.
+                    </p>
+                  )
+                ))}
+              {searchResults.length === 0 ? (
+                <p
+                  data-first-match="true"
+                  className="mt-1 text-sm font-semibold text-[var(--dim)]"
                 >
-                  {unblockChecking
-                    ? "Checking…"
-                    : "I've activated it — check again"}
-                </button>
+                  No items match “{search.trim()}” — not on the list,
+                  and not in the manifest.
+                </p>
+              ) : (
+                <>
+                  {searchResults.slice(0, 40).map(({ it, score }, i) => {
+                    const matchNote =
+                      score < 1000 && score < searchWordCount
+                        ? `Matches ${score} of ${searchWordCount} words`
+                        : null;
+                    if (it.onList && scopeIds.has(it.id)) {
+                      return (
+                        <div
+                          key={it.id}
+                          data-first-match={i === 0 ? "true" : undefined}
+                        >
+                          {checkItemRow(it, true, true)}
+                          {matchNote && (
+                            <p className="px-1 text-xs text-[var(--dim)]">
+                              {matchNote}
+                            </p>
+                          )}
+                        </div>
+                      );
+                    }
+                    return (
+                      <div
+                        key={it.id}
+                        data-first-match={i === 0 ? "true" : undefined}
+                        className="rounded-xl border px-2 py-1"
+                        style={{
+                          borderColor: "var(--border)",
+                          backgroundColor: "var(--surface)",
+                        }}
+                      >
+                        <div className="flex items-center gap-2">
+                        <span className="min-w-0 flex-1">
+                          {/* Same plain dropdown typography
+                              as the counting rows above: one
+                              fixed 15px semibold name (no
+                              fit-to-width scaling), the
+                              detail line small and muted
+                              underneath. The box stays compact
+                              (Derek's request): the text fits
+                              inside a small box, not a lengthy
+                              full-width row. */}
+                          <span className="block text-[15px] font-semibold leading-snug text-[var(--text)]">
+                            {it.starred ? "★ " : ""}
+                            {it.name}
+                          </span>
+                          <span className="block text-xs leading-relaxed text-[var(--dim)]">
+                            {sectionOf(it)}
+                            {it.sku
+                              ? ` · ${business.usesRequisition ? "Material #" : "SKU"} ${it.sku}`
+                              : ""}
+                            {it.onList
+                              ? " · On the list, not in this check"
+                              : " · In the manifest"}
+                            {matchNote ? ` · ${matchNote}` : ""}
+                          </span>
+                        </span>
+                        <BitItemEditButton
+                          item={it}
+                          onEdit={setEditPopupItem}
+                        />
+                        {it.onList ? (
+                          weeklyIds ? (
+                            <button
+                              type="button"
+                              aria-label={`Count everything to include ${it.name} in this check`}
+                              className="shrink-0 rounded-full px-3 py-1.5 text-xs font-bold"
+                              style={{
+                                backgroundColor: "var(--accent)",
+                                color: "var(--accent-text)",
+                              }}
+                              onClick={() => {
+                                setWeeklyIds(null);
+                                setCounts({});
+                              }}
+                            >
+                              Count everything
+                            </button>
+                          ) : null
+                        ) : isTfs ? (
+                          // The item's own Need counter IS the
+                          // "Add to requisition list" action
+                          // (Derek's request): no separate add
+                          // button, no add card — the first +
+                          // adds the item to the requisition
+                          // list at Need 1 and lands the check
+                          // on its counting row under Total
+                          // items, where the counter keeps
+                          // adjusting. Same compact steppers
+                          // as the counting rows (36px visible,
+                          // 48px tappable via .hit24).
+                          <div className="flex shrink-0 items-center gap-2">
+                            <button
+                              type="button"
+                              aria-label={`Decrease amount needed for ${it.name}`}
+                              className="hit24 h-9 w-9 min-h-0 shrink-0 rounded-full text-base font-bold"
+                              style={{
+                                backgroundColor: "var(--surface-alt)",
+                              }}
+                              disabled
+                            >
+                              −
+                            </button>
+                            <span
+                              className="min-w-14 rounded-lg px-2 py-1 text-center text-sm font-bold"
+                              style={{
+                                backgroundColor: "var(--unknown-bg)",
+                                color: "var(--unknown-text)",
+                              }}
+                            >
+                              Need
+                            </span>
+                            <button
+                              type="button"
+                              aria-label={`Add ${it.name} to the requisition list at amount needed 1`}
+                              className="hit24 h-9 w-9 min-h-0 shrink-0 rounded-full text-base font-bold"
+                              style={{
+                                backgroundColor: "var(--surface-alt)",
+                              }}
+                              disabled={
+                                addToRequisitionFromSearch.isPending &&
+                                addToRequisitionFromSearch.variables
+                                  ?.id === it.id
+                              }
+                              onClick={() =>
+                                addToRequisitionFromSearch.mutate(it)
+                              }
+                            >
+                              +
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            aria-label={`Add ${it.name} to the list`}
+                            aria-expanded={listPopupItem?.id === it.id}
+                            className="shrink-0 rounded-full px-3 py-1.5 text-xs font-bold"
+                            style={{
+                              backgroundColor: "var(--accent)",
+                              color: "var(--accent-text)",
+                            }}
+                            onClick={() =>
+                              setListPopupItem(
+                                listPopupItem?.id === it.id ? null : it,
+                              )
+                            }
+                          >
+                            Add to list
+                          </button>
+                        )}
+                        </div>
+                        {addToRequisitionFromSearch.variables?.id ===
+                          it.id &&
+                          ((addToRequisitionFromSearch.data &&
+                            !addToRequisitionFromSearch.data.ok) ||
+                            addToRequisitionFromSearch.isError) && (
+                            <p
+                              role="alert"
+                              className="mt-1 text-xs font-semibold text-[var(--red)]"
+                            >
+                              {addToRequisitionFromSearch.data &&
+                              !addToRequisitionFromSearch.data.ok
+                                ? (addToRequisitionFromSearch.data.error ??
+                                  "That item couldn't be added.")
+                                : "That item couldn't be added. Try again."}
+                            </p>
+                          )}
+                        {/* The add expands inside this item's own
+                            box (Derek's request) — no pop-up at
+                            the bottom of the screen. */}
+                        {!it.onList && listPopupItem?.id === it.id && (
+                          <div
+                            className="mt-2 border-t px-1 pt-2"
+                            style={{ borderColor: "var(--border)" }}
+                          >
+                            <AddToListCard
+                              item={it}
+                              noPar={isTfs}
+                              toRequisition={isTfs}
+                              onAdded={noteAdded}
+                              onClose={() => setListPopupItem(null)}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {searchResults.length > 40 && (
+                    <p className="mt-1 text-xs text-[var(--dim)]">
+                      Showing the first 40 of {searchResults.length}{" "}
+                      matches — keep typing to narrow it down.
+                    </p>
+                  )}
+                </>
+              )}
               </div>
-            </div>
+            </AnimatedDropdown>
           </div>
-        )}
-        <div className="mt-3 flex items-center justify-between gap-2">
-          <p className="text-sm font-bold">
-            Counted {countedCount} of {scope.length}
-          </p>
-          <label className="flex items-center gap-1.5 text-sm font-semibold text-[var(--dim)]">
-            <input
-              type="checkbox"
-              checked={remainingOnly}
-              onChange={(e) => setRemainingOnly(e.target.checked)}
-              className="h-4 w-4"
-              aria-label="Remaining only"
-            />
-            Remaining only
-          </label>
+          {searchSubmittedFor != null &&
+            searchSubmittedFor === search.trim() &&
+            search.trim().length > 0 && (
+              <p
+                role="status"
+                className="mt-1 text-xs font-semibold text-[var(--dim)]"
+              >
+                {searchResults.length === 0
+                  ? `No items match “${searchSubmittedFor}”.`
+                  : `${searchResults.length} ${
+                      searchResults.length === 1
+                        ? "item matches"
+                        : "items match"
+                    } “${searchSubmittedFor}” in the full inventory.`}
+              </p>
+            )}
+          </div>
+          )}
         </div>
-        <div
-          className="mt-1 h-2 overflow-hidden rounded-full"
-          style={{ backgroundColor: "var(--border)" }}
-          role="progressbar"
-          aria-valuenow={countedCount}
-          aria-valuemin={0}
-          aria-valuemax={scope.length}
-          aria-label="Inventory check progress"
-        >
-          <div
-            className="h-full rounded-full"
-            style={{
-              width:
-                scope.length > 0
-                  ? `${(countedCount / scope.length) * 100}%`
-                  : "0%",
-              backgroundColor: "var(--accent)",
-            }}
+        {editPopupItem && (
+          <EditBitItemPopup
+            item={editPopupItem}
+            categories={business.categories}
+            skuLabel={business.usesRequisition ? "Material #" : "SKU"}
+            noPar={isTfs}
+            onClose={() => setEditPopupItem(null)}
           />
-        </div>
-        <p className="mt-1 text-xs text-[var(--dim)]">
-          Counting is blind — book counts stay hidden until you finish.
-          Use the steppers, tap the count box to type an exact number,
-          or tap "Matches book count" when an item checks out.
-          {fractional &&
-            " Open bottles and kegs are counted by fill level — type the count in tenths (e.g. 0.7)."}
-        </p>
-      </div>
-
-      {searching && visible.length === 0 && (
-        <p className="text-sm font-semibold text-[var(--dim)]">
-          No items in this check match “{search.trim()}”.
-        </p>
-      )}
-
-      {groups.map((g) => {
-        // While searching, groups open automatically so matches
-        // show without tapping each category header.
-        const isOpen = searching || expandedGroups.has(g.category);
-        const countedInGroup = g.items.filter(
-          (it) => counts[it.id] != null,
-        ).length;
-        return (
-        <section key={g.category} aria-label={g.category}>
-          <button
-            type="button"
-            aria-expanded={isOpen}
-            aria-label={g.category}
-            onClick={() => toggleCheckGroup(g.category)}
-            className="flex w-full items-center gap-2 rounded-lg border-2 px-2 py-2 text-left text-sm font-bold"
-            style={{
-              backgroundColor: "var(--accent-soft)",
-              borderColor: "var(--accent)",
-            }}
-          >
-            <Chevron collapsed={!isOpen} />
-            <span
-              aria-hidden="true"
-              className="h-3 w-3 shrink-0 rounded-full"
+        )}
+        {/* Barcode scan (Beta 0.20; a dropdown under the
+            Shift / Search row since Alpha 0.23): collapsed to one
+            compact bar until tapped open. Point the camera at
+            a barcode, upload a photo of one, or type its code.
+            The scan is cross-referenced server-side against
+            the business's SKUs / Material #s and item names
+            \u2014 the active list and the manifest \u2014 and a
+            matched on-list item can be counted right from its
+            result card. The whole block — the scan dropdown,
+            the Total items line it shares a row with, and the
+            voice-search microphone — is a way to find items,
+            so it rides the same collapsed saved-form gate as
+            the Search bar above (showItemSearch). */}
+        {showItemSearch && (
+        <div className="mt-2">
+          {/* Barcode row + Total items row (Derek's request):
+              the Scan a barcode dropdown is smaller now and
+              shares its row with a tap-to-talk microphone
+              button — a small square on the right that spans
+              BOTH rows, this one and the Total items row under
+              it. Tapping the mic activates the microphone:
+              where this view has speech recognition it listens
+              and copies speech to text in the search bar (see
+              toggleVoiceSearch); in the in-app view, which has
+              none, the tap raises the phone's own keyboard with
+              the search bar focused and its placeholder switched
+              to "Activate mic on keyboard (bottom right)", so the
+              keyboard's microphone key starts the phone's
+              dictation. The
+              button carries .no-callout + select-none, the same
+              long-press treatment as the search row (Beta 0.48),
+              so a long press never raises the device's copy /
+              paste callout. */}
+          <div className="flex items-stretch gap-2">
+            <div className="flex min-w-0 flex-1 flex-col">
+              <button
+                type="button"
+                aria-expanded={barcodeOpen}
+                aria-controls="bit-barcode-panel"
+                onClick={() => {
+                  if (barcodeOpen && barcodeCameraOn) {
+                    stopBarcodeCamera();
+                  }
+                  setBarcodeOpen((o) => !o);
+                }}
+                className="flex w-full items-center justify-between gap-2 rounded-full px-3.5 py-1.5 text-xs font-bold"
+                style={{
+                  backgroundColor: "var(--surface-alt)",
+                }}
+              >
+                <span>Scan a barcode</span>
+                <svg
+                  viewBox="0 0 24 24"
+                  width="14"
+                  height="14"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                  style={{
+                    transform: barcodeOpen
+                      ? "rotate(180deg)"
+                      : undefined,
+                    transition: "transform 0.15s ease-out",
+                  }}
+                >
+                  <polyline points="6 9 12 15 18 9" />
+                </svg>
+              </button>
+              {/* Total items counter (Derek's request): the old
+                  "On the order list: X of Y" / "Counted X of Y"
+                  line, its progress bar and the "Remaining only"
+                  checkbox are removed — just the total number of
+                  items in this check stands here, in the second
+                  row of the barcode / microphone block. */}
+              <p className="mt-2 text-sm font-bold">
+                Total items: {scope.length}
+              </p>
+            </div>
+            <button
+              type="button"
+              aria-label={
+                voiceListening
+                  ? "Stop voice search"
+                  : "Speak an item name"
+              }
+              aria-pressed={voiceListening}
+              title={
+                voiceListening
+                  ? "Tap to stop listening"
+                  : "Tap to speak an item name"
+              }
+              onClick={toggleVoiceSearch}
+              onContextMenu={(e) => e.preventDefault()}
+              className="no-callout flex w-12 shrink-0 touch-none select-none items-center justify-center rounded-2xl border"
               style={{
-                backgroundColor: catColor(business.colors, g.category),
+                borderColor: voiceListening
+                  ? "var(--accent)"
+                  : "var(--border)",
+                backgroundColor: voiceListening
+                  ? "var(--accent)"
+                  : "var(--surface)",
+                color: voiceListening
+                  ? "var(--accent-text)"
+                  : "var(--accent)",
+              }}
+            >
+              <svg
+                viewBox="0 0 24 24"
+                width="22"
+                height="22"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                <line x1="12" x2="12" y1="19" y2="22" />
+              </svg>
+            </button>
+          </div>
+          {voiceListening && (
+            <p
+              role="status"
+              className="mt-1 text-xs font-semibold"
+              style={{ color: "var(--accent)" }}
+            >
+              Listening… say the item name, then tap the microphone
+              again to stop.
+            </p>
+          )}
+          {voiceNote && !voiceListening && (
+            <p role="status" className="mt-1 text-xs text-[var(--dim)]">
+              {voiceNote}
+            </p>
+          )}
+          {barcodeOpen && (
+            <div id="bit-barcode-panel" className="mt-2">
+          <p className="mt-0.5 text-xs text-[var(--dim)]">
+            The scan is checked against this business&rsquo;s SKUs
+            {business.usesRequisition ? " / Material #s" : ""} and
+            item names, on the list and in the manifest. A photo is
+            examined the same way a receipt photo is: the digits
+            under the barcode, any printed SKU
+            {business.usesRequisition ? " / Material #" : ""}, and
+            the product name on the label are read off it. When the
+            business&rsquo;s own inventory doesn&rsquo;t match, the
+            code is also checked against the crowdsourced barcode
+            library (Canadian products only), which can identify
+            what the product is.
+          </p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <input
+              {...FIELDS.scanBitBarcode.code}
+              type="text"
+              inputMode="text"
+              value={barcodeCode}
+              onChange={(e) => setBarcodeCode(e.target.value)}
+              placeholder="Barcode / SKU code"
+              aria-label="Barcode or SKU code"
+              className="min-w-40 flex-1 rounded-lg border px-3 py-1.5 text-sm"
+              style={{
+                borderColor: "var(--border)",
+                backgroundColor: "var(--surface)",
               }}
             />
-            <span className="min-w-0 flex-1 truncate">
-              {g.category} - {g.items.length}
-            </span>
-            {countedInGroup > 0 && (
-              <span className="shrink-0 text-xs font-bold text-[var(--dim)]">
-                {countedInGroup} counted
-              </span>
-            )}
-          </button>
-          {isOpen && (
-          <div className="mt-1 flex flex-col gap-1">
-            {g.items.map((it) => {
-              const counted = counts[it.id];
-              const isCounted = counted != null;
-              return (
+            <button
+              type="button"
+              disabled={!barcodeCode.trim() || barcodeScan.isPending}
+              onClick={() => {
+                const code = barcodeCode.trim();
+                if (!code) {
+                  setBarcodeError(
+                    "Type or scan a barcode code first.",
+                  );
+                  return;
+                }
+                setBarcodeError(null);
+                setBarcodeNote(null);
+                setBarcodeResult(null);
+                barcodePhotoFileRef.current = null;
+                barcodeScan.mutate({ code, image: null });
+              }}
+              className="rounded-full px-3 py-1.5 text-xs font-bold disabled:opacity-50"
+              style={{
+                backgroundColor: "var(--surface)",
+                color: "var(--accent)",
+                border: "1.5px solid var(--accent)",
+              }}
+            >
+              Look up
+            </button>
+            <button
+              type="button"
+              aria-label={
+                barcodeCameraOn
+                  ? "Stop the barcode camera"
+                  : "Scan a barcode with the camera"
+              }
+              onClick={() =>
+                barcodeCameraOn
+                  ? stopBarcodeCamera()
+                  : void startBarcodeCamera()
+              }
+              className="rounded-full px-3 py-1.5 text-xs font-bold"
+              style={{
+                backgroundColor: "var(--surface)",
+                color: "var(--accent)",
+                border: "1.5px solid var(--accent)",
+              }}
+            >
+              {barcodeCameraOn ? "Stop camera" : "Scan with camera"}
+            </button>
+            <label
+              className="inline-flex cursor-pointer items-center rounded-full px-3 py-1.5 text-xs font-bold"
+              style={{
+                backgroundColor: "var(--accent)",
+                color: "var(--accent-text)",
+              }}
+            >
+              {barcodeScan.isPending ? "Reading…" : "Upload a photo"}
+              <input
+                type="file"
+                accept="image/*"
+                className="sr-only"
+                aria-label="Upload a photo of a barcode"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) void handleBarcodePhoto(f);
+                  e.target.value = "";
+                }}
+              />
+            </label>
+          </div>
+          {barcodeCameraOn && (
+            <div className="mt-2" ref={barcodeFinderRef}>
+              <div
+                className="relative overflow-hidden rounded-xl"
+                style={{ touchAction: "none" }}
+                {...barcodeZoom.pinchProps}
+              >
+                <video
+                  ref={barcodeVideoRef}
+                  muted
+                  playsInline
+                  aria-label="Barcode camera view — hold the barcode anywhere in the view; the camera finds its pattern and scans it"
+                  className="block w-full"
+                  style={barcodeZoom.videoStyle}
+                />
+                {/* Viewfinder: the guide frame. While the
+                    camera is looking it pulses in the vivid
+                    orange .scanner-looking-frame (theme.css) —
+                    the old looking colour was the muted --amber
+                    token, which vanished against the live feed
+                    on Derek's phone, so the looking state never
+                    showed. The frame is a guide only (Derek's
+                    direction, 2026-11-19): detection scans the
+                    WHOLE view for a code pattern at a normal,
+                    focusable distance, and when one is located
+                    the highlight below locks onto the pattern
+                    itself, wherever it sits; the frame turns
+                    green while a located pattern is held. */}
                 <div
-                  key={it.id}
-                  className="flex items-center gap-2 rounded-xl border px-2 py-1.5"
+                  aria-hidden="true"
+                  className={`pointer-events-none absolute rounded-lg border-[3px] ${barcodeFound ? "" : "scanner-looking-frame"}`}
+                  style={{
+                    left: `${BARCODE_VIEWFINDER.x * 100}%`,
+                    top: `${BARCODE_VIEWFINDER.y * 100}%`,
+                    width: `${BARCODE_VIEWFINDER.w * 100}%`,
+                    height: `${BARCODE_VIEWFINDER.h * 100}%`,
+                    ...(barcodeFound
+                      ? {
+                          borderColor: "#4ade80",
+                          boxShadow:
+                            "0 0 0 9999px rgba(0, 0, 0, 0.35)",
+                        }
+                      : null),
+                  }}
+                />
+                {/* The highlight box around the barcode the
+                    camera has located; it locks on for a moment,
+                    then the scan lands on its own. */}
+                {barcodeFound && (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute rounded-md"
+                    style={{
+                      left: `${barcodeFound.x * 100}%`,
+                      top: `${barcodeFound.y * 100}%`,
+                      width: `${barcodeFound.w * 100}%`,
+                      height: `${barcodeFound.h * 100}%`,
+                      border: "3px solid #4ade80",
+                      boxShadow: "0 0 0 2px rgba(0, 0, 0, 0.35)",
+                    }}
+                  />
+                )}
+                {/* The looking / found state, said on the view
+                    itself so it can't be missed. */}
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute left-1/2 top-2 -translate-x-1/2 whitespace-nowrap rounded-full px-3 py-1 text-xs font-bold"
+                  style={{
+                    backgroundColor: barcodeFound
+                      ? "#4ade80"
+                      : "#ff9f0a",
+                    color: "#1a1200",
+                  }}
+                >
+                  {barcodeFound
+                    ? "Barcode found — reading it…"
+                    : "Looking for a barcode…"}
+                </div>
+              </div>
+              <CameraZoomControls ctl={barcodeZoom} />
+              <p
+                className="mt-1.5 text-xs font-semibold text-[var(--dim)]"
+                role="status"
+              >
+                {barcodeFound
+                  ? "Barcode found — reading it…"
+                  : "Hold the barcode anywhere in the view, at a comfortable distance — the camera looks for its pattern across the whole view and scans it on its own when it locks on. It opens zoomed in so the label is big without moving close; pinch or use the slider to adjust, and tap the view to refocus."}
+              </p>
+              <button
+                type="button"
+                onClick={() => void snapBarcodePhoto()}
+                className="mt-2 rounded-full px-3 py-1.5 text-xs font-bold"
+                style={{
+                  backgroundColor: "var(--accent)",
+                  color: "var(--accent-text)",
+                }}
+              >
+                Snap photo instead
+              </button>
+            </div>
+          )}
+          {barcodeScan.isPending && (
+            <p className="mt-2 text-xs font-semibold text-[var(--dim)]">
+              Reading the barcode…
+            </p>
+          )}
+          {barcodeNote && !barcodeResult && (
+            <p className="mt-2 text-xs font-semibold text-[var(--dim)]">
+              {barcodeNote}
+            </p>
+          )}
+          {barcodeError && (
+            <p
+              role="alert"
+              className="mt-2 text-sm font-semibold text-[var(--red)]"
+            >
+              {barcodeError}
+            </p>
+          )}
+          {barcodeResult && (
+            <div className="mt-2">
+              <p className="text-xs text-[var(--dim)]">
+                {barcodeResult.source === "photo"
+                  ? "Read from the photo"
+                  : "Code scan"}
+                {barcodeResult.code
+                  ? ` · Code ${barcodeResult.code}`
+                  : ""}
+                {barcodeResult.productName
+                  ? ` · Label: ${barcodeResult.productName}`
+                  : ""}
+                {barcodeResult.note ? ` · ${barcodeResult.note}` : ""}
+                {barcodeResult.externalName
+                  ? ` · Crowdsourced library (${barcodeResult.externalSource ?? "Open Food Facts"}): ${barcodeResult.externalName}`
+                  : ""}
+              </p>
+              {barcodeResult.matchedItemId != null ? (
+                (() => {
+                  const matchedId = barcodeResult.matchedItemId;
+                  if (matchedId == null) return null;
+                  const onListItem = items.find(
+                    (it) => it.id === matchedId,
+                  );
+                  const manifestItem = manifestItems.find(
+                    (it) => it.id === matchedId,
+                  );
+                  const inScope = scope.some(
+                    (it) => it.id === matchedId,
+                  );
+                  // TFS records the amount needed here, not a
+                  // count (Beta 0.24).
+                  const counted =
+                    matchedId != null
+                      ? isTfs
+                        ? needValues[matchedId]
+                        : counts[matchedId]
+                      : undefined;
+                  const applyScanned = (v: number) => {
+                    if (isTfs) setNeed(matchedId, v);
+                    else setCount(matchedId, v);
+                    markVoiceEntered(matchedId, false);
+                  };
+                  return (
+                    <div
+                      className="mt-1 rounded-3xl border p-4"
+                      style={{
+                        borderColor: "var(--accent)",
+                        backgroundColor: "var(--accent-soft)",
+                      }}
+                    >
+                      <p className="text-sm font-bold">
+                        {barcodeResult.matchedName}
+                      </p>
+                      <p className="text-xs text-[var(--dim)]">
+                        {barcodeResult.matchedCategory} ·{" "}
+                        {barcodeResult.matchedUnit}
+                        {barcodeResult.matchedSku
+                          ? ` · ${business.usesRequisition ? "Material #" : "SKU"} ${barcodeResult.matchedSku}`
+                          : ""}{" "}
+                        · Matched by{" "}
+                        {barcodeResult.matchKind === "sku"
+                          ? business.usesRequisition
+                            ? "Material #"
+                            : "SKU"
+                          : barcodeResult.matchKind === "name"
+                            ? "item name"
+                            : "name match"}
+                      </p>
+                      {barcodeResult.matchedOnList ? (
+                        inScope ? (
+                          <div className="mt-2 flex flex-wrap items-center gap-2">
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                aria-label={`${isTfs ? "Decrease amount needed for" : "Decrease count for"} ${barcodeResult.matchedName}`}
+                                className="h-12 w-12 rounded-full text-lg font-bold"
+                                style={{
+                                  backgroundColor: "var(--surface)",
+                                }}
+                                disabled={
+                                  counted == null || counted <= 0
+                                }
+                                onClick={() =>
+                                  applyScanned((counted ?? 0) - 1)
+                                }
+                              >
+                                −
+                              </button>
+                              <span
+                                className="min-w-14 rounded-lg px-2 py-1.5 text-center text-sm font-bold"
+                                style={{
+                                  backgroundColor:
+                                    counted != null
+                                      ? "var(--ok-bg)"
+                                      : "var(--unknown-bg)",
+                                  color:
+                                    counted != null
+                                      ? "var(--ok-text)"
+                                      : "var(--unknown-text)",
+                                }}
+                              >
+                                {counted != null
+                                  ? fmtCount(counted)
+                                  : isTfs
+                                    ? "Need"
+                                    : "Count"}
+                              </span>
+                              <button
+                                type="button"
+                                aria-label={`${isTfs ? "Increase amount needed for" : "Increase count for"} ${barcodeResult.matchedName}`}
+                                className="h-12 w-12 rounded-full text-lg font-bold"
+                                style={{
+                                  backgroundColor: "var(--surface)",
+                                }}
+                                onClick={() =>
+                                  applyScanned((counted ?? 0) + 1)
+                                }
+                              >
+                                +
+                              </button>
+                            </div>
+                            <span className="text-xs font-semibold text-[var(--dim)]">
+                              {counted != null
+                                ? isTfs
+                                  ? "On this check's order list"
+                                  : "Counted in this check"
+                                : isTfs
+                                  ? "Enter the amount needed here, or in its row below"
+                                  : "Count it here, or in its row below"}
+                            </span>
+                            <button
+                              type="button"
+                              className="rounded-full px-3 py-1.5 text-xs font-bold"
+                              style={{
+                                backgroundColor: "var(--surface)",
+                                color: "var(--accent)",
+                                border: "1px solid var(--accent)",
+                              }}
+                              onClick={() =>
+                                setSearch(
+                                  barcodeResult.matchedName ?? "",
+                                )
+                              }
+                            >
+                              Show in check
+                            </button>
+                          </div>
+                        ) : (
+                          <p className="mt-2 text-xs font-semibold text-[var(--dim)]">
+                            On the list, but not in this check&rsquo;s
+                            current scope
+                            {weeklyIds ? " (this week's count)" : ""}
+                            {weeklyIds ? (
+                              <>
+                                {" "}
+                                —{" "}
+                                <button
+                                  type="button"
+                                  className="font-bold underline"
+                                  style={{ color: "var(--accent)" }}
+                                  onClick={() => {
+                                    setWeeklyIds(null);
+                                    setCounts({});
+                                  }}
+                                >
+                                  count everything instead
+                                </button>{" "}
+                                to count it in this check.
+                              </>
+                            ) : (
+                              "."
+                            )}
+                          </p>
+                        )
+                      ) : (
+                        <div className="mt-2 flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-semibold text-[var(--dim)]">
+                            In the manifest — not on the list yet.
+                          </span>
+                          {manifestItem && (
+                            <button
+                              type="button"
+                              aria-label={
+                                isTfs
+                                  ? `Add ${manifestItem.name} to the requisition list`
+                                  : `Add ${manifestItem.name} to the list`
+                              }
+                              aria-expanded={
+                                listPopupItem?.id === manifestItem.id
+                              }
+                              className="rounded-full px-3 py-1.5 text-xs font-bold"
+                              style={{
+                                backgroundColor: "var(--accent)",
+                                color: "var(--accent-text)",
+                              }}
+                              onClick={() =>
+                                setListPopupItem(
+                                  listPopupItem?.id === manifestItem.id
+                                    ? null
+                                    : manifestItem,
+                                )
+                              }
+                            >
+                              {isTfs
+                                ? "Add to requisition list"
+                                : "Add to list"}
+                            </button>
+                          )}
+                          {!onListItem && !manifestItem && (
+                            <span className="text-xs text-[var(--dim)]">
+                              Add it from a search above to count it.
+                            </span>
+                          )}
+                          {/* The add expands inside this card,
+                              as in the search results. */}
+                          {manifestItem &&
+                            listPopupItem?.id === manifestItem.id && (
+                              <div
+                                className="w-full border-t px-1 pt-2"
+                                style={{ borderColor: "var(--border)" }}
+                              >
+                                <AddToListCard
+                                  item={manifestItem}
+                                  noPar={isTfs}
+                                  toRequisition={isTfs}
+                                  onAdded={noteAdded}
+                                  onClose={() => setListPopupItem(null)}
+                                />
+                              </div>
+                            )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()
+              ) : (
+                <div
+                  className="mt-1 rounded-3xl border p-4"
                   style={{
                     borderColor: "var(--border)",
                     backgroundColor: "var(--surface)",
-                    opacity: isCounted ? 0.75 : 1,
                   }}
                 >
-                  <div className="min-w-0 flex-1">
-                    <p className="text-sm font-semibold leading-tight">
-                      {it.name}
-                      <TagChips tags={it.tags} />
-                    </p>
-                    <p className="text-xs text-[var(--dim)]">
-                      {groupOf(it)} · {it.unit}
-                    </p>
-                    <button
-                      type="button"
-                      className="text-xs font-bold"
-                      style={{ color: "var(--accent)" }}
-                      onClick={() => setCount(it.id, it.onHand)}
+                  <p className="text-sm font-semibold">
+                    No item on the list or in the manifest matches
+                    {barcodeResult.code
+                      ? ` code ${barcodeResult.code}`
+                      : " that scan"}
+                    {barcodeResult.productName
+                      ? ` (“${barcodeResult.productName}”)`
+                      : ""}
+                    .
+                  </p>
+                  <p className="mt-0.5 text-xs text-[var(--dim)]">
+                    A manufacturer&rsquo;s UPC often isn&rsquo;t the{" "}
+                    {business.usesRequisition
+                      ? "Material #"
+                      : "SKU"}{" "}
+                    the inventory carries — a photo that also shows
+                    the product&rsquo;s name can still match by name.
+                    You can also search for the item above by name.
+                  </p>
+                  {barcodeResult.externalName && (
+                    <div
+                      className="mt-2 rounded-lg border px-2.5 py-2"
+                      style={{
+                        borderColor: "var(--accent)",
+                        backgroundColor: "var(--accent-soft)",
+                      }}
                     >
-                      Matches book count
-                    </button>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1">
-                    <button
-                      type="button"
-                      aria-label={`Decrease count for ${it.name}`}
-                      // 44×44 (audit #10): the Checks steppers are
-                      // the gloved-counting control at the station,
-                      // so they meet the platform size even though
-                      // the Inventory tab's steppers stay at 32.
-                      className="h-11 w-11 rounded-full text-lg font-bold"
-                      style={{ backgroundColor: "var(--surface-alt)" }}
-                      disabled={!isCounted || counted <= 0}
-                      onClick={() => setCount(it.id, (counted ?? 0) - 1)}
+                      <p className="text-xs font-bold">
+                        The crowdsourced barcode library identifies
+                        this code
+                      </p>
+                      <p className="mt-0.5 text-sm font-semibold">
+                        {barcodeResult.externalName}
+                      </p>
+                      <p className="text-xs text-[var(--dim)]">
+                        {barcodeResult.externalSource ??
+                          "Open Food Facts"}
+                        {" "}· Canadian product
+                        {barcodeResult.externalCategories
+                          ? ` · ${barcodeResult.externalCategories}`
+                          : ""}
+                      </p>
+                      <p className="mt-1 text-xs text-[var(--dim)]">
+                        It isn&rsquo;t in this business&rsquo;s
+                        inventory yet — add it below with this name
+                        and {business.usesRequisition ? "Material #" : "SKU"}{" "}
+                        {barcodeResult.code ?? "the scanned code"} to
+                        stock it.
+                      </p>
+                    </div>
+                  )}
+                  {/* Unrecognized barcode follow-ups (Derek,
+                      2026-11-19): a no-match scan is not a dead
+                      end — the item can be added to the inventory
+                      right here with its details filled in by
+                      hand, and a code no database knows can be
+                      contributed to HitBit's barcode database so
+                      the next scan of it resolves. */}
+                  {barcodeManualAdded ? (
+                    <div
+                      className="mt-2 rounded-lg border px-2.5 py-2"
+                      style={{
+                        borderColor: "var(--accent)",
+                        backgroundColor: "var(--accent-soft)",
+                      }}
                     >
-                      −
-                    </button>
-                    {editing?.id === it.id ? (
-                      <input
-                        type="number"
-                        min={0}
-                        step={fractional ? 0.1 : 1}
-                        autoFocus
-                        aria-label={`Exact count for ${it.name}`}
-                        value={editing.text}
-                        onChange={(e) =>
-                          setEditing({ id: it.id, text: e.target.value })
-                        }
-                        onBlur={() => commitEdit(it.id)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") commitEdit(it.id);
-                        }}
-                        className="w-16 rounded-lg border px-1 py-1 text-center text-sm font-bold"
-                        style={{
-                          borderColor: "var(--accent)",
-                          backgroundColor: "var(--surface)",
-                        }}
-                      />
-                    ) : (
+                      <p className="text-xs font-bold">
+                        Added to the inventory
+                      </p>
+                      <p className="mt-0.5 text-xs text-[var(--dim)]">
+                        <strong>{barcodeManualAdded}</strong> is on
+                        the list now.
+                      </p>
                       <button
                         type="button"
-                        aria-label={`Enter count for ${it.name}`}
-                        className="min-w-14 rounded-lg px-2 py-1.5 text-center text-sm font-bold"
+                        aria-label={`Show ${barcodeManualAdded} in this check to count it`}
+                        onClick={() => setSearch(barcodeManualAdded)}
+                        className="mt-1.5 rounded-full px-3 py-1.5 text-xs font-bold"
                         style={{
-                          backgroundColor: isCounted
-                            ? "var(--ok-bg)"
-                            : "var(--unknown-bg)",
-                          color: isCounted
-                            ? "var(--ok-text)"
-                            : "var(--unknown-text)",
+                          backgroundColor: "var(--accent)",
+                          color: "var(--accent-text)",
                         }}
-                        onClick={() =>
-                          setEditing({
-                            id: it.id,
-                            text: isCounted ? String(counted) : "",
-                          })
-                        }
                       >
-                        {isCounted ? fmtCount(counted) : "Count"}
+                        Show in check to count it
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      aria-label={`Increase count for ${it.name}`}
-                      className="h-11 w-11 rounded-full text-lg font-bold"
-                      style={{ backgroundColor: "var(--surface-alt)" }}
-                      onClick={() =>
-                        setCount(it.id, (counted ?? 0) + 1)
+                    </div>
+                  ) : barcodeManualAddOpen ? (
+                    <BarcodeManualAddCard
+                      key={`${barcodeResult.code ?? ""}-${barcodeResult.externalName ?? barcodeResult.productName ?? ""}`}
+                      businessId={business.id}
+                      categories={business.categories}
+                      skuLabel={
+                        business.usesRequisition ? "Material #" : "SKU"
                       }
-                    >
-                      +
-                    </button>
-                  </div>
+                      noPar={isTfs}
+                      initialName={
+                        barcodeResult.externalName ??
+                        barcodeResult.productName ??
+                        ""
+                      }
+                      initialSku={barcodeResult.code ?? ""}
+                      items={items}
+                      manifestItems={manifestItems}
+                      onAdded={(addedName) => {
+                        setBarcodeManualAddOpen(false);
+                        setBarcodeManualAdded(addedName);
+                      }}
+                      onUseExisting={(item) => {
+                        // The back search found the item already
+                        // here — the scan just misread its code.
+                        // Surface it in the check exactly as a
+                        // scan candidate pick does (a manifest
+                        // item shows in the same search, where
+                        // its Add-to-list expansion lives), and
+                        // drop the manual add: nothing new is
+                        // created.
+                        setBarcodeManualAddOpen(false);
+                        setSearch(item.name);
+                      }}
+                      onClose={() => setBarcodeManualAddOpen(false)}
+                    />
+                  ) : (
+                    <div className="mt-2">
+                      <button
+                        type="button"
+                        aria-label="Add this scanned item to the inventory manually"
+                        aria-expanded={false}
+                        onClick={() => setBarcodeManualAddOpen(true)}
+                        className="rounded-full px-3 py-1.5 text-xs font-bold"
+                        style={{
+                          backgroundColor: "var(--accent)",
+                          color: "var(--accent-text)",
+                        }}
+                      >
+                        Add to inventory manually
+                      </button>
+                      <p className="mt-1 text-xs text-[var(--dim)]">
+                        Not in the inventory at all? Add it here —
+                        the scanned code is kept as its{" "}
+                        {business.usesRequisition
+                          ? "Material #"
+                          : "SKU"}
+                        , and you fill in the rest of its details
+                        by hand.
+                      </p>
+                    </div>
+                  )}
+                  {barcodeResult.code && !barcodeResult.externalName && (
+                    <BarcodeContributeCard
+                      code={barcodeResult.code}
+                      initialName={barcodeResult.productName ?? undefined}
+                    />
+                  )}
+                  {barcodeResult.candidates.length > 0 && (
+                    <>
+                      <p className="mt-2 text-xs font-bold">
+                        Close matches — is it one of these?
+                      </p>
+                      <div className="mt-1 flex flex-col gap-1">
+                        {barcodeResult.candidates.map((c) => (
+                          <div
+                            key={c.itemId}
+                            className="flex flex-wrap items-center gap-2 rounded-lg border px-2 py-1.5"
+                            style={{
+                              borderColor: "var(--border)",
+                              backgroundColor: "var(--surface)",
+                            }}
+                          >
+                            <span className="min-w-0 flex-1">
+                              <span className="block truncate text-sm font-semibold leading-tight">
+                                {c.name}
+                              </span>
+                              <span className="block text-xs text-[var(--dim)]">
+                                {c.category}
+                                {c.sku
+                                  ? ` · ${business.usesRequisition ? "Material #" : "SKU"} ${c.sku}`
+                                  : ""}
+                                {c.onList ? "" : " · in the manifest"}
+                              </span>
+                            </span>
+                            {c.onList ? (
+                              <button
+                                type="button"
+                                aria-label={`Show ${c.name} in this check`}
+                                className="shrink-0 rounded-full px-3 py-1.5 text-xs font-bold"
+                                style={{
+                                  backgroundColor: "var(--accent)",
+                                  color: "var(--accent-text)",
+                                }}
+                                onClick={() => setSearch(c.name)}
+                              >
+                                Show in check
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                aria-label={
+                                  isTfs
+                                    ? `Add ${c.name} to the requisition list`
+                                    : `Add ${c.name} to the list`
+                                }
+                                className="shrink-0 rounded-full px-3 py-1.5 text-xs font-bold"
+                                style={{
+                                  backgroundColor: "var(--accent)",
+                                  color: "var(--accent-text)",
+                                }}
+                                onClick={() => {
+                                  const mi = manifestItems.find(
+                                    (it) => it.id === c.itemId,
+                                  );
+                                  if (mi)
+                                    setListPopupItem(
+                                      listPopupItem?.id === mi.id
+                                        ? null
+                                        : mi,
+                                    );
+                                }}
+                              >
+                                {isTfs
+                                  ? "Add to requisition list"
+                                  : "Add to list"}
+                              </button>
+                            )}
+                            {/* The add expands inside this
+                                candidate's own box, as in the
+                                search results. */}
+                            {!c.onList &&
+                              listPopupItem &&
+                              listPopupItem.id === c.itemId && (
+                                <div
+                                  className="w-full border-t px-1 pt-2"
+                                  style={{ borderColor: "var(--border)" }}
+                                >
+                                  <AddToListCard
+                                    item={listPopupItem}
+                                    noPar={isTfs}
+                                    toRequisition={isTfs}
+                                    onAdded={noteAdded}
+                                    onClose={() => setListPopupItem(null)}
+                                  />
+                                </div>
+                              )}
+                          </div>
+                        ))}
+                      </div>
+                    </>
+                  )}
                 </div>
-              );
-            })}
-          </div>
+              )}
+            </div>
           )}
+            </div>
+          )}
+        </div>
+        )}
+        {/* The Total items line itself moved up into the
+            second row of the barcode / microphone block above
+            (Derek's request). */}
+        {/* Added from inside this check (Derek's request):
+            an item picked from search or a scan and added to
+            the list is listed right here, under Total items,
+            as a counting row — so it can be counted on the
+            spot instead of searched for again. */}
+        {addedItems.length > 0 && !summary && (
+          <div className="mt-2">
+            <p className="text-sm font-bold">Added to the list</p>
+            <div className="mt-1 flex flex-col gap-1">
+              {addedItems.map((it) => checkItemRow(it))}
+            </div>
+          </div>
+        )}
+        {!isTfs && (
+          <p className="mt-1">
+            <BitInfoTextButton
+              ariaLabel="About counting"
+              text={
+                "Counting is blind — book counts stay hidden until you finish. Search or scan for an item, then use the steppers, tap the count box to type an exact number, or tap \"Matches book count\" when an item checks out." +
+                (fractional
+                  ? " Open bottles and kegs are counted by fill level — type the count in tenths (e.g. 0.7)."
+                  : "")
+              }
+            />
+          </p>
+        )}
+          </>
+        )}
+      </div>
+
+      {/* Short list / All items row and the Sort toggle were
+          both removed from Inventory Checks (Alpha 0.23 and
+          Derek's follow-up request): the list-length toggle
+          lives in the Inventory tab, above the full-inventory
+          sections, and a check always walks its full scope in
+          priority order. While searching, the match count rides
+          at the top of the search bar's dropdown instead. */}
+
+      {/* The rest of the working area rides the same
+          "New requisition" gate as the card above: the
+          counted-items panel, the Finish button and its hint
+          all belong to the check the dropdown opens. */}
+      {showWorkArea && (
+        <>
+      {/* Items populate once counted (Beta 0.31, To-Do item
+          18): as items are counted / flagged in this check, they
+          collect here in one flat list — the check's own short
+          list, built as you go. Empty until the first item is
+          entered. */}
+      {countedCount > 0 && !summary && !finishingCheck && (
+        <section
+          aria-label="In this check"
+          className="rounded-3xl border p-4"
+          style={{
+            borderColor: "var(--border)",
+            backgroundColor: "var(--surface)",
+          }}
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-3">
+              <BitIconChip tint="blue" kind="clipboard" size={36} />
+              <div>
+              <h3 className="text-base font-bold">
+                In this check ({countedCount})
+              </h3>
+              <p className="text-xs text-[var(--dim)]">
+                Swipe left to delete one item
+              </p>
+              </div>
+            </div>
+            {/* Delete the whole requisition (Derek's request):
+                the ✕ in the panel's top right replaces any
+                whole-box swipe — it asks first (a pop-up at the
+                top of the screen), then empties the check's
+                entire list at once. One item still leaves by
+                swiping its own row. */}
+            <button
+              type="button"
+              aria-label={
+                isTfs
+                  ? "Delete the whole requisition"
+                  : "Remove every item from this check"
+              }
+              onClick={() => setClearAllOpen(true)}
+              className="flex h-9 w-9 min-h-0 shrink-0 items-center justify-center rounded-full border text-base leading-none"
+              style={{
+                borderColor: "var(--border)",
+                backgroundColor: "var(--surface)",
+                color: "var(--red)",
+              }}
+            >
+              ✕
+            </button>
+          </div>
+          {/* Each entered item shows as its FULL item box —
+              the same counting box the item uses everywhere
+              else in this check (checkItemRow) — and that
+              whole box swipes left to delete the item
+              (Derek's correction: not a small summary row).
+              The item rows in the search results and the
+              "Added to the list" block keep their own swipe
+              too, so an item can be deleted from either
+              place; both reveals are the same red box with
+              the "x" in its middle. */}
+          <ul className="mt-1 flex flex-col gap-1">
+            {enteredItems.map((it) => (
+              <li key={it.id}>{checkItemRow(it)}</li>
+            ))}
+          </ul>
         </section>
-        );
-      })}
-      {visible.length === 0 && (
+      )}
+
+      {/* No item list in the check (Derek's request): the flat
+          walk list of counting rows that stood here is removed.
+          Items are counted from the search bar's dropdown
+          results and the barcode scan card above; what has been
+          entered collects in the "In this check" panel. */}
+      {scope.length === 0 && (
         <p className="py-4 text-center text-sm text-[var(--dim)]">
-          {remainingOnly && scope.length > 0
-            ? "Everything in scope is counted."
-            : "No items in this category yet."}
+          Nothing is on the list yet — search above to add items
+          from the manifest.
         </p>
       )}
 
       {showFreezerCheck && (
         <section
           aria-label="Freezer check"
-          className="rounded-xl border p-3"
+          className="rounded-3xl border p-4"
           style={{
             borderColor: "var(--border)",
             backgroundColor: "var(--surface)",
@@ -4294,12 +10341,11 @@ function RoundsTab({
           </button>
           {freezerOpen && (
             <>
-          <p className="mt-1 text-xs text-[var(--dim)]">
-            Record each freezer's temperature during this check. Anything
-            warmer than −18°C is flagged as a food-safety alert in the
-            check summary and the order email. Freezers run below zero —
-            tap +/− beside a box (or type the minus sign) to enter a
-            negative temperature.
+          <p className="mt-1">
+            <BitInfoTextButton
+              ariaLabel="About the freezer check"
+              text="Record each freezer's temperature during this check. Anything warmer than −18°C is flagged as a food-safety alert in the check summary and the order email. Freezers run below zero — tap +/− beside a box (or type the minus sign) to enter a negative temperature."
+            />
           </p>
           <div className="mt-2 flex flex-col">
             {business.freezers.map((f) => {
@@ -4316,7 +10362,7 @@ function RoundsTab({
                   <span className="min-w-32 flex-1 text-sm font-bold">
                     {f}
                   </span>
-                  <div className="flex shrink-0 items-center gap-1">
+                  <div className="flex shrink-0 items-center gap-2">
                     <button
                       type="button"
                       aria-label={`Toggle negative temperature for ${f}`}
@@ -4332,17 +10378,18 @@ function RoundsTab({
                           };
                         })
                       }
-                      // 44×44 (audit #10), like the counting
-                      // steppers on this same Checks screen.
-                      className="h-11 w-11 rounded-full text-sm font-bold"
+                      // 48×48 (Alpha 0.24 sizing pass), like
+                      // the counting steppers on this same
+                      // Checks screen.
+                      className="h-12 w-12 rounded-full text-sm font-bold"
                       style={{ backgroundColor: "var(--surface-alt)" }}
                     >
                       +/−
                     </button>
                     <input
+                      {...FIELDS.finishBitRound.freezerTemps.tempC}
                       type="number"
                       step="0.1"
-                      min={-40}
                       inputMode="decimal"
                       placeholder="°C"
                       aria-label={`Temperature for ${f} in degrees Celsius`}
@@ -4390,6 +10437,16 @@ function RoundsTab({
           {finishError}
         </p>
       )}
+      {checkSavedNote && summary == null && (
+        <p
+          role="status"
+          className="text-sm font-semibold"
+          style={{ color: "var(--ok-text)" }}
+        >
+          ✓ This check is saved on this device — it will sync
+          when you&rsquo;re back online.
+        </p>
+      )}
       <button
         type="button"
         className="rounded-full px-5 py-2.5 text-base font-bold"
@@ -4398,17 +10455,24 @@ function RoundsTab({
           color: "var(--accent-text)",
           opacity: countedCount === 0 || counterMissing ? 0.5 : 1,
         }}
-        disabled={finish.isPending || countedCount === 0 || counterMissing}
-        onClick={() => finish.mutate()}
+        disabled={finishBusy || countedCount === 0 || counterMissing}
+        onClick={() => {
+          setFinishingCheck(true);
+          finishCheck();
+        }}
       >
-        {finish.isPending ? "Finishing…" : "Finish check"}
+        {finishBusy ? "Finishing…" : "Finish check"}
       </button>
       {(countedCount === 0 || counterMissing) && (
         <p className="-mt-1 text-xs text-[var(--dim)]">
           {counterMissing
             ? "Add the counter's name above to finish a check."
-            : "Count at least one item to finish a check."}
+            : isTfs
+              ? "Enter the amount needed for at least one item to finish."
+              : "Count at least one item to finish a check."}
         </p>
+      )}
+        </>
       )}
 
       {rounds.length > 0 && (
@@ -4435,11 +10499,11 @@ function RoundsTab({
               const alerts = isFoodBusiness
                 ? r.freezerReadings.filter((f) => f.alert)
                 : [];
-              // Requisition-business rounds store the shift letter as the counter
+              // TFS rounds store the shift letter as the counter
               // identity and read "Shift A"; anything else stored
               // (a name) shows as-is.
               const counterLabel =
-                usesRequisition && /^[A-D]$/.test(r.counterName)
+                isTfs && /^[A-D]$/.test(r.counterName)
                   ? `Shift ${r.counterName}`
                   : r.counterName;
               return (
@@ -4458,10 +10522,12 @@ function RoundsTab({
                       : " · All categories"}
                   </p>
                   <p className="text-xs text-[var(--dim)]">
-                    Counted {r.counted} of {r.total} ·{" "}
-                    {r.variances.length} variance
-                    {r.variances.length === 1 ? "" : "s"} ·{" "}
-                    {r.belowPar.length} at or below par
+                    {isTfs
+                      ? `Flagged ${r.counted} of ${r.total} for the order · `
+                      : `Counted ${r.counted} of ${r.total} · ${r.variances.length} variance${r.variances.length === 1 ? "" : "s"} · `}
+                    {isTfs
+                      ? `${r.belowPar.length} on the order list`
+                      : `${r.belowPar.length} at or below par`}
                     {alerts.length > 0
                       ? ` · 🧊 ${alerts
                           .map((f) => `${f.freezer} ${f.tempC}°C`)
@@ -4875,7 +10941,7 @@ function PosPanel({
     locationId: "",
     notes: "",
   });
-  // Backdrop guard (Beta 0.04, audit #6 — approved in review: "a
+  // Backdrop guard (Beta 0.04, audit #6 — Derek approved: "a
   // backdrop tap can never discard typed input"). The Custom POS
   // popup holds typed form input, so while any field differs from
   // its untouched state the popup counts as holding unsaved input
@@ -4960,7 +11026,7 @@ function PosPanel({
 
   return (
     <div
-      className="rounded-xl border p-3"
+      className="rounded-3xl border p-4"
       style={{
         borderColor: "var(--border)",
         backgroundColor: "var(--surface)",
@@ -5140,10 +11206,11 @@ function PosPanel({
 
       {view === "list" && (
         <div className="mt-1">
-          <p className="text-sm text-[var(--dim)]">
-            Pick the point-of-sale system this business uses. BIT can
-            watch its sales to keep counts up to date once the
-            connection is authorized.
+          <p>
+            <BitInfoTextButton
+              ariaLabel="About connecting a POS"
+              text="Pick the point-of-sale system this business uses. BIT can watch its sales to keep counts up to date once the connection is authorized."
+            />
           </p>
           <div className="mt-2 flex flex-col gap-1.5">
             {POS_PROVIDERS.map((p) => (
@@ -5420,10 +11487,8 @@ function PosPanel({
       )}
 
       {customOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-end justify-center p-4 sm:items-center"
-          style={{ backgroundColor: "rgba(0, 0, 0, 0.45)" }}
-          onClick={() => {
+        <TopPopupShell
+          onBackdropClick={() => {
             // Backdrop guard: never discard typed input — with
             // unsaved input in the fields a backdrop tap does
             // nothing (see customDirty above).
@@ -5434,18 +11499,20 @@ function PosPanel({
             role="dialog"
             aria-modal="true"
             aria-label="Custom POS details"
-            className="max-h-[90dvh] w-full max-w-md overflow-y-auto rounded-2xl border p-4"
+            className="w-full max-w-md rounded-2xl border p-4"
             style={{
               borderColor: "var(--border)",
               backgroundColor: "var(--surface)",
             }}
             onClick={(e) => e.stopPropagation()}
           >
-            <h3 className="text-base font-bold">Custom POS details</h3>
-            <p className="mt-1 text-sm text-[var(--dim)]">
-              Tell BIT what this system is and how it can share its
-              sales data, so the connection can be set up.
-            </p>
+            <h3 className="flex items-center gap-1.5 text-base font-bold">
+              Custom POS details
+              <BitInfoTextButton
+                ariaLabel="About custom POS details"
+                text="Tell BIT what this system is and how it can share its sales data, so the connection can be set up."
+              />
+            </h3>
             <form
               className="mt-2 flex flex-col gap-2"
               onSubmit={(e) => {
@@ -5469,6 +11536,7 @@ function PosPanel({
               <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
                 POS name (required)
                 <input
+                  {...FIELDS.saveBitPosConnection.provider}
                   value={custom.name}
                   aria-label="Custom POS name"
                   onChange={(e) =>
@@ -5500,6 +11568,7 @@ function PosPanel({
               <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
                 API endpoint URL
                 <input
+                  {...FIELDS.saveBitPosConnection.endpointUrl}
                   value={custom.endpointUrl}
                   aria-label="POS API endpoint URL"
                   onChange={(e) =>
@@ -5515,6 +11584,7 @@ function PosPanel({
               <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
                 API key / access token
                 <input
+                  {...FIELDS.saveBitPosConnection.apiKey}
                   type="password"
                   value={custom.apiKey}
                   aria-label="POS API key or access token"
@@ -5529,6 +11599,7 @@ function PosPanel({
               <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
                 Location / store ID (optional)
                 <input
+                  {...FIELDS.saveBitPosConnection.locationId}
                   value={custom.locationId}
                   aria-label="POS location or store ID"
                   onChange={(e) =>
@@ -5542,6 +11613,7 @@ function PosPanel({
               <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
                 Notes about the system (optional)
                 <textarea
+                  {...FIELDS.saveBitPosConnection.notes}
                   value={custom.notes}
                   aria-label="Notes about the POS system"
                   onChange={(e) =>
@@ -5570,15 +11642,18 @@ function PosPanel({
               </div>
             </form>
           </div>
-        </div>
+        </TopPopupShell>
       )}
 
       {/* ---- POS sync intakes + log (Alpha 0.65) ---- */}
       <div className="mt-4 border-t pt-3" style={{ borderColor: "var(--border)" }}>
-        <h4 className="text-sm font-bold">Test sale</h4>
-        <p className="mt-0.5 text-sm text-[var(--dim)]">
-          Works with no POS connected — it runs through the same sale path as a real POS sale.
-        </p>
+        <h4 className="flex items-center gap-1.5 text-sm font-bold">
+          Test sale
+          <BitInfoTextButton
+            ariaLabel="About the test sale"
+            text="Works with no POS connected — it runs through the same sale path as a real POS sale."
+          />
+        </h4>
         <div className="mt-2 flex flex-wrap items-end gap-2">
           <label className="flex min-w-0 flex-1 flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
             Item
@@ -5600,9 +11675,9 @@ function PosPanel({
           <label className="flex w-24 flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
             Quantity
             <input
+              {...FIELDS.applyBitPosSale.lines.qty}
               aria-label="Test sale quantity"
               type="number"
-              min={1}
               value={testQty}
               onChange={(e) => setTestQty(e.target.value)}
               className={field}
@@ -5634,10 +11709,13 @@ function PosPanel({
         </div>
         {testMsg && <p className="mt-1 text-sm font-semibold">{testMsg}</p>}
 
-        <h4 className="mt-4 text-sm font-bold">CSV sales report import</h4>
-        <p className="mt-0.5 text-sm text-[var(--dim)]">
-          Upload a CSV with an item/name or SKU column and a qty/quantity/sold column.
-        </p>
+        <h4 className="mt-4 flex items-center gap-1.5 text-sm font-bold">
+          CSV sales report import
+          <BitInfoTextButton
+            ariaLabel="About the CSV sales report import"
+            text="Upload a CSV with an item/name or SKU column and a qty/quantity/sold column."
+          />
+        </h4>
         <label className="mt-2 flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
           CSV sales report file
           <input
@@ -5988,18 +12066,19 @@ function WasteLogPanel({
   return (
     <section
       aria-label="Waste log"
-      className="rounded-xl border p-3"
+      className="rounded-3xl border p-4"
       style={{
         borderColor: "var(--border)",
         backgroundColor: "var(--surface)",
       }}
     >
-      <h3 className="text-base font-bold">Waste log</h3>
-      <p className="text-xs text-[var(--dim)]">
-        Log spoiled, expired or broken stock — the quantity comes
-        off the item's on-hand count and the entry is kept in the
-        history below.
-      </p>
+      <h3 className="flex items-center gap-1.5 text-base font-bold">
+        Waste log
+        <BitInfoTextButton
+          ariaLabel="About the waste log"
+          text="Log spoiled, expired or broken stock — the quantity comes off the item's on-hand count and the entry is kept in the history below."
+        />
+      </h3>
       <div className="mt-2 grid grid-cols-2 gap-2">
         <label className="col-span-2 flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
           Item
@@ -6020,8 +12099,8 @@ function WasteLogPanel({
         <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
           Quantity
           <input
+            {...FIELDS.logBitWaste.quantity}
             type="number"
-            min={1}
             step={1}
             value={qty}
             aria-label="Waste quantity"
@@ -6104,45 +12183,1125 @@ function WasteLogPanel({
   );
 }
 
+/**
+ * Cloud backup providers (Beta 0.18): the clouds this app can
+ * connect with the business's OWN credentials — the setup
+ * wizard's Cloud step and the settings drawer's Connect Cloud
+ * panel share this list, the search over it, and the credential
+ * fields. OAuth providers (Google Drive, Dropbox, OneDrive,
+ * Box) connect with the owner's own OAuth client + a refresh
+ * token minted for it; WebDAV (Nextcloud, ownCloud, a NAS) with
+ * a server address + username + password; S3 with an access key
+ * (Amazon S3, or an S3-compatible store via its endpoint).
+ * iCloud Drive and MEGA expose no third-party API an app like
+ * this can use, so they are listed honestly as not connectable
+ * in-app instead of pretending.
+ */
+type CloudProviderId =
+  | "google"
+  | "dropbox"
+  | "onedrive"
+  | "box"
+  | "webdav"
+  | "s3"
+  | "icloud"
+  | "mega";
+
+interface CloudProviderInfo {
+  id: CloudProviderId;
+  name: string;
+  /** Extra words the provider search matches (e.g. "nextcloud"
+      finds the WebDAV entry). */
+  keywords: string;
+  blurb: string;
+  connectable: boolean;
+  unavailableNote?: string;
+}
+
+const CLOUD_PROVIDERS: CloudProviderInfo[] = [
+  {
+    id: "google",
+    name: "Google Drive",
+    keywords: "google drive gmail gdrive",
+    blurb: "Your own Google Cloud OAuth client + refresh token.",
+    connectable: true,
+  },
+  {
+    id: "dropbox",
+    name: "Dropbox",
+    keywords: "dropbox",
+    blurb: "Your own Dropbox app key + secret + refresh token.",
+    connectable: true,
+  },
+  {
+    id: "onedrive",
+    name: "Microsoft OneDrive",
+    keywords: "microsoft onedrive office 365 sharepoint",
+    blurb: "Your own Azure app registration + refresh token.",
+    connectable: true,
+  },
+  {
+    id: "box",
+    name: "Box",
+    keywords: "box",
+    blurb: "Your own Box app client ID + secret + refresh token.",
+    connectable: true,
+  },
+  {
+    id: "webdav",
+    name: "WebDAV — Nextcloud, ownCloud, NAS",
+    keywords: "webdav nextcloud owncloud synology nas server self-hosted",
+    blurb: "Server address + username + password or app password.",
+    connectable: true,
+  },
+  {
+    id: "s3",
+    name: "Amazon S3 / S3-compatible storage",
+    keywords:
+      "amazon s3 aws backblaze b2 wasabi minio cloudflare r2 object storage",
+    blurb: "Access key + secret + bucket (+ endpoint for S3-compatible stores).",
+    connectable: true,
+  },
+  {
+    id: "icloud",
+    name: "Apple iCloud Drive",
+    keywords: "apple icloud",
+    blurb: "Apple doesn't offer other apps an iCloud Drive API.",
+    connectable: false,
+    unavailableNote:
+      "Apple doesn't let other apps connect to iCloud Drive, so it can't be connected here.",
+  },
+  {
+    id: "mega",
+    name: "MEGA",
+    keywords: "mega",
+    blurb: "MEGA has no official API for apps like this one.",
+    connectable: false,
+    unavailableNote:
+      "MEGA doesn't offer an official API for apps like this one, so it can't be connected here.",
+  },
+];
+
+function cloudProviderName(id: string | null | undefined): string {
+  return (
+    CLOUD_PROVIDERS.find((p) => p.id === id)?.name ?? "Cloud"
+  );
+}
+
+/** The connect form's values, shared by the wizard's Cloud step
+    and the Connect Cloud panel. One flat shape; each provider
+    reads only its own fields. */
+interface CloudFormState {
+  provider: CloudProviderId | null;
+  search: string;
+  clientId: string;
+  clientSecret: string;
+  refreshToken: string;
+  folderName: string;
+  webdavUrl: string;
+  webdavUsername: string;
+  webdavPassword: string;
+  s3AccessKeyId: string;
+  s3SecretAccessKey: string;
+  s3Bucket: string;
+  s3Region: string;
+  s3Endpoint: string;
+}
+
+function emptyCloudForm(): CloudFormState {
+  return {
+    provider: null,
+    search: "",
+    clientId: "",
+    clientSecret: "",
+    refreshToken: "",
+    folderName: "HitBit manifest backups",
+    webdavUrl: "",
+    webdavUsername: "",
+    webdavPassword: "",
+    s3AccessKeyId: "",
+    s3SecretAccessKey: "",
+    s3Bucket: "",
+    s3Region: "",
+    s3Endpoint: "",
+  };
+}
+
+const OAUTH_PROVIDER_IDS: CloudProviderId[] = [
+  "google",
+  "dropbox",
+  "onedrive",
+  "box",
+];
+
+/** Why the picked provider can't connect yet (the missing-fields
+    message shown beside the form), or null when the form is
+    complete. No provider picked also returns null — there is
+    nothing to connect until one is. */
+function cloudFormMissing(form: CloudFormState): string | null {
+  const p = form.provider;
+  if (!p) return null;
+  const info = CLOUD_PROVIDERS.find((x) => x.id === p);
+  if (!info?.connectable) {
+    return info?.unavailableNote ?? null;
+  }
+  if (OAUTH_PROVIDER_IDS.includes(p)) {
+    if (
+      !form.clientId.trim() ||
+      !form.clientSecret.trim() ||
+      !form.refreshToken.trim()
+    ) {
+      return `Paste your ${info.name} OAuth client ID, client secret and refresh token first — all three come from your own ${info.name} developer setup (steps below).`;
+    }
+    return null;
+  }
+  if (p === "webdav") {
+    if (
+      !form.webdavUrl.trim() ||
+      !form.webdavUsername.trim() ||
+      !form.webdavPassword
+    ) {
+      return "Enter the WebDAV server address, username and password first.";
+    }
+    return null;
+  }
+  if (p === "s3") {
+    if (
+      !form.s3AccessKeyId.trim() ||
+      !form.s3SecretAccessKey ||
+      !form.s3Bucket.trim() ||
+      !form.s3Region.trim()
+    ) {
+      return "Enter the access key ID, secret access key, bucket and region first.";
+    }
+    return null;
+  }
+  return null;
+}
+
+/** Builds the connectBitCloud arguments from a complete form. */
+function cloudConnectArgs(
+  businessId: number | null | undefined,
+  form: CloudFormState,
+) {
+  return {
+    businessId,
+    provider: (form.provider ?? "google") as
+      | "google"
+      | "dropbox"
+      | "onedrive"
+      | "box"
+      | "webdav"
+      | "s3",
+    clientId: form.clientId.trim(),
+    clientSecret: form.clientSecret.trim(),
+    refreshToken: form.refreshToken.trim(),
+    folderName: form.folderName.trim(),
+    webdavUrl: form.webdavUrl.trim(),
+    webdavUsername: form.webdavUsername.trim(),
+    webdavPassword: form.webdavPassword,
+    s3AccessKeyId: form.s3AccessKeyId.trim(),
+    s3SecretAccessKey: form.s3SecretAccessKey,
+    s3Bucket: form.s3Bucket.trim(),
+    s3Region: form.s3Region.trim(),
+    s3Endpoint: form.s3Endpoint.trim(),
+  };
+}
+
+const cloudFieldCls =
+  "w-full rounded-lg border px-2 py-1.5 text-sm font-normal text-[var(--text)]";
+const cloudFieldStyle = {
+  borderColor: "var(--border)",
+  backgroundColor: "var(--surface)",
+} as const;
+
+/**
+ * The provider search + picker + credential fields, shared by
+ * the setup wizard's Cloud step and the Inventory tab's Connect
+ * Cloud panel. Purely controlled: the parent owns the form state
+ * and runs the actual connect (the wizard connects at Finish,
+ * once the business exists; the panel connects on its button).
+ */
+function CloudProviderFields({
+  form,
+  onChange,
+}: {
+  form: CloudFormState;
+  onChange: (next: CloudFormState) => void;
+}) {
+  const set = (patch: Partial<CloudFormState>) =>
+    onChange({ ...form, ...patch });
+  const q = form.search.trim().toLowerCase();
+  const matches = CLOUD_PROVIDERS.filter(
+    (p) =>
+      !q ||
+      p.name.toLowerCase().includes(q) ||
+      p.keywords.includes(q),
+  );
+  const picked = CLOUD_PROVIDERS.find((p) => p.id === form.provider);
+  const missing = cloudFormMissing(form);
+  // Voice search (the standing search-bar rule): the same
+  // microphone option BIT Inventory Checks has — tap to talk
+  // where speech recognition exists; in the in-app view the
+  // tap focuses the bar and its placeholder switches to
+  // "Activate mic on keyboard (bottom right)". The matching
+  // providers already populate in the list under the bar,
+  // live as each word lands.
+  const cloudVoice = useVoiceSearch({
+    onText: (text) => set({ search: text }),
+  });
+
+  const labelCls =
+    "flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]";
+
+  return (
+    <div>
+      <label className="flex flex-col gap-1 text-sm font-semibold text-[var(--dim)]">
+        Search cloud providers
+        <span className="flex items-stretch gap-2">
+          <input
+            ref={cloudVoice.inputRef}
+            type="search"
+            value={form.search}
+            onChange={(e) => {
+              set({ search: e.target.value });
+              cloudVoice.clearHint();
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                set({ search: "" });
+                cloudVoice.clearHint();
+              }
+            }}
+            placeholder={cloudVoice.placeholder(
+              "Search — Google Drive, Dropbox, Nextcloud…",
+            )}
+            aria-label="Search cloud providers"
+            className="no-callout min-w-0 flex-1 rounded-xl border px-3 py-2 text-base font-normal text-[var(--text)]"
+            style={cloudFieldStyle}
+            autoComplete="off"
+          />
+          <VoiceMicButton
+            listening={cloudVoice.listening}
+            onToggle={cloudVoice.toggle}
+            subject="a cloud provider"
+          />
+        </span>
+      </label>
+      <VoiceSearchStatus
+        listening={cloudVoice.listening}
+        note={cloudVoice.note}
+      />
+      <div className="mt-2 flex flex-col gap-1.5">
+        {matches.length === 0 && (
+          <p className="text-sm text-[var(--dim)]">
+            No cloud provider matches that search. The ones this
+            app can connect are Google Drive, Dropbox, Microsoft
+            OneDrive, Box, any WebDAV server (Nextcloud, ownCloud,
+            a NAS) and Amazon S3 or S3-compatible storage.
+          </p>
+        )}
+        {matches.map((p) => {
+          const selected = form.provider === p.id;
+          return (
+            <button
+              key={p.id}
+              type="button"
+              aria-pressed={selected}
+              onClick={() =>
+                set({ provider: selected ? null : p.id })
+              }
+              className="rounded-xl border-2 px-3 py-2 text-left"
+              style={
+                selected
+                  ? {
+                      borderColor: "var(--accent)",
+                      backgroundColor: "var(--accent-soft)",
+                    }
+                  : {
+                      borderColor: "var(--border)",
+                      backgroundColor: "var(--surface)",
+                    }
+              }
+            >
+              <span className="flex flex-wrap items-baseline justify-between gap-2">
+                <span className="text-sm font-bold">
+                  {selected ? `✓ ${p.name}` : p.name}
+                </span>
+                <span
+                  className="text-xs font-bold"
+                  style={{
+                    color: p.connectable
+                      ? "var(--accent)"
+                      : "var(--dim)",
+                  }}
+                >
+                  {p.connectable ? "Can connect" : "Not in-app"}
+                </span>
+              </span>
+              <span className="mt-0.5 block text-xs text-[var(--dim)]">
+                {p.blurb}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {picked && !picked.connectable && (
+        <p className="mt-3 text-sm font-semibold text-[var(--red)]">
+          {picked.unavailableNote}
+        </p>
+      )}
+
+      {picked?.connectable &&
+        OAUTH_PROVIDER_IDS.includes(picked.id) && (
+          <div className="mt-3">
+            {picked.id === "google" ? (
+              <ol className="list-decimal space-y-1 pl-5 text-sm">
+                <li>
+                  In the{" "}
+                  <a
+                    className="font-semibold underline"
+                    href="https://console.cloud.google.com/apis/credentials"
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Google Cloud Console
+                  </a>
+                  , in your own project: enable the Google Drive
+                  API, then create an OAuth client ID.
+                </li>
+                <li>
+                  Open{" "}
+                  <a
+                    className="font-semibold underline"
+                    href="https://developers.google.com/oauthplayground"
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Google's OAuth 2.0 Playground
+                  </a>
+                  , pick “Drive API v3” and the drive.file scope,
+                  open the gear menu, tick “Use your own OAuth
+                  credentials”, and enter your client ID and
+                  secret.
+                </li>
+                <li>
+                  Authorize with the Google account whose Drive
+                  should hold the backups, then exchange the code
+                  for tokens and copy the{" "}
+                  <span className="font-semibold">
+                    refresh token
+                  </span>
+                  .
+                </li>
+                <li>Paste the three values here.</li>
+              </ol>
+            ) : (
+              <ol className="list-decimal space-y-1 pl-5 text-sm">
+                <li>
+                  Create an app / OAuth client in {picked.name}'s
+                  developer console — it's yours; nothing is
+                  shared with anyone else's business.
+                </li>
+                <li>
+                  Run that client's OAuth sign-in flow once with
+                  offline access (the provider's own API tools, or
+                  a tool like Postman with your client ID and
+                  secret) and copy the{" "}
+                  <span className="font-semibold">
+                    refresh token
+                  </span>{" "}
+                  it issues.
+                </li>
+                <li>Paste the three values here.</li>
+              </ol>
+            )}
+            <div className="mt-3 flex flex-col gap-2">
+              <label className={labelCls}>
+                OAuth client ID
+                <input
+                  {...FIELDS.connectBitCloud.clientId}
+                  value={form.clientId}
+                  onChange={(e) => set({ clientId: e.target.value })}
+                  aria-label={`${picked.name} OAuth client ID`}
+                  className={cloudFieldCls}
+                  style={cloudFieldStyle}
+                  autoComplete="off"
+                />
+              </label>
+              <label className={labelCls}>
+                OAuth client secret
+                <input
+                  {...FIELDS.connectBitCloud.clientSecret}
+                  type="password"
+                  value={form.clientSecret}
+                  onChange={(e) =>
+                    set({ clientSecret: e.target.value })
+                  }
+                  aria-label={`${picked.name} OAuth client secret`}
+                  className={cloudFieldCls}
+                  style={cloudFieldStyle}
+                  autoComplete="off"
+                />
+              </label>
+              <label className={labelCls}>
+                Refresh token
+                <input
+                  {...FIELDS.connectBitCloud.refreshToken}
+                  type="password"
+                  value={form.refreshToken}
+                  onChange={(e) =>
+                    set({ refreshToken: e.target.value })
+                  }
+                  aria-label={`${picked.name} refresh token`}
+                  className={cloudFieldCls}
+                  style={cloudFieldStyle}
+                  autoComplete="off"
+                />
+              </label>
+              <label className={labelCls}>
+                Backup folder name
+                <input
+                  {...FIELDS.connectBitCloud.folderName}
+                  value={form.folderName}
+                  onChange={(e) =>
+                    set({ folderName: e.target.value })
+                  }
+                  aria-label="Cloud backup folder name"
+                  className={cloudFieldCls}
+                  style={cloudFieldStyle}
+                  autoComplete="off"
+                />
+              </label>
+            </div>
+            <p className="mt-2">
+              <BitInfoTextButton
+                ariaLabel="About stored cloud credentials"
+                text="The client secret and refresh token are stored by the app so it can back up on its own; they're never shown again after you connect."
+              />
+            </p>
+          </div>
+        )}
+
+      {picked?.id === "webdav" && (
+        <div className="mt-3">
+          <p className="text-sm">
+            Any WebDAV server works — Nextcloud, ownCloud, a
+            Synology or other NAS. For Nextcloud, the address ends
+            in{" "}
+            <span className="font-semibold">
+              /remote.php/dav/files/&lt;your username&gt;
+            </span>{" "}
+            and an app password (Settings → Security) is the safe
+            password to use.
+          </p>
+          <div className="mt-3 flex flex-col gap-2">
+            <label className={labelCls}>
+              Server address (WebDAV URL)
+              <input
+                {...FIELDS.connectBitCloud.webdavUrl}
+                value={form.webdavUrl}
+                onChange={(e) => set({ webdavUrl: e.target.value })}
+                placeholder="https://cloud.example.com/remote.php/dav/files/you"
+                aria-label="WebDAV server address"
+                className={cloudFieldCls}
+                style={cloudFieldStyle}
+                autoComplete="off"
+              />
+            </label>
+            <label className={labelCls}>
+              Username
+              <input
+                {...FIELDS.connectBitCloud.webdavUsername}
+                value={form.webdavUsername}
+                onChange={(e) =>
+                  set({ webdavUsername: e.target.value })
+                }
+                aria-label="WebDAV username"
+                className={cloudFieldCls}
+                style={cloudFieldStyle}
+                autoComplete="off"
+              />
+            </label>
+            <label className={labelCls}>
+              Password / app password
+              <input
+                {...FIELDS.connectBitCloud.webdavPassword}
+                type="password"
+                value={form.webdavPassword}
+                onChange={(e) =>
+                  set({ webdavPassword: e.target.value })
+                }
+                aria-label="WebDAV password"
+                className={cloudFieldCls}
+                style={cloudFieldStyle}
+                autoComplete="off"
+              />
+            </label>
+            <label className={labelCls}>
+              Backup folder path
+              <input
+                {...FIELDS.connectBitCloud.folderName}
+                value={form.folderName}
+                onChange={(e) => set({ folderName: e.target.value })}
+                aria-label="Cloud backup folder name"
+                className={cloudFieldCls}
+                style={cloudFieldStyle}
+                autoComplete="off"
+              />
+            </label>
+          </div>
+          <p className="mt-2">
+            <BitInfoTextButton
+              ariaLabel="About the stored password"
+              text="The password is stored by the app so it can back up on its own; it's never shown again after you connect."
+            />
+          </p>
+        </div>
+      )}
+
+      {picked?.id === "s3" && (
+        <div className="mt-3">
+          <p>
+            <BitInfoTextButton
+              ariaLabel="About S3-compatible stores"
+              text="Amazon S3, or any S3-compatible store (Backblaze B2, Wasabi, MinIO, Cloudflare R2…) — for those, enter the store's endpoint address too. The key needs permission to read and write objects in the bucket."
+            />
+          </p>
+          <div className="mt-3 flex flex-col gap-2">
+            <label className={labelCls}>
+              Access key ID
+              <input
+                {...FIELDS.connectBitCloud.s3AccessKeyId}
+                value={form.s3AccessKeyId}
+                onChange={(e) =>
+                  set({ s3AccessKeyId: e.target.value })
+                }
+                aria-label="S3 access key ID"
+                className={cloudFieldCls}
+                style={cloudFieldStyle}
+                autoComplete="off"
+              />
+            </label>
+            <label className={labelCls}>
+              Secret access key
+              <input
+                {...FIELDS.connectBitCloud.s3SecretAccessKey}
+                type="password"
+                value={form.s3SecretAccessKey}
+                onChange={(e) =>
+                  set({ s3SecretAccessKey: e.target.value })
+                }
+                aria-label="S3 secret access key"
+                className={cloudFieldCls}
+                style={cloudFieldStyle}
+                autoComplete="off"
+              />
+            </label>
+            <label className={labelCls}>
+              Bucket
+              <input
+                {...FIELDS.connectBitCloud.s3Bucket}
+                value={form.s3Bucket}
+                onChange={(e) => set({ s3Bucket: e.target.value })}
+                aria-label="S3 bucket"
+                className={cloudFieldCls}
+                style={cloudFieldStyle}
+                autoComplete="off"
+              />
+            </label>
+            <label className={labelCls}>
+              Region
+              <input
+                {...FIELDS.connectBitCloud.s3Region}
+                value={form.s3Region}
+                onChange={(e) => set({ s3Region: e.target.value })}
+                placeholder="e.g. ca-central-1"
+                aria-label="S3 region"
+                className={cloudFieldCls}
+                style={cloudFieldStyle}
+                autoComplete="off"
+              />
+            </label>
+            <label className={labelCls}>
+              Endpoint (only for S3-compatible stores)
+              <input
+                {...FIELDS.connectBitCloud.s3Endpoint}
+                value={form.s3Endpoint}
+                onChange={(e) => set({ s3Endpoint: e.target.value })}
+                placeholder="https://s3.example.com — blank for Amazon"
+                aria-label="S3 endpoint"
+                className={cloudFieldCls}
+                style={cloudFieldStyle}
+                autoComplete="off"
+              />
+            </label>
+            <label className={labelCls}>
+              Backup folder prefix
+              <input
+                {...FIELDS.connectBitCloud.folderName}
+                value={form.folderName}
+                onChange={(e) => set({ folderName: e.target.value })}
+                aria-label="Cloud backup folder name"
+                className={cloudFieldCls}
+                style={cloudFieldStyle}
+                autoComplete="off"
+              />
+            </label>
+          </div>
+          <p className="mt-2">
+            <BitInfoTextButton
+              ariaLabel="About the stored secret access key"
+              text="The secret access key is stored by the app so it can back up on its own; it's never shown again after you connect."
+            />
+          </p>
+        </div>
+      )}
+
+      {picked?.connectable && missing && (
+        <p className="mt-2 text-xs text-[var(--dim)]">{missing}</p>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Connect Cloud panel (Beta 0.18; Beta 0.17's Google-Drive-only
+ * panel, generalized): each business connects its OWN cloud
+ * account with its OWN credentials — bring your own (a hosted
+ * connection could replace this later). While connected, every
+ * manifest saved to the app is also uploaded to that cloud as a
+ * NEW file in one backup folder; the app's own copy stays the
+ * one searches and downloads read. Anyone who skipped the Cloud
+ * step in the setup questionnaire connects here instead — the
+ * "Connect Cloud" entry in the settings drawer opens this
+ * panel (it sat beside Import manifest in the Inventory tab
+ * until Beta 0.19).
+ */
+function CloudConnectPanel({ business }: { business: BitBusiness }) {
+  const queryClient = useQueryClient();
+  const cloud = business.driveBackup;
+  const [form, setForm] = useState<CloudFormState>(emptyCloudForm);
+  const [msg, setMsg] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [confirmingDisconnect, setConfirmingDisconnect] =
+    useState(false);
+
+  const primaryBtn =
+    "rounded-full bg-[var(--accent)] px-4 py-2 text-sm font-bold text-[var(--accent-text)] disabled:opacity-50";
+  const plainBtn =
+    "rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm font-bold text-[var(--text)] disabled:opacity-50";
+
+  const invalidate = () =>
+    void queryClient.invalidateQueries({ queryKey: ["bit"] });
+
+  const connect = useMutation({
+    mutationFn: async () =>
+      await api.connectBitCloud(
+        cloudConnectArgs(business.id, form),
+      ),
+    onSuccess: (res) => {
+      if (res.ok) {
+        setError(null);
+        setForm(emptyCloudForm());
+        setMsg(
+          `Connected to ${cloudProviderName(res.provider)}${res.accountEmail ? ` — backups go to ${res.accountEmail}` : ""}. ${res.backedUp} saved manifest${res.backedUp === 1 ? "" : "s"} backed up just now${res.backupFailed > 0 ? `; ${res.backupFailed} couldn't be backed up — retry from the Saved manifests list under Import manifest` : ""}. From here on, every manifest you upload is backed up automatically.`,
+        );
+      } else {
+        setMsg(null);
+        setError(res.error ?? "The cloud couldn't be connected.");
+      }
+      invalidate();
+    },
+    onError: (e) =>
+      setError(
+        e instanceof Error
+          ? e.message
+          : "The cloud couldn't be connected. Try again.",
+      ),
+  });
+
+  const disconnect = useMutation({
+    mutationFn: async () =>
+      await api.disconnectBitCloud({ businessId: business.id }),
+    onSuccess: (res) => {
+      setConfirmingDisconnect(false);
+      if (res.ok) {
+        setError(null);
+        setMsg(
+          "Cloud disconnected. Files already backed up stay in the cloud.",
+        );
+      } else {
+        setError(res.error ?? "Disconnecting didn't work.");
+      }
+      invalidate();
+    },
+    onError: (e) =>
+      setError(
+        e instanceof Error
+          ? e.message
+          : "Disconnecting didn't work. Try again.",
+      ),
+  });
+
+  const submitConnect = () => {
+    if (!form.provider) {
+      setError("Pick a cloud provider from the list first.");
+      return;
+    }
+    const missing = cloudFormMissing(form);
+    if (missing) {
+      setError(missing);
+      return;
+    }
+    setError(null);
+    setMsg(null);
+    connect.mutate();
+  };
+
+  return (
+    <div
+      className="rounded-3xl border p-4"
+      style={{
+        borderColor: "var(--border)",
+        backgroundColor: "var(--surface)",
+      }}
+    >
+      <h3 className="text-base font-bold">Connect Cloud</h3>
+      {cloud ? (
+        <div className="mt-1">
+          <p className="text-sm">
+            Connected to{" "}
+            <span className="font-semibold">
+              {cloudProviderName(cloud.provider)}
+            </span>
+            {cloud.accountEmail ? (
+              <>
+                {" "}
+                — <span className="font-semibold">{cloud.accountEmail}</span>
+              </>
+            ) : (
+              ""
+            )}
+            . Every manifest uploaded to the app is also saved as
+            a new file in that cloud's “{cloud.folderName}” folder.
+            The app's own copy stays the one searches and downloads
+            read — the cloud is the backup.
+          </p>
+          <p className="mt-1 text-xs text-[var(--dim)]">
+            Connected {roundDate(cloud.connectedAt)}.
+          </p>
+          {cloud.lastError && (
+            <p className="mt-1 text-sm font-semibold text-[var(--red)]">
+              Last backup problem: {cloud.lastError}
+            </p>
+          )}
+          {msg && (
+            <p className="mt-2 text-sm font-semibold" role="status">
+              {msg}
+            </p>
+          )}
+          {error && (
+            <p className="mt-2 text-sm font-semibold text-[var(--red)]">
+              {error}
+            </p>
+          )}
+          <div className="mt-3 flex flex-wrap gap-2">
+            {confirmingDisconnect ? (
+              <>
+                <button
+                  type="button"
+                  className={primaryBtn}
+                  disabled={disconnect.isPending}
+                  onClick={() => disconnect.mutate()}
+                >
+                  {disconnect.isPending
+                    ? "Disconnecting…"
+                    : "Yes, disconnect"}
+                </button>
+                <button
+                  type="button"
+                  className={plainBtn}
+                  onClick={() => setConfirmingDisconnect(false)}
+                >
+                  Keep it connected
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className={plainBtn}
+                onClick={() => {
+                  setMsg(null);
+                  setError(null);
+                  setConfirmingDisconnect(true);
+                }}
+              >
+                Disconnect cloud
+              </button>
+            )}
+          </div>
+          {confirmingDisconnect && (
+            <p className="mt-1 text-xs text-[var(--dim)]">
+              New uploads stop backing up. Files already in the
+              cloud stay there.
+            </p>
+          )}
+        </div>
+      ) : (
+        <div className="mt-1">
+          <p>
+            <BitInfoTextButton
+              ariaLabel="About cloud backup"
+              text="Back up every manifest you upload to a cloud account — for the station, the station's own account. Each business connects its own cloud with its own credentials (bring your own; nothing is shared between businesses). The manifest is always saved in the app first — the cloud copy is the backup."
+            />
+          </p>
+          <div className="mt-3">
+            <CloudProviderFields form={form} onChange={setForm} />
+          </div>
+          {msg && (
+            <p className="mt-2 text-sm font-semibold" role="status">
+              {msg}
+            </p>
+          )}
+          {error && (
+            <p className="mt-2 text-sm font-semibold text-[var(--red)]">
+              {error}
+            </p>
+          )}
+          <div className="mt-3">
+            <button
+              type="button"
+              className={primaryBtn}
+              disabled={connect.isPending}
+              onClick={submitConnect}
+            >
+              {connect.isPending
+                ? "Connecting…"
+                : form.provider
+                  ? `Connect ${cloudProviderName(form.provider)}`
+                  : "Connect Cloud"}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+
 function InventoryTab({
   business,
   items,
+  manifestItems,
+  manifestFiles,
   rounds,
   scans,
   wasteLog,
   stockEvents,
   manifestImports,
   onDismissScan,
+  panelRequest,
 }: {
   business: BitBusiness;
   items: BitItem[];
+  manifestItems: BitItem[];
+  manifestFiles: BitManifestFile[];
   rounds: BitState["rounds"];
   scans: BitScan[];
   wasteLog: BitWasteEntry[];
   stockEvents: BitStockEvent[];
   manifestImports: BitManifestImport[];
   onDismissScan: (scan: BitScan) => void;
+  /** A panel the BIT Settings drawer asked to open (Derek,
+      2026-11-22): Import manifest, Add section and Connect POS
+      no longer have buttons on this tab — they live in the BIT
+      Settings drawer, and picking one there switches to this
+      tab and opens its panel here. The nonce makes every pick
+      a fresh request, even a repeat pick of the panel that is
+      already open. */
+  panelRequest: {
+    panel: "import" | "category" | "pos";
+    nonce: number;
+  } | null;
 }) {
   const queryClient = useQueryClient();
   const [search, setSearch] = useState("");
-  const [belowParOnly, setBelowParOnly] = useState(false);
+  // Voice search (the standing search-bar rule, Derek's
+  // request): the same microphone option BIT Inventory Checks
+  // has — tap to talk where speech recognition exists; in the
+  // in-app view the tap focuses the bar and its placeholder
+  // switches to "Activate mic on keyboard (bottom right)".
+  // The results already populate in the dropdown under the
+  // bar, live as each word lands.
+  // Voice update (Derek's request): an item + amount in this
+  // search ("gloves set to six") proposes ONE count edit on a
+  // confirmation card, applied only on Confirm — through
+  // setBitItemCount with viaVoice set when the text arrived
+  // by voice, so Recent changes logs it as a "Voice entry"
+  // (typed proposals and the steppers log "Manual entry").
+  const [invVoiceOrigin, setInvVoiceOrigin] = useState(false);
+  const [invVoiceDismissedFor, setInvVoiceDismissedFor] =
+    useState<string | null>(null);
+  // "Did you mean…?" pick for this exact search text.
+  const [invVoicePicked, setInvVoicePicked] = useState<{
+    text: string;
+    id: number;
+  } | null>(null);
+  const invVoice = useVoiceSearch({
+    onText: (text) => {
+      setInvVoiceOrigin(true);
+      setSearch(text);
+    },
+  });
+  // Short list (Beta 0.31, To-Do item 18): the Inventory tab
+  // can narrow to the short list of products actually used,
+  // instead of one long insertion-ordered list. The control
+  // is the Short list / All items row above the sections
+  // below — moved here from Inventory Checks (Alpha 0.23).
+  // The "On the order list only" / "Below par only" checkbox
+  // and the Priority / A–Z sort toggle that used to sit
+  // beside the search bar are gone (Derek's request): the
+  // search bar now spans the whole row on its own, and the
+  // sections always sort by priority.
+  // The Short list / All items choice is REMEMBERED (Derek,
+  // 2026-11-22: the app opens with the settings put in place
+  // applied) — persisted in localStorage like the Day/Night
+  // mode (themeMode.ts) and read back on launch.
+  const [usedOnly, setUsedOnly] = useState<boolean>(() => {
+    try {
+      return (
+        window.localStorage.getItem("hitbit-bit-inventory-short-list") ===
+        "1"
+      );
+    } catch {
+      return false;
+    }
+  });
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        "hitbit-bit-inventory-short-list",
+        usedOnly ? "1" : "0",
+      );
+    } catch {
+      // Storage unavailable: the choice still applies this session.
+    }
+  }, [usedOnly]);
+  const invSort: BitSortMode = "priority";
+  // The manifest item whose "add to the list" par pop-up is open
+  // (Beta 0.16): picked from this tab's search results.
+  const [listPopupItem, setListPopupItem] = useState<BitItem | null>(null);
+  // The item whose Edit card is open (Derek's request): picked
+  // from an Edit button on the item's row or search-dropdown row.
+  const [editItem, setEditItem] = useState<BitItem | null>(null);
+  // Recent changes at the bottom of the tab is a dropdown
+  // (Derek's request): collapsed until tapped open.
+  const [recentOpen, setRecentOpen] = useState(false);
+  // The saved-manifest download in flight / its error line.
+  const [fileBusyId, setFileBusyId] = useState<number | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
+  // The saved-manifest cloud backup in flight (Beta 0.17).
+  const [driveBusyId, setDriveBusyId] = useState<number | null>(null);
+
+  /** Backs one saved manifest up to the connected cloud
+      (or retries a failed backup). A photo's bytes can't be read
+      back server-side, so the photo is fetched from its own
+      download URL and sent along. */
+  async function backupManifestToDrive(f: BitManifestFile) {
+    setFileError(null);
+    setDriveBusyId(f.id);
+    try {
+      let imageBase64: string | undefined;
+      if (f.kind === "photo") {
+        const dl = await api.downloadBitManifestFile({ id: f.id });
+        if (!dl.ok || !dl.url) {
+          setFileError(
+            dl.error ?? "That photo couldn't be loaded for its backup.",
+          );
+          return;
+        }
+        const resp = await fetch(dl.url);
+        const blob = await resp.blob();
+        const file = new File([blob], f.name, {
+          type: blob.type || "image/jpeg",
+        });
+        imageBase64 = (await fileToBase64(file)).dataBase64;
+      }
+      const res = await api.backupBitManifestFileToDrive({
+        id: f.id,
+        imageBase64,
+      });
+      if (!res.ok) {
+        setFileError(res.error ?? "The cloud backup failed.");
+      }
+      void queryClient.invalidateQueries({ queryKey: ["bit"] });
+    } catch {
+      setFileError("The cloud backup couldn't run. Try again.");
+    } finally {
+      setDriveBusyId(null);
+    }
+  }
+
+  async function downloadManifestFile(f: BitManifestFile) {
+    setFileError(null);
+    setFileBusyId(f.id);
+    try {
+      const res = await api.downloadBitManifestFile({ id: f.id });
+      if (!res.ok) {
+        setFileError(res.error ?? "That file couldn't be downloaded.");
+        return;
+      }
+      if (res.text != null) {
+        const blob = new Blob([res.text], {
+          type: res.mimeType ?? "text/plain",
+        });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = res.name ?? f.name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+      } else if (res.url) {
+        window.open(res.url, "_blank", "noopener");
+      }
+    } catch {
+      setFileError("That file couldn't be downloaded. Try again.");
+    } finally {
+      setFileBusyId(null);
+    }
+  }
   // The item whose par editor is open (Alpha 0.79): tapping a
   // row's "Par N" opens the shared ParEditor under that row.
   const [parEditId, setParEditId] = useState<number | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
-  // The four action panels are mutually exclusive: at most one of
-  // "add" | "import" | "category" | "pos" is open at a time, and
-  // tapping the open panel's button closes it (back to none) — the
-  // same toggle behaviour as the Meal Planner's block buttons.
+  // The action panels are mutually exclusive: at most one of
+  // "add" | "import" | "category" | "pos" is open at a time.
+  // Their buttons no longer share a row on this tab (Derek,
+  // 2026-11-22): Add item's toggle sits in the Short list /
+  // All items row below, and Import manifest, Add section and
+  // Connect POS are opened from the BIT Settings drawer (the
+  // panelRequest effect below) — each of those panels carries
+  // its own Close button instead of a toggle. (Connect Cloud
+  // used to be a panel here too; it moved to the settings
+  // drawer in Beta 0.19.)
   const [openPanel, setOpenPanel] = useState<
     "add" | "import" | "category" | "pos" | null
   >(null);
+  // A Settings drawer's pick opens its panel here.
+  useEffect(() => {
+    if (panelRequest) setOpenPanel(panelRequest.panel);
+  }, [panelRequest]);
   const showAdd = openPanel === "add";
   const showImport = openPanel === "import";
   const showGroupMgr = openPanel === "category";
   const showPos = openPanel === "pos";
-  const togglePanel = (panel: "add" | "import" | "category" | "pos") =>
-    setOpenPanel((cur) => (cur === panel ? null : panel));
+  const togglePanel = (
+    panel: "add" | "import" | "category" | "pos",
+  ) => setOpenPanel((cur) => (cur === panel ? null : panel));
   const [groupName, setGroupName] = useState("");
   const [groupMsg, setGroupMsg] = useState<string | null>(null);
   const [groupError, setGroupError] = useState<string | null>(null);
@@ -6159,56 +13318,334 @@ function InventoryTab({
   const [addError, setAddError] = useState<string | null>(null);
 
   // The business's categories are exactly the ones chosen in
-  // setup (plus any added later with Add Category): an item's
-  // group is its category, and nothing else appears in this
-  // tab's lists.
+  // setup (plus any added later with Add section — a section
+  // and a category are the same thing here): an item's group is
+  // its category, and nothing else appears in this tab's lists.
   const groupOf = (it: BitItem) => it.category;
   const bizGroups = business.categories;
+  // TFS (the requisition business) doesn't use pars (Beta
+  // 0.24): its filter, group health line and item rows key off
+  // the order list (neededQty) instead of par.
+  const isTfs = business.usesRequisition;
+  // Manifest sections (Beta 0.37): the sections in this tab
+  // come from the manifest files themselves — each category an
+  // imported file names is a section (importBitManifest
+  // registers it on the business). For TFS that means ONLY the
+  // combined manifest's three sections show as dropdowns —
+  // MEDICAL, STATIONARY and GENERAL SUPPLIES (the Req1–Req4
+  // lists), in the business's stored order. The older TFS
+  // category names (Medical Supplies, Paper Products,
+  // Janitorial Equipment, Cleaners, Soap, Plastic Bags,
+  // Personal Care Products) get NO dropdown here anymore, at
+  // the user's request. Nothing is deleted: an active-list item
+  // filed under one of those names displays under the manifest
+  // section its supplies sit in within the combined manifest
+  // (medical under MEDICAL, the rest under GENERAL SUPPLIES),
+  // and its stored category is untouched, so Inventory Checks
+  // and Requisition group and walk it exactly as before.
+  const manifestSections = useMemo(
+    () => bitManifestSections(bizGroups, manifestItems),
+    [manifestItems, bizGroups],
+  );
+  const useManifestSections = isTfs && manifestSections.length > 0;
+  const sectionOf = (it: BitItem): string =>
+    bitSectionOf(it, useManifestSections, manifestSections);
+  // First-open state (Beta 0.37): a business with no sections
+  // yet shows NO section dropdowns at all — just the search
+  // bar, the Short list / All items row (with the Add item
+  // toggle in it) and the "No sections yet" note. Since
+  // 2026-11-22 that note routes a brand-new business to the
+  // BIT Settings drawer for importing a manifest or adding a
+  // section (the Import manifest / Add section buttons no
+  // longer live on this tab). Sections appear only when a
+  // manifest is imported (from the file) or the user creates
+  // one with Add section. Businesses that already have
+  // sections (TFS, The Daily Scoop) are unaffected.
+  const hasSections = bizGroups.length > 0;
+  // Full-manifest Inventory (Beta 0.32): when the business has
+  // a manifest, this tab shows the FULL inventory — the hall's
+  // active list and the manifest together, grouped by category
+  // — instead of repeating the active list that Inventory
+  // Checks' "All items" already shows. The two views are no
+  // longer the same list twice: Checks walks the hall's list;
+  // this tab is the catalogue. Manifest rows carry an
+  // "Add to list" button (the same pop-up as ever) instead of
+  // stock steppers — adding one puts it on the hall's list, in
+  // its category, where Checks then walks it. A business with
+  // no manifest (The Daily Scoop) has no second list to show:
+  // its tab is unchanged, its stocked items exactly as before.
+  const hasManifest = manifestItems.length > 0;
+  const allItems = useMemo(
+    () => (hasManifest ? [...items, ...manifestItems] : items),
+    [items, manifestItems, hasManifest],
+  );
 
-  const filtered = items.filter((it) => {
-    if (belowParOnly && it.onHand > it.par) return false;
-    if (search.trim() && !bitItemMatchesSearch(search, it.name, it.sku))
-      return false;
+  const lastOrderNames = useMemo(
+    () => new Set(rounds[0]?.belowPar ?? []),
+    [rounds],
+  );
+  // Short list size for the Short list / All items row
+  // (moved here from Inventory Checks, Alpha 0.23): the
+  // hall list's needs-ordering subset — manifest-only rows
+  // are never on it.
+  const shortListCount = useMemo(
+    () =>
+      allItems.filter(
+        (it) =>
+          it.onList &&
+          isShortListItem(it, isTfs, lastOrderNames, false),
+      ).length,
+    [allItems, isTfs, lastOrderNames],
+  );
+  // The sections list is narrowed only by the Short list /
+  // All items row: the search no longer filters the sections
+  // (its matches live in the dropdown under the search bar),
+  // and the old order-list / below-par checkbox is gone.
+  const filtered = allItems.filter((it) => {
+    if (usedOnly) {
+      // The short list is the hall list's needs-ordering subset:
+      // manifest-only rows are never on it (Beta 0.32).
+      if (!it.onList) return false;
+      if (!isShortListItem(it, isTfs, lastOrderNames, false))
+        return false;
+    }
     return true;
   });
   const searching = search.trim().length > 0;
-  const filtering = searching || belowParOnly;
-  // Items group under their category. Every stored category gets
-  // a heading — a category with no items yet (e.g. one just added
-  // with the Add Category panel) shows as an empty group — except
-  // while a search / below-par filter is narrowing the list, when
-  // only categories with matching items show. A category found on
-  // an item but not in the stored list still gets a heading after
-  // them, so no item is ever hidden.
+  const filtering = usedOnly;
+  // Manifest matches for the live search (Beta 0.16): the search
+  // reads the saved manifests too — items that aren't on the
+  // list yet surface below the list's own groups, starred picks
+  // first, each with an Add button that opens the par pop-up.
+  // Beta 0.32: on a manifest business this tab IS the full
+  // manifest, so the search already filters manifest rows inside
+  // the category groups above — there is no separate matches
+  // section to add.
+  const manifestMatches =
+    searching && !hasManifest
+      ? sortManifestResults(
+          manifestItems.filter((it) =>
+            bitItemMatchesSearch(search, it.name, it.sku),
+          ),
+        )
+      : [];
+  // Search dropdown results: while the search bar holds text,
+  // its matches populate as ONE flat list in a dropdown under
+  // the bar — every item scored by how many of the search's
+  // words it matches (bitItemSearchScore, so a partial word
+  // match still surfaces), best first, live as each keystroke
+  // lands. The Short list / All items row still narrows the
+  // pool. The category sections below stay put while searching
+  // — clearing the search closes the dropdown.
+  const invSearchWordCount = searching
+    ? bitQueryWords(search).length
+    : 0;
+  const flatSearchResults = useMemo(() => {
+    if (!searching) return [];
+    const pool = allItems.filter((it) => {
+      if (usedOnly) {
+        if (!it.onList) return false;
+        if (!isShortListItem(it, isTfs, lastOrderNames, false))
+          return false;
+      }
+      return true;
+    });
+    const scored: { it: BitItem; score: number }[] = [];
+    for (const it of pool) {
+      const score = bitItemSearchScore(search, it.name, it.sku);
+      if (score > 0) scored.push({ it, score });
+    }
+    scored.sort(
+      (a, b) =>
+        b.score - a.score ||
+        Number(b.it.onList) - Number(a.it.onList) ||
+        Number(b.it.starred) - Number(a.it.starred) ||
+        a.it.name.localeCompare(b.it.name),
+    );
+    return scored;
+  }, [
+    searching,
+    search,
+    allItems,
+    usedOnly,
+    isTfs,
+    lastOrderNames,
+  ]);
+  // The voice-update proposal for the search text: one
+  // on-list item matched unambiguously by the item words,
+  // with the amount applied as a set / add / take-away on
+  // its on-hand count. Manifest items can't take a count
+  // edit — they still go through Add to list.
+  const invVoiceParse = useMemo(
+    () => parseVoiceUpdate(search),
+    [search],
+  );
+  const invVoiceProposal = useMemo(() => {
+    if (!invVoiceParse) return null;
+    if (
+      invVoiceDismissedFor != null &&
+      invVoiceDismissedFor === search
+    )
+      return null;
+    const pool = allItems.filter((it) => it.onList);
+    const picked =
+      invVoicePicked && invVoicePicked.text === search
+        ? (pool.find((it) => it.id === invVoicePicked.id) ?? null)
+        : null;
+    const item =
+      picked ??
+      bestVoiceMatch(invVoiceParse.phrase, pool, (p, it) =>
+        bitItemSearchScore(p, it.name, it.sku),
+      );
+    if (!item) return null;
+    const current = item.onHand;
+    const target =
+      invVoiceParse.mode === "add"
+        ? current + invVoiceParse.amount
+        : invVoiceParse.mode === "subtract"
+          ? Math.max(0, current - invVoiceParse.amount)
+          : invVoiceParse.amount;
+    return {
+      item,
+      current,
+      target,
+      mode: invVoiceParse.mode,
+      amount: invVoiceParse.amount,
+    };
+  }, [
+    invVoiceParse,
+    invVoiceDismissedFor,
+    search,
+    invVoicePicked,
+    allItems,
+  ]);
+  // "Did you mean…?" suggestions: the dropdown's own closest
+  // on-list matches for the whole utterance.
+  const invVoiceSuggestions =
+    invVoiceParse &&
+    !invVoiceProposal &&
+    invVoiceDismissedFor !== search
+      ? flatSearchResults
+          .filter((s) => s.it.onList)
+          .slice(0, 3)
+          .map((s) => s.it)
+      : [];
+  // Tap-away dismissal for the search results dropdown
+  // (Derek's request): the dropdown is derived from the bar
+  // holding text, so closing it on a tap away is remembered
+  // against the current text — typing more (or tapping back
+  // into the bar) brings it back. The tap-away never fires
+  // while a voice-counting confirmation card or its "Did you
+  // mean…?" picker is showing: that card closes only on its
+  // own Confirm or Cancel.
+  const [invSearchDismissedFor, setInvSearchDismissedFor] =
+    useState<string | null>(null);
+  const invSearchDropdownOpen =
+    searching && invSearchDismissedFor !== search;
+  const invSearchRef = useRef<HTMLDivElement | null>(null);
+  useTapAwayDismiss(
+    invSearchDropdownOpen &&
+      !invVoiceProposal &&
+      invVoiceSuggestions.length === 0,
+    invSearchRef,
+    () => setInvSearchDismissedFor(search),
+  );
+  // Items group under their section (sectionOf — for TFS, the
+  // manifest sections only; everywhere else the item's own
+  // category). Every section gets a heading — a section with no
+  // items yet (e.g. one just added with the Add section panel)
+  // shows as an empty group — except while the short-list
+  // filter is narrowing the list, when only sections with
+  // matching items show. A category found on an item but not in
+  // the stored list still gets a heading after them, so no item
+  // is ever hidden. A business with no sections at all gets no
+  // headings (the first-open state, Beta 0.37).
   const groups = useMemo(() => {
+    if (!hasSections) return [];
     const byGroup = new Map<string, BitItem[]>();
     for (const it of filtered) {
-      const key = groupOf(it);
+      const key = sectionOf(it);
       const list = byGroup.get(key);
       if (list) list.push(it);
       else byGroup.set(key, [it]);
     }
     const ordered: { name: string; items: BitItem[] }[] = [];
     const seen = new Set<string>();
-    for (const g of bizGroups) {
+    const sectionNames = useManifestSections
+      ? manifestSections
+      : bizGroups;
+    for (const g of sectionNames) {
       seen.add(g);
-      ordered.push({ name: g, items: byGroup.get(g) ?? [] });
+      ordered.push({
+        name: g,
+        items: sortBitItems(byGroup.get(g) ?? [], invSort, isTfs),
+      });
     }
     for (const [g, its] of byGroup) {
-      if (!seen.has(g)) ordered.push({ name: g, items: its });
+      if (!seen.has(g))
+        ordered.push({ name: g, items: sortBitItems(its, invSort, isTfs) });
     }
     return filtering
       ? ordered.filter((g) => g.items.length > 0)
       : ordered;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filtered, bizGroups, filtering]);
+  }, [
+    filtered,
+    bizGroups,
+    filtering,
+    invSort,
+    isTfs,
+    hasSections,
+    useManifestSections,
+    manifestSections,
+  ]);
 
-  const setCount = useMutation({
-    mutationFn: async (vars: { itemId: number; onHand: number }) =>
-      await api.setBitItemCount(vars),
-    onSettled: () =>
-      void queryClient.invalidateQueries({ queryKey: ["bit"] }),
-  });
+  // Inventory count commits (offline counting, 2026-11-27
+  // build): online, the set goes straight to setBitItemCount.
+  // With no connection — or while earlier counts are still
+  // waiting in the on-device outbox, so the replay order stays
+  // exact — the set is recorded in the outbox under the op id
+  // minted for the attempt and replays when the connection
+  // returns; the tab keeps showing the count because BitApp
+  // folds the outbox over the server's items (pendingBitCounts
+  // at the root). A send that dies on the way queues the same
+  // way — the op id makes the replay safe.
+  const [countBusy, setCountBusy] = useState(false);
+  const commitBitCount = (vars: {
+    itemId: number;
+    itemName: string;
+    onHand: number;
+    viaVoice?: boolean;
+  }) => {
+    const opId = mintOpId();
+    const queueIt = () =>
+      enqueueOutbox({
+        id: opId,
+        kind: "bitCount",
+        businessId: business.id,
+        itemId: vars.itemId,
+        onHand: vars.onHand,
+        viaVoice: vars.viaVoice ?? false,
+        label: `${vars.itemName} — set to ${vars.onHand}`,
+      });
+    if (navigator.onLine === false || outboxPendingCount() > 0) {
+      queueIt();
+      return;
+    }
+    setCountBusy(true);
+    void api
+      .setBitItemCount({
+        itemId: vars.itemId,
+        onHand: vars.onHand,
+        viaVoice: vars.viaVoice,
+        clientOpId: opId,
+      })
+      .catch(() => queueIt())
+      .finally(() => {
+        setCountBusy(false);
+        void queryClient.invalidateQueries({ queryKey: ["bit"] });
+      });
+  };
 
   // Expiry dates (Alpha 0.75): only rendered for businesses whose
   // needs profile includes expiry tracking; the server refuses
@@ -6266,16 +13703,16 @@ function InventoryTab({
       if (res.ok) {
         setGroupName("");
         setGroupError(null);
-        setGroupMsg(`Category "${name.trim()}" added.`);
+        setGroupMsg(`Section "${name.trim()}" added.`);
         void queryClient.invalidateQueries({ queryKey: ["bit"] });
       } else {
         setGroupMsg(null);
-        setGroupError(res.error ?? "That category couldn't be added.");
+        setGroupError(res.error ?? "That section couldn't be added.");
       }
     },
     onError: () => {
       setGroupMsg(null);
-      setGroupError("That category couldn't be added. Try again.");
+      setGroupError("That section couldn't be added. Try again.");
     },
   });
 
@@ -6288,6 +13725,202 @@ function InventoryTab({
     });
   }
 
+  // One compact row of the search dropdown (the rows the
+  // flat search-results list used to render in place): a
+  // manifest-only item gets Add to list; an on-list item
+  // gets its status pill and stock steppers. Compact —
+  // tighter padding, one-line name and meta — so more
+  // results fit in the dropdown at once.
+  function invSearchResultRow(it: BitItem, score: number) {
+    const matchNote =
+      score < 1000 && score < invSearchWordCount
+        ? `Matches ${score} of ${invSearchWordCount} words`
+        : null;
+    if (hasManifest && !it.onList) {
+      return (
+        <div
+          key={it.id}
+          className="flex items-center gap-2.5 rounded-2xl px-2.5 py-2"
+          style={{
+            backgroundColor: "var(--surface-alt)",
+          }}
+        >
+          <BitCatChip
+            color={catColor(business.colors, sectionOf(it))}
+            name={sectionOf(it)}
+          />
+          <span className="min-w-0 flex-1">
+            {/* Balanced search-row typography (Derek's
+                request): the name is the row's focal point —
+                one fixed 16px semibold size that wraps when
+                long, never the fit-to-width shrink that
+                dropped long names below their own detail
+                line. The detail line sits one step under it
+                at 13px. Same treatment as the Checks search
+                dropdown's plain names. */}
+            <span className="block text-base font-semibold leading-snug text-[var(--text)]">
+              {it.starred ? "★ " : ""}
+              {it.name}
+            </span>
+            <span className="block truncate text-[13px] text-[var(--dim)]">
+              {sectionOf(it)}
+              {it.sku ? ` · Material # ${it.sku}` : ""}
+              {` · ${it.unit} · In the manifest`}
+              {matchNote ? ` · ${matchNote}` : ""}
+            </span>
+          </span>
+          <BitItemEditButton item={it} onEdit={setEditItem} />
+          <button
+            type="button"
+            aria-label={`Add ${it.name} to the list`}
+            className="shrink-0 rounded-full px-2.5 py-1 text-[13px] font-bold"
+            style={{
+              backgroundColor: "var(--accent)",
+              color: "var(--accent-text)",
+            }}
+            onClick={() => setListPopupItem(it)}
+          >
+            Add to list
+          </button>
+        </div>
+      );
+    }
+    const status = isTfs
+      ? it.onHand <= 0
+        ? "out"
+        : "ok"
+      : it.onHand <= 0
+        ? "out"
+        : it.onHand <= it.par
+          ? "low"
+          : "ok";
+    const needsOrder = isTfs && it.neededQty > 0;
+    return (
+      <div
+        key={it.id}
+        className="flex gap-2.5 rounded-2xl px-2.5 py-2"
+        style={{
+          backgroundColor: "var(--surface-alt)",
+        }}
+      >
+        <BitCatChip
+          color={catColor(business.colors, sectionOf(it))}
+          name={sectionOf(it)}
+        />
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+        <span className="min-w-0 flex-1 basis-full">
+          <span className="flex min-w-0 items-start gap-1">
+            {/* Same balanced typography as the manifest
+                row above: fixed 16px semibold name (the
+                focal point), wrapping instead of shrinking. */}
+            <span className="min-w-0 flex-1 text-base font-semibold leading-snug text-[var(--text)]">
+              {it.starred ? "★ " : ""}
+              {it.name}
+            </span>
+            <TagChips tags={it.tags} />
+          </span>
+          <span className="block truncate text-[13px] text-[var(--dim)]">
+            {sectionOf(it)}
+            {it.sku
+              ? ` · ${business.usesRequisition ? "Material #" : "SKU"} ${it.sku}`
+              : ""}
+            {matchNote ? ` · ${matchNote}` : ""}
+          </span>
+        </span>
+        <span
+          className="shrink-0 rounded-full px-2 py-0.5 text-[13px] font-bold"
+          style={
+            needsOrder
+              ? {
+                  backgroundColor: "var(--amber-soft)",
+                  color: "var(--amber)",
+                }
+              : status === "out"
+                ? {
+                    backgroundColor: "var(--out-bg)",
+                    color: "var(--out-text)",
+                  }
+                : status === "low"
+                  ? {
+                      backgroundColor: "var(--amber-soft)",
+                      color: "var(--amber)",
+                    }
+                  : {
+                      backgroundColor: "var(--ok-bg)",
+                      color: "var(--ok-text)",
+                    }
+          }
+        >
+          {needsOrder
+            ? `Need ${fmtCount(it.neededQty)}`
+            : status === "out"
+              ? "Out"
+              : status === "low"
+                ? "At/below par"
+                : "In stock"}
+        </span>
+        <span className="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            aria-label={`Decrease stock for ${it.name}`}
+            className="flex h-12 w-12 items-center justify-center rounded-full text-base font-bold"
+            style={{
+              backgroundColor: "var(--surface-alt)",
+            }}
+            disabled={it.onHand <= 0}
+            onClick={() =>
+              commitBitCount({
+                itemId: it.id,
+                itemName: it.name,
+                onHand: it.onHand - 1,
+              })
+            }
+          >
+            −
+          </button>
+          <span
+            className="min-w-14 rounded-md px-1 py-0.5 text-center text-sm font-bold"
+            style={{
+              backgroundColor:
+                status === "out"
+                  ? "var(--out-bg)"
+                  : status === "low"
+                    ? "var(--amber-soft)"
+                    : "var(--ok-bg)",
+              color:
+                status === "out"
+                  ? "var(--out-text)"
+                  : status === "low"
+                    ? "var(--amber)"
+                    : "var(--ok-text)",
+            }}
+          >
+            {fmtCount(it.onHand)} {it.unit}
+          </span>
+          <button
+            type="button"
+            aria-label={`Increase stock for ${it.name}`}
+            className="flex h-12 w-12 items-center justify-center rounded-full text-base font-bold"
+            style={{
+              backgroundColor: "var(--surface-alt)",
+            }}
+            onClick={() =>
+              commitBitCount({
+                itemId: it.id,
+                itemName: it.name,
+                onHand: it.onHand + 1,
+              })
+            }
+          >
+            +
+          </button>
+        </span>
+        <BitItemEditButton item={it} onEdit={setEditItem} />
+        </div>
+      </div>
+    );
+  }
+
   const addField =
     "rounded-lg border px-2 py-1.5 text-sm font-normal text-[var(--text)]";
   const addFieldStyle = {
@@ -6297,152 +13930,537 @@ function InventoryTab({
 
   return (
     <div className="flex flex-col gap-2 pt-2">
+      {/* Template Inventory-screen header (template-led
+          rebuild, Derek, 2026-11-27): the screen's name on the
+          left and its primary action as the template's teal
+          pill on the right — the Add item toggle, moved up
+          here from the Short list row below; its behaviour is
+          unchanged (it opens and closes the Add item form that
+          renders with the panels above the sections). */}
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="text-xl font-extrabold">Inventory</h3>
+        <button
+          type="button"
+          aria-expanded={showAdd}
+          onClick={(e) => {
+            togglePanel("add");
+            if (showAdd) e.currentTarget.blur();
+          }}
+          className={
+            showAdd
+              ? "rounded-full px-4 py-2 text-sm font-bold"
+              : "rounded-full px-4 py-2 text-sm font-bold"
+          }
+          style={
+            showAdd
+              ? {
+                  backgroundColor: "var(--surface-alt)",
+                  color: "var(--text)",
+                }
+              : {
+                  backgroundColor: "var(--accent)",
+                  color: "var(--accent-text)",
+                }
+          }
+        >
+          {showAdd ? "Close" : "⊕ Add item"}
+        </button>
+      </div>
       {/* Counted-last stamp (audit #16): the business's most
           recent finished check round — "Not counted yet" until
           the first real check is finished. */}
       <p className="text-sm font-semibold text-[var(--dim)]">
         {lastCountedLabel(rounds[0]?.createdAt ?? null)}
       </p>
-      <div className="flex flex-wrap items-center gap-2">
+      {hasManifest && (
+        <p className="text-xs text-[var(--dim)]">
+          Full manifest — all {allItems.length} items in the
+          catalogue, grouped by category. {items.length} of them
+          are on the list — the list is what Inventory Checks
+          walks. Tap “Add to list” on any other item to put it on
+          the list in its category.
+        </p>
+      )}
+      {/* Search row: the bar spans the row beside its
+          microphone button (the standing search-bar rule) —
+          the "On the order list only" / "Below par only"
+          checkbox and the Priority sort toggle that used to
+          share this row are gone (Derek's request). While the
+          bar holds text, its matches drop down under the bar
+          as one flat list — best word matches first, updating
+          as you type or dictate — floating over the sections
+          below, which stay put; clearing the bar (or pressing
+          Escape) closes the dropdown. */}
+      <div>
+      <div className="flex items-stretch gap-2">
+      <div className="relative min-w-0 flex-1" ref={invSearchRef}>
         <input
+          ref={invVoice.inputRef}
           type="search"
           value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search inventory…"
+          onFocus={() => setInvSearchDismissedFor(null)}
+          onChange={(e) => {
+            // Text landing while the mic hint is armed is the
+            // phone keyboard's dictation — a voice entry.
+            if (invVoice.hint) setInvVoiceOrigin(true);
+            if (e.target.value === "") setInvVoiceOrigin(false);
+            setSearch(e.target.value);
+            invVoice.clearHint();
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              setSearch("");
+              setInvVoiceOrigin(false);
+              invVoice.clearHint();
+            }
+          }}
+          placeholder={invVoice.placeholder("Search inventory…")}
           aria-label="Search inventory"
-          className="min-w-0 flex-1 rounded-full border px-3 py-2 text-sm"
+          aria-expanded={invSearchDropdownOpen}
+          className="no-callout w-full rounded-full border px-3 py-2 text-sm"
           style={{
             borderColor: "var(--border)",
             backgroundColor: "var(--surface)",
           }}
         />
-        <label className="flex items-center gap-1.5 text-sm font-semibold text-[var(--dim)]">
-          <input
-            type="checkbox"
-            checked={belowParOnly}
-            onChange={(e) => setBelowParOnly(e.target.checked)}
-            className="h-4 w-4"
-            aria-label="Below par only"
-          />
-          Below par only
-        </label>
+        <AnimatedDropdown open={invSearchDropdownOpen}>
+          <div
+            role="region"
+            aria-label="Search results"
+            className="absolute inset-x-0 top-full z-30 mt-1 flex max-h-[60vh] flex-col gap-1 overflow-y-auto rounded-xl border p-2 shadow-lg"
+            style={{
+              borderColor: "var(--border)",
+              backgroundColor: "var(--surface)",
+            }}
+          >
+            {/* Voice update (Derek's request): an item +
+                amount proposes ONE count edit on this card;
+                the count changes only on Confirm, and the
+                change is logged as a voice entry when the
+                text arrived by voice. An item the words
+                didn't pin down gets "Did you mean…?"
+                suggestions instead. */}
+            {invVoiceProposal && (
+              <VoiceUpdateTopPopup
+                label="Confirm the update before it is applied"
+              >
+              <VoiceUpdateConfirmCard
+                viaVoice={invVoiceOrigin}
+                busy={countBusy}
+                confirmDisabled={
+                  invVoiceProposal.target === invVoiceProposal.current
+                }
+                actionText={
+                  invVoiceProposal.mode === "add"
+                    ? `Add ${invVoiceProposal.amount} to ${invVoiceProposal.item.name}`
+                    : invVoiceProposal.mode === "subtract"
+                      ? `Take ${invVoiceProposal.amount} from ${invVoiceProposal.item.name}`
+                      : `Set ${invVoiceProposal.item.name} count to ${invVoiceProposal.target}`
+                }
+                detailText={
+                  invVoiceProposal.target === invVoiceProposal.current
+                    ? `${invVoiceProposal.item.name} is already at ${fmtCount(invVoiceProposal.current)} — nothing to change.`
+                    : `On hand: ${fmtCount(invVoiceProposal.current)} → ${fmtCount(invVoiceProposal.target)} ${invVoiceProposal.item.unit}`
+                }
+                onConfirm={() => {
+                  commitBitCount({
+                    itemId: invVoiceProposal.item.id,
+                    itemName: invVoiceProposal.item.name,
+                    onHand: invVoiceProposal.target,
+                    viaVoice: invVoiceOrigin,
+                  });
+                  setInvVoiceDismissedFor(search);
+                  setInvVoicePicked(null);
+                }}
+                onCancel={() => {
+                  setInvVoiceDismissedFor(search);
+                  setInvVoicePicked(null);
+                }}
+              />
+              </VoiceUpdateTopPopup>
+            )}
+            {!invVoiceProposal &&
+              invVoiceParse &&
+              invVoiceDismissedFor !== search &&
+              (invVoiceSuggestions.length > 0 ? (
+                <VoiceUpdateTopPopup
+                  label="Did you mean one of these items"
+                >
+                <div
+                  role="group"
+                  aria-label="Did you mean one of these items"
+                  className="rounded-3xl border p-4"
+                  style={{
+                    borderColor: "var(--border)",
+                    backgroundColor: "var(--surface)",
+                  }}
+                >
+                  <p className="text-sm font-bold">Did you mean…?</p>
+                  <p className="mt-0.5 text-xs text-[var(--dim)]">
+                    That item didn&rsquo;t come up exactly. Tap
+                    the one you meant and the update will be
+                    ready to confirm.
+                  </p>
+                  <div className="mt-2 flex flex-col gap-1">
+                    {invVoiceSuggestions.map((s) => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        aria-label={`Use ${s.name} for this update`}
+                        onClick={() =>
+                          setInvVoicePicked({ text: search, id: s.id })
+                        }
+                        className="flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left"
+                        style={{
+                          borderColor: "var(--border)",
+                          backgroundColor: "var(--surface-alt)",
+                        }}
+                      >
+                        <span className="min-w-0 truncate text-sm font-semibold">
+                          {s.name}
+                        </span>
+                        <span className="shrink-0 text-xs text-[var(--dim)]">
+                          {fmtCount(s.onHand)} {s.unit} on hand
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                  {/* The picker's own Cancel — the pop-up no
+                      longer dismisses on a backdrop tap (that
+                      lost the proposal when Derek tapped away
+                      to scroll or close the keyboard), so every
+                      pop-up carries its own way out. */}
+                  <div className="mt-3 flex justify-end">
+                    <button
+                      type="button"
+                      aria-label="Cancel the update"
+                      onClick={() => {
+                        setInvVoiceDismissedFor(search);
+                        setInvVoicePicked(null);
+                      }}
+                      className="rounded-full border px-4 py-2 text-sm font-bold"
+                      style={{
+                        borderColor: "var(--border)",
+                        backgroundColor: "var(--surface)",
+                        color: "var(--text)",
+                      }}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+                </VoiceUpdateTopPopup>
+              ) : (
+                invVoiceOrigin && (
+                  <p
+                    role="status"
+                    className="px-1 py-1 text-xs font-semibold text-[var(--dim)]"
+                  >
+                    That item didn&rsquo;t come up — say the item
+                    name again, or type it in the search bar.
+                  </p>
+                )
+              ))}
+            {flatSearchResults.length === 0 &&
+            manifestMatches.length === 0 ? (
+              <p className="px-1 py-1 text-sm font-semibold text-[var(--dim)]">
+                No items match “{search.trim()}”.
+              </p>
+            ) : (
+              <>
+                {flatSearchResults
+                  .slice(0, 40)
+                  .map(({ it, score }) =>
+                    invSearchResultRow(it, score),
+                  )}
+                {flatSearchResults.length > 40 && (
+                  <p className="mt-1 text-[13px] text-[var(--dim)]">
+                    Showing the first 40 of {flatSearchResults.length}{" "}
+                    matches — keep typing to narrow it down.
+                  </p>
+                )}
+                {manifestMatches.length > 0 && (
+                  <>
+                    <p className="mt-1 px-1 text-[13px] font-bold text-[var(--dim)]">
+                      In the manifest — not on the list yet
+                    </p>
+                    {manifestMatches.slice(0, 30).map((it) => (
+                      <div
+                        key={it.id}
+                        className="flex items-center gap-2.5 rounded-2xl px-2.5 py-2"
+                        style={{
+                          backgroundColor: "var(--surface-alt)",
+                        }}
+                      >
+                        <BitCatChip
+                          color={catColor(business.colors, it.category)}
+                          name={it.category}
+                        />
+                        <span className="min-w-0 flex-1">
+                          {/* Same fixed 16px focal-point name
+                              as the search rows above. */}
+                          <span className="block text-base font-semibold leading-snug text-[var(--text)]">
+                            {it.starred ? "★ " : ""}
+                            {it.name}
+                          </span>
+                          <span className="block truncate text-[13px] text-[var(--dim)]">
+                            {it.category}
+                            {it.sku ? ` · Material # ${it.sku}` : ""}
+                          </span>
+                        </span>
+                        <BitItemEditButton item={it} onEdit={setEditItem} />
+                        <button
+                          type="button"
+                          aria-label={`Add ${it.name} to the list`}
+                          className="shrink-0 rounded-full px-2.5 py-1 text-[13px] font-bold"
+                          style={{
+                            backgroundColor: "var(--accent)",
+                            color: "var(--accent-text)",
+                          }}
+                          onClick={() => setListPopupItem(it)}
+                        >
+                          Add to list
+                        </button>
+                      </div>
+                    ))}
+                    {manifestMatches.length > 30 && (
+                      <p className="mt-1 text-[13px] text-[var(--dim)]">
+                        Showing the first 30 of {manifestMatches.length}{" "}
+                        matches — keep typing to narrow it down.
+                      </p>
+                    )}
+                  </>
+                )}
+              </>
+            )}
+          </div>
+        </AnimatedDropdown>
       </div>
-      {/* The four action buttons share ONE toggle behaviour (the
-          Meal Planner block-button pattern): at rest all four are
-          visible, plain and unhighlighted, with their normal
-          labels. Tapping one opens its panel, highlights THAT
-          button, switches its label to "Close", and hides the
-          other three — only the open panel's button stays visible.
-          Tapping it again closes the panel and restores all four,
-          plain, with their normal labels. Styling is class-based
-          and depends only on which panel is open, so no button
-          keeps a highlight (or a stale inline style) once its
-          panel closes; closing also drops the button's focus so
-          no focus tint lingers. */}
-      <div className="flex flex-wrap gap-2">
-        {(openPanel === null || showAdd) && (
-          <button
-            type="button"
-            aria-expanded={showAdd}
-            onClick={(e) => {
-              togglePanel("add");
-              if (showAdd) e.currentTarget.blur();
-            }}
-            className={
-              showAdd
-                ? "rounded-full bg-[var(--accent)] px-4 py-2 text-sm font-bold text-[var(--accent-text)]"
-                : "rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm font-bold text-[var(--text)]"
-            }
-          >
-            {showAdd ? "Close" : "Add item"}
-          </button>
-        )}
-        {(openPanel === null || showImport) && (
-          <button
-            type="button"
-            aria-expanded={showImport}
-            onClick={(e) => {
-              togglePanel("import");
-              if (showImport) e.currentTarget.blur();
-            }}
-            className={
-              showImport
-                ? "rounded-full bg-[var(--accent)] px-4 py-2 text-sm font-bold text-[var(--accent-text)]"
-                : "rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm font-bold text-[var(--text)]"
-            }
-          >
-            {showImport ? "Close" : "Import manifest"}
-          </button>
-        )}
-        {(openPanel === null || showGroupMgr) && (
-          <button
-            type="button"
-            aria-expanded={showGroupMgr}
-            onClick={(e) => {
-              togglePanel("category");
-              if (showGroupMgr) e.currentTarget.blur();
-            }}
-            className={
-              showGroupMgr
-                ? "rounded-full bg-[var(--accent)] px-4 py-2 text-sm font-bold text-[var(--accent-text)]"
-                : "rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm font-bold text-[var(--text)]"
-            }
-          >
-            {showGroupMgr ? "Close" : "Add Category"}
-          </button>
-        )}
-        {(openPanel === null || showPos) && (
-          <button
-            type="button"
-            aria-expanded={showPos}
-            onClick={(e) => {
-              togglePanel("pos");
-              if (showPos) e.currentTarget.blur();
-            }}
-            className={
-              showPos
-                ? "rounded-full bg-[var(--accent)] px-4 py-2 text-sm font-bold text-[var(--accent-text)]"
-                : "rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm font-bold text-[var(--text)]"
-            }
-          >
-            {showPos
-              ? "Close"
-              : business.pos
-                ? `POS: ${posDisplayName(business.pos)}${posEnvironmentSuffix(business.pos)}`
-                : "Connect to POS"}
-          </button>
-        )}
+        <VoiceMicButton
+          listening={invVoice.listening}
+          onToggle={invVoice.toggle}
+          subject="an item name"
+        />
       </div>
+      <VoiceSearchStatus
+        listening={invVoice.listening}
+        note={invVoice.note}
+      />
+      </div>
+      {/* The four action buttons that used to share a row here
+          are gone from this tab (Derek, 2026-11-22): Add item's
+          toggle moved DOWN into the Short list / All items row
+          below, and Import manifest, Add section and Connect
+          POS moved into the BIT Settings drawer — picking one
+          there switches to this tab and opens its panel here
+          (the panelRequest prop). The panels themselves render
+          directly below, exactly as before. */}
 
       {showPos && (
-        <PosPanel pos={business.pos} items={items} businessId={business.id} />
+        // Opened from the BIT Settings drawer since 2026-11-22
+        // (its toggle button left this tab), so the panel
+        // carries its own Close row — the same pattern as the
+        // Connect Cloud panel at the root.
+        <div>
+          <div className="mb-2 flex justify-end">
+            <button
+              type="button"
+              onClick={() => setOpenPanel(null)}
+              className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm font-bold text-[var(--text)]"
+            >
+              Close
+            </button>
+          </div>
+          <PosPanel pos={business.pos} items={items} businessId={business.id} />
+        </div>
       )}
 
       {showImport && (
         <div
-          className="rounded-xl border p-3"
+          className="rounded-3xl border p-4"
           style={{
             borderColor: "var(--border)",
             backgroundColor: "var(--surface)",
           }}
         >
-          <h3 className="text-base font-bold">Import manifest</h3>
+          <div className="flex items-start justify-between gap-2">
+            <h3 className="text-base font-bold">Import manifest</h3>
+            {/* Opened from the BIT Settings drawer since
+                2026-11-22 (its toggle button left this tab), so
+                the panel carries its own Close. */}
+            <button
+              type="button"
+              onClick={() => setOpenPanel(null)}
+              className="shrink-0 rounded-full px-3 py-1 text-sm font-bold text-[var(--dim)]"
+            >
+              Close
+            </button>
+          </div>
+          <p className="mt-0.5">
+            <BitInfoTextButton
+              ariaLabel="About importing a manifest"
+              text={
+                "An imported manifest is saved as a new file in the app's file storage, and its items join the searchable manifest. The sections here come from the file itself — each category the file names becomes a section. Search for an item and add it to the list when the station actually needs it." +
+                (business.driveBackup
+                  ? ` Each upload is also backed up as a new file in the connected ${cloudProviderName(business.driveBackup.provider)}.`
+                  : "")
+              }
+            />
+          </p>
           <ManifestImport
             businessId={business.id}
-            existingNames={items.map((i) => i.name.toLowerCase())}
+            existingNames={[...items, ...manifestItems].map((i) =>
+              i.name.toLowerCase(),
+            )}
             categories={bizGroups}
             scans={scans}
             onDismissScan={onDismissScan}
-            onConfirm={async (rows, scanId) => {
+            onConfirm={async (rows, scanId, file) => {
               const res = await api.importBitManifest({
                 businessId: business.id,
                 lines: rows,
                 scanId,
               });
+              // The uploaded file itself is saved as a new file
+              // in the app's file storage (Beta 0.16), and backed
+              // up to the connected cloud when there is one
+              // (Beta 0.17; any provider since Beta 0.18). Photo
+              // manifests were already saved at upload.
+              let driveNote = "";
+              if (file) {
+                const saved = await api.saveBitManifestFile({
+                  businessId: business.id,
+                  name: file.name,
+                  text: file.text,
+                  itemCount: rows.length,
+                });
+                if (saved.driveBackup === "backed-up") {
+                  driveNote = ` Backed up to ${cloudProviderName(business.driveBackup?.provider)}.`;
+                } else if (saved.driveBackup === "failed") {
+                  driveNote =
+                    " Saved in the app, but the cloud backup failed — retry it from the Saved manifests list below.";
+                }
+              }
               void queryClient.invalidateQueries({ queryKey: ["bit"] });
-              return `Imported ${res.added} new item${res.added === 1 ? "" : "s"} · updated ${res.updated} count${res.updated === 1 ? "" : "s"}`;
+              return `Manifest saved — ${res.added} new item${res.added === 1 ? "" : "s"} in the manifest · ${res.updated} count${res.updated === 1 ? "" : "s"} updated. Search to add items to the list.${driveNote}`;
             }}
           />
+          {manifestFiles.length > 0 && (
+            <div className="mt-3">
+              <p className="text-sm font-bold">Saved manifests</p>
+              <p className="text-xs text-[var(--dim)]">
+                Kept in the app's file storage. Searches read these
+                manifests.
+                {business.driveBackup
+                  ? ` Each one is also backed up to the connected ${cloudProviderName(business.driveBackup.provider)}.`
+                  : ""}
+              </p>
+              <div className="mt-1 flex flex-col">
+                {manifestFiles.map((f) => (
+                  <div
+                    key={f.id}
+                    className="flex flex-wrap items-baseline justify-between gap-2 border-b py-1.5 last:border-b-0"
+                    style={{ borderColor: "var(--border)" }}
+                  >
+                    <span className="min-w-0 text-sm">
+                      <span className="font-semibold">{f.name}</span>{" "}
+                      <span className="text-[var(--dim)]">
+                        —{" "}
+                        {f.kind === "photo"
+                          ? "photo"
+                          : f.kind === "builtin"
+                            ? "supplied with the app"
+                            : "uploaded file"}
+                        {" · "}
+                        {f.itemCount} item{f.itemCount === 1 ? "" : "s"}
+                        {" · "}
+                        {roundDate(f.savedAt)}
+                      </span>
+                      {business.driveBackup && (
+                        <span className="block text-xs">
+                          {f.driveUrl ? (
+                            <a
+                              href={f.driveUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="font-semibold underline"
+                            >
+                              Backed up to{" "}
+                              {cloudProviderName(
+                                business.driveBackup.provider,
+                              )}
+                              {f.driveBackedUpAt
+                                ? ` · ${roundDate(f.driveBackedUpAt)}`
+                                : ""}
+                            </a>
+                          ) : f.driveBackedUpAt ? (
+                            <span className="text-[var(--dim)]">
+                              Backed up to{" "}
+                              {cloudProviderName(
+                                business.driveBackup.provider,
+                              )}{" "}
+                              · {roundDate(f.driveBackedUpAt)}
+                            </span>
+                          ) : f.driveError ? (
+                            <span className="font-semibold text-[var(--red)]">
+                              Cloud backup failed: {f.driveError}
+                            </span>
+                          ) : (
+                            <span className="text-[var(--dim)]">
+                              Not backed up to the cloud yet
+                            </span>
+                          )}
+                        </span>
+                      )}
+                    </span>
+                    <span className="flex shrink-0 items-baseline gap-2">
+                      {business.driveBackup &&
+                        !f.driveUrl &&
+                        !f.driveBackedUpAt && (
+                        <button
+                          type="button"
+                          aria-label={`Back up ${f.name} to the connected cloud`}
+                          className="shrink-0 rounded-full px-3 py-1 text-xs font-bold disabled:opacity-50"
+                          style={{
+                            backgroundColor: "var(--surface-alt)",
+                            color: "var(--text)",
+                          }}
+                          disabled={driveBusyId === f.id}
+                          onClick={() => void backupManifestToDrive(f)}
+                        >
+                          {driveBusyId === f.id
+                            ? "…"
+                            : f.driveError
+                              ? "Retry backup"
+                              : "Back up"}
+                        </button>
+                      )}
+                      {f.downloadable && (
+                        <button
+                          type="button"
+                          aria-label={`Download ${f.name}`}
+                          className="shrink-0 rounded-full px-3 py-1 text-xs font-bold disabled:opacity-50"
+                          style={{
+                            backgroundColor: "var(--surface-alt)",
+                            color: "var(--text)",
+                          }}
+                          disabled={fileBusyId === f.id}
+                          onClick={() => void downloadManifestFile(f)}
+                        >
+                          {fileBusyId === f.id ? "…" : "Download"}
+                        </button>
+                      )}
+                    </span>
+                  </div>
+                ))}
+              </div>
+              {fileError && (
+                <p className="mt-1 text-sm font-semibold text-[var(--red)]">
+                  {fileError}
+                </p>
+              )}
+            </div>
+          )}
           {manifestImports.length > 0 && (
             <div className="mt-3">
               <p className="text-sm font-bold">Recent imports</p>
@@ -6495,7 +14513,7 @@ function InventoryTab({
 
       {showAdd && (
         <form
-          className="rounded-xl border p-3"
+          className="rounded-3xl border p-4"
           style={{
             borderColor: "var(--border)",
             backgroundColor: "var(--surface)",
@@ -6519,6 +14537,7 @@ function InventoryTab({
             <label className="col-span-2 flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
               Item name
               <input
+                {...FIELDS.addBitItem.name}
                 value={addForm.name}
                 aria-label="New item name"
                 onChange={(e) =>
@@ -6532,6 +14551,7 @@ function InventoryTab({
             <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
               Category
               <input
+                {...FIELDS.addBitItem.category}
                 value={addForm.group}
                 aria-label="New item category"
                 onChange={(e) =>
@@ -6546,6 +14566,7 @@ function InventoryTab({
             <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
               Unit
               <input
+                {...FIELDS.addBitItem.unit}
                 value={addForm.unit}
                 aria-label="New item unit"
                 onChange={(e) =>
@@ -6559,8 +14580,8 @@ function InventoryTab({
             <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
               Pack size
               <input
+                {...FIELDS.addBitItem.packSize}
                 type="number"
-                min={1}
                 step={1}
                 value={addForm.packSize}
                 aria-label="New item pack size"
@@ -6571,11 +14592,16 @@ function InventoryTab({
                 style={addFieldStyle}
               />
             </label>
+            {/* Par set box (Derek's request, 2026-11-19): every
+                business's Add item setup carries a par field —
+                including TFS halls, which previously hid it
+                under the no-par model. The value is stored on
+                the item like any other business's par. */}
             <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
               Par level
               <input
+                {...FIELDS.addBitItem.par}
                 type="number"
-                min={0}
                 step={1}
                 value={addForm.par}
                 aria-label="New item par level"
@@ -6589,8 +14615,8 @@ function InventoryTab({
             <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
               On hand now
               <input
+                {...FIELDS.addBitItem.onHand}
                 type="number"
-                min={0}
                 step={1}
                 value={addForm.onHand}
                 aria-label="New item on hand"
@@ -6604,6 +14630,7 @@ function InventoryTab({
             <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
               Supplier
               <input
+                {...FIELDS.addBitItem.supplier}
                 value={addForm.supplier}
                 aria-label="New item supplier"
                 onChange={(e) =>
@@ -6617,6 +14644,7 @@ function InventoryTab({
             <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
               SKU (optional)
               <input
+                {...FIELDS.addBitItem.sku}
                 value={addForm.sku}
                 aria-label="New item SKU"
                 onChange={(e) =>
@@ -6658,7 +14686,7 @@ function InventoryTab({
 
       {showGroupMgr && (
         <form
-          className="rounded-xl border p-3"
+          className="rounded-3xl border p-4"
           style={{
             borderColor: "var(--border)",
             backgroundColor: "var(--surface)",
@@ -6668,7 +14696,7 @@ function InventoryTab({
             const name = groupName.trim();
             if (!name) {
               setGroupMsg(null);
-              setGroupError("Give the new category a name.");
+              setGroupError("Give the new section a name.");
               return;
             }
             if (
@@ -6678,22 +14706,23 @@ function InventoryTab({
             ) {
               setGroupMsg(null);
               setGroupError(
-                "A category with that name already exists.",
+                "A section with that name already exists.",
               );
               return;
             }
             addGroup.mutate(name);
           }}
         >
-          <h3 className="text-base font-bold">Add Category</h3>
-          <p className="text-xs text-[var(--dim)]">
-            Categories are the groups the inventory is organised
-            under. A new category starts empty — add items into it
-            with Add item, or pick it in an inventory check.
-          </p>
+          <h3 className="flex items-center gap-1.5 text-base font-bold">
+            Add section
+            <BitInfoTextButton
+              ariaLabel="About sections"
+              text="Sections are the groups the inventory is organised under. A new section starts empty — add items into it with Add item, or pick it in an inventory check."
+            />
+          </h3>
           <div className="mt-2 flex flex-col gap-1.5">
             {bizGroups.map((g) => {
-              const count = items.filter(
+              const count = allItems.filter(
                 (i) => groupOf(i) === g,
               ).length;
               return (
@@ -6717,10 +14746,11 @@ function InventoryTab({
           </div>
           <div className="mt-3 flex flex-wrap items-center gap-2">
             <input
+              {...FIELDS.addBitGroup.name}
               value={groupName}
               onChange={(e) => setGroupName(e.target.value)}
-              placeholder="New category name…"
-              aria-label="New category name"
+              placeholder="New section name…"
+              aria-label="New section name"
               className="min-w-0 flex-1 rounded-lg border px-2 py-1.5 text-sm"
               style={{
                 borderColor: "var(--border)",
@@ -6737,7 +14767,18 @@ function InventoryTab({
               }}
               disabled={addGroup.isPending || !groupName.trim()}
             >
-              {addGroup.isPending ? "Adding…" : "Add Category"}
+              {addGroup.isPending ? "Adding…" : "Add section"}
+            </button>
+            {/* Opened from the BIT Settings drawer since
+                2026-11-22 (its toggle button left this tab), so
+                the form carries its own Close, like the Add
+                item form's Cancel. */}
+            <button
+              type="button"
+              className="rounded-full px-3 py-2 text-sm font-bold text-[var(--dim)]"
+              onClick={() => setOpenPanel(null)}
+            >
+              Close
             </button>
           </div>
           {groupError && (
@@ -6754,13 +14795,106 @@ function InventoryTab({
         </form>
       )}
 
+      {!hasSections && (
+        <p className="px-1 py-2 text-sm text-[var(--dim)]">
+          No sections yet. Import a manifest from Settings →
+          Import manifest and the sections in the file appear
+          here — or add your own from Settings → Add section.
+        </p>
+      )}
+
+      {/* Short list / All items row (moved from Inventory
+          Checks, Alpha 0.23, Derek's request): sits directly
+          above the full-inventory sections below. "Short list"
+          narrows the sections (and the search results) to the
+          products actually used — what needs ordering now,
+          plus the last check's order list; "All items" shows
+          the whole catalogue. This row replaces the old
+          "Short list — products used only" checkbox that sat
+          in the search row at the top of this tab — it drives
+          the same usedOnly filter. The Add item toggle that
+          sat in this row (Derek, 2026-11-22) moved up into the
+          title row in the template-led rebuild (2026-11-27). */}
+      <div className="flex flex-col gap-1.5">
+        {/* The template Inventory screen's mini stat pair
+            ("45 Total Items / 21,360€ Total Price"), carrying
+            this tab's list-length choice (template-led rebuild,
+            Derek, 2026-11-27): the Short list / All items
+            switch as two stat cards — tinted chip, big count,
+            label — the selected one washed in the accent tint.
+            Same usedOnly switch and the same counts the pills
+            showed; the Add item toggle that shared this row
+            moved up into the screen's title row. */}
+        <div
+          className="grid grid-cols-2 gap-2"
+          role="group"
+          aria-label="Inventory list length"
+        >
+          <button
+            type="button"
+            aria-pressed={usedOnly}
+            onClick={() => setUsedOnly(true)}
+            className="flex items-center gap-3 rounded-3xl p-3.5 text-left"
+            style={{
+              backgroundColor: usedOnly
+                ? "var(--accent-soft)"
+                : "var(--surface)",
+            }}
+          >
+            <BitIconChip tint="teal" kind="list" round />
+            <span className="min-w-0">
+              <span className="block text-[26px] font-extrabold leading-none">
+                {shortListCount}
+              </span>
+              <span
+                className="mt-1 block text-[13px] font-bold"
+                style={{ color: "var(--dim)" }}
+              >
+                Short list
+              </span>
+            </span>
+          </button>
+          <button
+            type="button"
+            aria-pressed={!usedOnly}
+            onClick={() => setUsedOnly(false)}
+            className="flex items-center gap-3 rounded-3xl p-3.5 text-left"
+            style={{
+              backgroundColor: !usedOnly
+                ? "var(--accent-soft)"
+                : "var(--surface)",
+            }}
+          >
+            <BitIconChip tint="blue" kind="boxes" round />
+            <span className="min-w-0">
+              <span className="block text-[26px] font-extrabold leading-none">
+                {allItems.length}
+              </span>
+              <span
+                className="mt-1 block text-[13px] font-bold"
+                style={{ color: "var(--dim)" }}
+              >
+                All items
+              </span>
+            </span>
+          </button>
+        </div>
+        <span className="text-xs text-[var(--dim)]">
+          {usedOnly
+            ? `Short list: the products actually used — what needs ordering now, plus the last check's order list (${filtered.length} of ${allItems.length} items).`
+            : shortListCount === 0
+              ? "Your short list builds itself from finished checks — showing everything until then."
+              : null}
+        </span>
+      </div>
+
       {groups.map((g) => {
         // The fraction counts items strictly ABOVE par (onHand >
         // par) — the header label says "above par" to match
         // (Beta 0.02, audit #3).
         const abovePar = g.items.filter((i) => i.onHand > i.par).length;
-        const totalInGroup = items.filter(
-          (i) => groupOf(i) === g.name,
+        const totalInGroup = allItems.filter(
+          (i) => sectionOf(i) === g.name,
         ).length;
         const shown = g.items;
         const pct = totalInGroup > 0 ? (abovePar / totalInGroup) * 100 : 100;
@@ -6776,33 +14910,39 @@ function InventoryTab({
                   backgroundColor: "var(--out-bg)",
                   color: "var(--out-text)",
                 };
-        const isOpen = searching || expanded.has(g.name);
+        const isOpen = expanded.has(g.name);
         return (
           <section key={g.name} aria-label={g.name}>
             <button
               type="button"
               aria-expanded={isOpen}
               onClick={() => toggleGroup(g.name)}
-              className="flex w-full items-center gap-2 rounded-xl border-2 px-3 py-2 text-left"
+              className="flex w-full items-center gap-2.5 rounded-3xl px-3.5 py-3 text-left"
               style={{
-                borderColor: "var(--accent)",
-                backgroundColor: "var(--accent-soft)",
+                backgroundColor: "var(--surface)",
               }}
             >
               {/* One header spec (Beta 0.05, audit #9): chevron on
                   the LEFT and the item count in the title as
                   "- X", like every banner in the app — no count
-                  text on the right. The above-par health figure
-                  lives inside the expanded group (below), not in
-                  the header. No ⓘ here: expanding the group
-                  already shows its items. */}
+                  text on the right. The count is the section's
+                  items in the CURRENT view (Derek's request):
+                  the Short list shows its own smaller count,
+                  not the full manifest section's — the full
+                  section total only appears in All items, and
+                  in the expanded group's "of N" line below. The
+                  above-par health figure lives inside the
+                  expanded group (below), not in the header.
+                  No ⓘ here: expanding the group already shows
+                  its items. Template-led rebuild (2026-11-27):
+                  the header is now one of the template's
+                  borderless dark cards, and the category dot
+                  grew into the template's tinted category chip
+                  wearing the section's initial. */}
               <Chevron collapsed={!isOpen} />
-              <span
-                aria-hidden="true"
-                className="h-3.5 w-3.5 shrink-0 rounded-full"
-                style={{
-                  backgroundColor: catColor(business.colors, g.name),
-                }}
+              <BitCatChip
+                color={catColor(business.colors, g.name)}
+                name={g.name}
               />
               <span
                 className="min-w-0 flex-1 truncate font-bold"
@@ -6815,64 +14955,177 @@ function InventoryTab({
                       ? 20
                       : g.name.length <= 25
                         ? 15
-                        : 13,
+                        : 14,
                 }}
               >
-                {g.name} - {totalInGroup}
+                {g.name} - {g.items.length}
               </span>
             </button>
             {isOpen && (
               <div className="mt-1 flex flex-col gap-1">
-                {totalInGroup > 0 && (
-                  <p
-                    className="px-2 pt-0.5 text-xs font-bold"
-                    style={{ color: fracStyle.color }}
-                  >
-                    {abovePar} of {totalInGroup} above par
-                  </p>
-                )}
+                {totalInGroup > 0 &&
+                  (isTfs ? (
+                    <p
+                      className="px-2 pt-0.5 text-xs font-bold"
+                      style={{ color: "var(--dim)" }}
+                    >
+                      {
+                        allItems.filter(
+                          (i) =>
+                            sectionOf(i) === g.name && i.neededQty > 0,
+                        ).length
+                      }{" "}
+                      of {totalInGroup} on the order list
+                    </p>
+                  ) : (
+                    <p
+                      className="px-2 pt-0.5 text-xs font-bold"
+                      style={{ color: fracStyle.color }}
+                    >
+                      {abovePar} of {totalInGroup} above par
+                    </p>
+                  ))}
                 {shown.length === 0 && (
                   <p className="px-2 py-1.5 text-sm text-[var(--dim)]">
                     No items in this category yet.
                   </p>
                 )}
                 {shown.map((it) => {
-                  const status =
-                    it.onHand <= 0
+                  // Full-manifest rows (Beta 0.32): a manifest-only
+                  // item is a catalogue entry, not stocked — no
+                  // steppers, no par, no expiry. Its one action is
+                  // "Add to list", which puts it on the hall's
+                  // list in its category (the same pop-up the
+                  // search matches use).
+                  if (hasManifest && !it.onList) {
+                    return (
+                      <div
+                        key={it.id}
+                        className="flex gap-3 rounded-3xl px-3 py-2.5"
+                        style={{
+                          backgroundColor: "var(--surface)",
+                        }}
+                      >
+                        <BitCatChip
+                          color={catColor(business.colors, groupOf(it))}
+                          name={groupOf(it)}
+                        />
+                        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                        <div className="min-w-0 flex-1 basis-full">
+                          {/* Item name sized to its row
+                              (Derek's request): FitItemName
+                              grows the font up to the category
+                              font size at most (18px, a bit under the category size), and
+                              shrinks so it fits the row width
+                              in full. */}
+                          <div className="flex min-w-0 items-start gap-1">
+                            <div className="min-w-0 flex-1">
+                              <FitItemName
+                                text={`${it.starred ? "★ " : ""}${it.name}`}
+                              />
+                            </div>
+                            <TagChips tags={it.tags} />
+                          </div>
+                          <p className="text-xs text-[var(--dim)]">
+                            {groupOf(it)}
+                            {it.sku ? ` · Material # ${it.sku}` : ""}
+                            {` · ${it.unit}`}
+                          </p>
+                        </div>
+                        <span
+                          className="shrink-0 rounded-full px-2 py-0.5 text-[13px] font-bold"
+                          style={{
+                            backgroundColor: "var(--unknown-bg)",
+                            color: "var(--unknown-text)",
+                          }}
+                        >
+                          In the manifest
+                        </span>
+                        <BitItemEditButton item={it} onEdit={setEditItem} />
+                        <button
+                          type="button"
+                          aria-label={`Add ${it.name} to the list`}
+                          className="shrink-0 rounded-full px-3 py-1.5 text-xs font-bold"
+                          style={{
+                            backgroundColor: "var(--accent)",
+                            color: "var(--accent-text)",
+                          }}
+                          onClick={() => setListPopupItem(it)}
+                        >
+                          Add to list
+                        </button>
+                        </div>
+                      </div>
+                    );
+                  }
+                  // TFS has no par status (Beta 0.24): an item is
+                  // out or in stock, and its order-list amount
+                  // shows as its own pill.
+                  const status = isTfs
+                    ? it.onHand <= 0
+                      ? "out"
+                      : "ok"
+                    : it.onHand <= 0
                       ? "out"
                       : it.onHand <= it.par
                         ? "low"
                         : "ok";
+                  const needsOrder = isTfs && it.neededQty > 0;
                   return (
                     <div
                       key={it.id}
-                      className="flex items-center gap-2 rounded-xl border px-2 py-1.5"
+                      className="flex gap-3 rounded-3xl px-3 py-2.5"
                       style={{
-                        borderColor: "var(--border)",
                         backgroundColor: "var(--surface)",
                       }}
                     >
-                      <div className="min-w-0 flex-1">
-                        <p className="text-sm font-semibold leading-tight">
-                          {it.name}
+                      <BitCatChip
+                        color={catColor(business.colors, groupOf(it))}
+                        name={groupOf(it)}
+                      />
+                      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                      <div className="min-w-0 flex-1 basis-full">
+                        {/* Item name sized to its row — see
+                            the manifest row above. */}
+                        <div className="flex min-w-0 items-start gap-1">
+                          <div className="min-w-0 flex-1">
+                            <FitItemName text={it.name} />
+                          </div>
                           <TagChips tags={it.tags} />
-                        </p>
+                        </div>
                         <p className="text-xs text-[var(--dim)]">
-                          <button
-                            type="button"
-                            aria-label={`Set par level for ${it.name}`}
-                            aria-expanded={parEditId === it.id}
-                            className="font-bold underline"
-                            style={{ color: "var(--accent)" }}
-                            onClick={() =>
-                              setParEditId(
-                                parEditId === it.id ? null : it.id,
-                              )
-                            }
-                          >
-                            Par {it.par}
-                          </button>{" "}
-                          · {groupOf(it)}
+                          {isTfs ? (
+                            needsOrder ? (
+                              <>
+                                <span
+                                  className="font-bold"
+                                  style={{ color: "var(--amber)" }}
+                                >
+                                  Need {fmtCount(it.neededQty)}
+                                </span>{" "}
+                                ·{" "}
+                              </>
+                            ) : null
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                aria-label={`Set par level for ${it.name}`}
+                                aria-expanded={parEditId === it.id}
+                                className="font-bold underline"
+                                style={{ color: "var(--accent)" }}
+                                onClick={() =>
+                                  setParEditId(
+                                    parEditId === it.id ? null : it.id,
+                                  )
+                                }
+                              >
+                                Par {it.par}
+                              </button>{" "}
+                              ·{" "}
+                            </>
+                          )}
+                          {groupOf(it)}
                           {it.supplier ? ` · ${it.supplier}` : ""}
                           {it.sku ? ` · SKU ${it.sku}` : ""}
                           {/* This item's own last-counted date
@@ -6880,10 +15133,10 @@ function InventoryTab({
                               snapshots; absent until a finished
                               check has counted it. */}
                           {it.lastCountedAt
-                            ? ` · Counted ${new Date(it.lastCountedAt).toLocaleDateString("en-CA", { month: "short", day: "numeric", year: "numeric" })}`
+                            ? ` · Counted ${fmtDateDMY(it.lastCountedAt)}`
                             : ""}
                         </p>
-                        {parEditId === it.id && (
+                        {!isTfs && parEditId === it.id && (
                           <span className="mt-1 block">
                             <ParEditor
                               itemId={it.id}
@@ -6906,77 +15159,93 @@ function InventoryTab({
                       <span
                         className="shrink-0 rounded-full px-2 py-0.5 text-[13px] font-bold"
                         style={
-                          status === "out"
+                          needsOrder
                             ? {
-                                backgroundColor: "var(--out-bg)",
-                                color: "var(--out-text)",
+                                backgroundColor: "var(--amber-soft)",
+                                color: "var(--amber)",
                               }
-                            : status === "low"
+                            : status === "out"
                               ? {
-                                  backgroundColor: "var(--amber-soft)",
-                                  color: "var(--amber)",
+                                  backgroundColor: "var(--out-bg)",
+                                  color: "var(--out-text)",
                                 }
-                              : {
-                                  backgroundColor: "var(--ok-bg)",
-                                  color: "var(--ok-text)",
-                                }
+                              : status === "low"
+                                ? {
+                                    backgroundColor: "var(--amber-soft)",
+                                    color: "var(--amber)",
+                                  }
+                                : {
+                                    backgroundColor: "var(--ok-bg)",
+                                    color: "var(--ok-text)",
+                                  }
                         }
                       >
-                        {status === "out"
-                          ? "Out"
-                          : status === "low"
-                            ? "At/below par"
-                            : "In stock"}
+                        {needsOrder
+                          ? `Need ${fmtCount(it.neededQty)}`
+                          : status === "out"
+                            ? "Out"
+                            : status === "low"
+                              ? "At/below par"
+                              : "In stock"}
                       </span>
-                      <div className="flex shrink-0 items-center gap-1">
+                      <div className="flex shrink-0 items-center gap-2">
                         <button
                           type="button"
                           aria-label={`Decrease stock for ${it.name}`}
-                          className="h-8 w-8 rounded-full text-lg font-bold"
+                          className="h-12 w-12 rounded-full text-lg font-bold"
                           style={{ backgroundColor: "var(--surface-alt)" }}
                           disabled={it.onHand <= 0}
                           onClick={() =>
-                            setCount.mutate({
+                            commitBitCount({
                               itemId: it.id,
+                              itemName: it.name,
                               onHand: it.onHand - 1,
                             })
                           }
                         >
                           −
                         </button>
-                        <span
-                          className="min-w-20 rounded-lg px-2 py-1.5 text-center text-sm font-bold"
-                          style={{
-                            backgroundColor:
-                              status === "out"
-                                ? "var(--out-bg)"
-                                : status === "low"
-                                  ? "var(--amber-soft)"
-                                  : "var(--ok-bg)",
-                            color:
-                              status === "out"
-                                ? "var(--out-text)"
-                                : status === "low"
-                                  ? "var(--amber)"
-                                  : "var(--ok-text)",
-                          }}
-                        >
-                          Stock: {fmtCount(it.onHand)} {it.unit}
+                        {/* The template's value position: the
+                            stock count as the card's big numeral
+                            (the slot the price fills on the
+                            template's Inventory cards), the unit
+                            as its small caption, the status colour
+                            carried on the numeral itself. */}
+                        <span className="min-w-14 px-1 text-center">
+                          <span
+                            className="block text-[22px] font-extrabold leading-none"
+                            style={{
+                              color:
+                                status === "out"
+                                  ? "var(--out-text)"
+                                  : status === "low"
+                                    ? "var(--amber)"
+                                    : "var(--ok-text)",
+                            }}
+                          >
+                            {fmtCount(it.onHand)}
+                          </span>
+                          <span className="mt-1 block text-[11px] font-bold text-[var(--dim)]">
+                            {it.unit} on hand
+                          </span>
                         </span>
                         <button
                           type="button"
                           aria-label={`Increase stock for ${it.name}`}
-                          className="h-8 w-8 rounded-full text-lg font-bold"
+                          className="h-12 w-12 rounded-full text-lg font-bold"
                           style={{ backgroundColor: "var(--surface-alt)" }}
                           onClick={() =>
-                            setCount.mutate({
+                            commitBitCount({
                               itemId: it.id,
+                              itemName: it.name,
                               onHand: it.onHand + 1,
                             })
                           }
                         >
                           +
                         </button>
+                      </div>
+                      <BitItemEditButton item={it} onEdit={setEditItem} />
                       </div>
                     </div>
                   );
@@ -6986,35 +15255,72 @@ function InventoryTab({
           </section>
         );
       })}
-      {filtered.length === 0 && (
-        // The no-match message names the active filter that caused
-        // it (Beta 0.05, audit #7): the search text, the
-        // "Below par only" filter, or both.
+      {!searching && filtered.length === 0 && (
+        // The empty-sections message: nothing in the inventory
+        // at all, or an empty short list. A search with no
+        // matches says so inside its own dropdown instead.
         <p className="py-4 text-center text-sm text-[var(--dim)]">
-          {items.length === 0
-            ? "No inventory items yet — add one or import a manifest."
-            : searching && belowParOnly
-              ? `No items match “${search.trim()}” with “Below par only” on.`
-              : belowParOnly
-                ? "Nothing is at or below par right now — turn off “Below par only” to see everything."
-                : `No items match “${search.trim()}”.`}
+          {allItems.length === 0
+            ? "Nothing in the inventory yet — add an item, or import a manifest from Settings."
+            : "Nothing is on the short list yet — it builds from what needs ordering and your finished checks. Tap “All items” above to see everything."}
         </p>
       )}
 
-      {/* Recent count changes (audit #5): the Inventory tab's
-          own count edits, newest first. */}
+      {/* Manifest matches while searching now render inside the
+          search bar's dropdown (see the search row above). */}
+
+      {/* Recent changes (audit #5; a dropdown titled "Recent
+          changes" by Derek's request): the Inventory tab's own
+          count edits, newest first, folded so one action at an
+          item's counter is one entry however many taps it took.
+          The dropdown is built exactly like the section
+          dropdowns above (Medical / Stationary / General
+          Supplies) — same header button, same width (Derek's
+          request: the old bordered card spanned wider than the
+          section dropdowns). */}
       {stockEvents.length > 0 && (
-        <section
-          aria-label="Recent count changes"
-          className="rounded-xl border p-3"
-          style={{
-            borderColor: "var(--border)",
-            backgroundColor: "var(--surface)",
-          }}
-        >
-          <h3 className="text-base font-bold">Recent count changes</h3>
-          <div className="mt-1 flex flex-col">
-            {stockEvents.map((e) => (
+        <section aria-label="Recent changes">
+          <button
+            type="button"
+            aria-expanded={recentOpen}
+            aria-controls="bit-recent-changes"
+            onClick={() => setRecentOpen((o) => !o)}
+            className="flex w-full items-center gap-2.5 rounded-3xl px-3.5 py-3 text-left"
+            style={{
+              backgroundColor: "var(--surface)",
+            }}
+          >
+            <Chevron collapsed={!recentOpen} />
+            <BitIconChip tint="purple" kind="receipt" size={36} />
+            <span
+              className="min-w-0 flex-1 truncate font-bold"
+              style={{ fontSize: 20 }}
+            >
+              Recent changes - {stockEvents.length}
+            </span>
+          </button>
+          {recentOpen && (
+          <div id="bit-recent-changes" className="mt-1 flex flex-col px-1">
+            {stockEvents.map((e) => {
+              // The shift stamp (Derek, 2026-11-19): beside
+              // the entry's time and date, the shift that was
+              // on duty when the change was made — from the
+              // business's shift rotation for the change's
+              // day (shiftOnDuty; the day/morning crew when
+              // the rotation names several), lettered and
+              // coloured with the same shift colours as the
+              // Inventory Checks calendar. No rotation
+              // entered, no stamp: the shift isn't known.
+              const changeShift = shiftOnDuty(
+                business.shiftRotation,
+                new Date(e.createdAt),
+              );
+              const changeShiftLetter = changeShift
+                ? (changeShift.split("/")[0] ?? null)
+                : null;
+              const changeShiftColors =
+                shiftColorVars(changeShiftLetter);
+              return (
               <div
                 key={e.id}
                 className={`flex flex-wrap items-baseline justify-between gap-2 border-b py-1.5 last:border-b-0 ${e.undone ? "opacity-55" : ""}`}
@@ -7024,7 +15330,10 @@ function InventoryTab({
                   {e.itemName}{" "}
                   <span className="font-normal text-[var(--dim)]">
                     — {e.delta >= 0 ? "+" : "−"}
-                    {fmtCount(Math.abs(e.delta))} from a count edit
+                    {fmtCount(Math.abs(e.delta))} ·{" "}
+                    {e.source === "voice_count"
+                      ? "Voice entry"
+                      : "Manual entry"}
                     <ActorTag actor={e.actor} permanent={e.permanent} />
                   </span>
                   {e.undone && (
@@ -7037,10 +15346,23 @@ function InventoryTab({
                   <span className="text-xs text-[var(--dim)]">
                     {roundDate(e.createdAt)}
                   </span>
+                  {changeShiftLetter && (
+                    <span
+                      className="text-xs font-bold"
+                      style={{
+                        color:
+                          changeShiftColors?.fg ?? "var(--dim)",
+                      }}
+                    >
+                      Shift {changeShiftLetter}
+                    </span>
+                  )}
                 </span>
               </div>
-            ))}
+              );
+            })}
           </div>
+          )}
         </section>
       )}
 
@@ -7052,11 +15374,30 @@ function InventoryTab({
           wasteLog={wasteLog}
         />
       )}
+
+      {/* The add-to-list pop-up for a manifest item picked from
+          search (no par step for TFS). */}
+      {listPopupItem && (
+        <AddToListPopup
+          item={listPopupItem}
+          noPar={isTfs}
+          onClose={() => setListPopupItem(null)}
+        />
+      )}
+      {editItem && (
+        <EditBitItemPopup
+          item={editItem}
+          categories={business.categories}
+          skuLabel={business.usesRequisition ? "Material #" : "SKU"}
+          noPar={isTfs}
+          onClose={() => setEditItem(null)}
+        />
+      )}
     </div>
   );
 }
 
-// ---- Requisition tab (requisition businesses only) -----
+// ---- Requisition tab (TFS SOG F-SUPP, requisition businesses only) -----
 
 interface ReqBuildLine {
   key: string;
@@ -7075,43 +15416,156 @@ interface ReqBuildLine {
   manual: boolean;
 }
 
+/* The visual-viewport pinning this pop-up's shell needs lives
+   in the shared TopPopupShell (TopPopup.tsx) — the same shell
+   every pop-up in the app uses. */
+
 /**
  * The requisition review pop-up (the submission flow): opens the
- * moment an inventory check finishes on a requisition
- * business, showing the filled requisition form built from the items the
- * check left at or below par. The header boxes and the typed
- * initials can be adjusted right here — the preview rebuilds to
- * match, so what is reviewed is what gets saved — and "Approve &
- * save form" records the requisition as sent with exactly this
- * form saved on it (approveBitRequisitionForm), so the
- * Requisition tab's Download PDF button serves the approved
- * copy. "Not yet" closes the pop-up without saving anything; the
- * draft still waits in the Requisition tab.
+ * moment an inventory check finishes on the TFS requisition
+ * business, showing the filled REQ form built from the items the
+ * check left at or below par. The header boxes (Division / D.O.)
+ * and the D.O.'s typed initials can be adjusted right here — the
+ * preview rebuilds to match, so what is reviewed is what gets
+ * saved — and "Go to email" records the requisition as sent
+ * with exactly this form saved on it
+ * (approveBitRequisitionForm), so the Requisition tab's Download
+ * PDF button serves the saved copy. There is no approver
+ * (District Chief) field on this send-off. Above the form sits
+ * a review box — "Review before populating email." — listing
+ * recommendations drawn from this requisition (a resubmitted
+ * line suggests ordering more; a line with no Material # is
+ * flagged), its bullet list scrolling inside its own capped
+ * area when long so the form and buttons stay reachable. The
+ * D.O. Name field offers a dropdown of the names remembered
+ * for this business, at the same width as the Division
+ * dropdown. The ✕ in the header row closes the pop-up without
+ * saving anything; the draft still waits in the Requisition
+ * tab.
+ * The pop-up uses the app's shared shell (TopPopupShell in
+ * TopPopup.tsx): it opens at the top of the screen, is pinned
+ * to the visual viewport, and is itself the scroll container,
+ * so the whole pop-up — down to the bottom buttons — stays
+ * reachable on a phone, including while the on-screen
+ * keyboard is open for the initials field.
+ * The form preview itself starts collapsed behind its
+ * "Preview form" button (Derek, 2026-11-19): the button
+ * expands and collapses it, and tapping into any typing box
+ * in the pop-up (D.O. name, D.O. initials, Filled by
+ * initials, Notes) collapses it automatically so the field
+ * and the keyboard have the room.
  */
 function ReqFormReviewPopup({
   business,
   lines,
+  shift,
+  editingRequisitionId,
+  savedFillout,
   onClose,
   onApproved,
 }: {
   business: BitBusiness;
   lines: ReqBuildLine[];
+  /** The shift that ran the check this requisition is being
+      finished from — recorded on the requisition so the
+      Requisitions tab files it under that shift's folder. */
+  shift: string | null;
+  /** The outstanding requisition this check is editing, when
+      the day was entered through that requisition's Edit
+      button: approving updates and re-sends THAT requisition
+      instead of being blocked as a duplicate of it. Null for
+      a fresh check's first send. */
+  editingRequisitionId?: number | null;
+  /** The fill-out retained on the requisition being edited
+      (Derek, 2026-11-19): when the review stage is finishing
+      the edit of a requisition whose form was already filled
+      out and saved once, the pop-up opens AUTO-POPULATED
+      with that saved fill-out — Division, D.O. name, D.O.
+      initials, Notes, Filled by initials — so none of it has
+      to be re-entered. Null for a fresh requisition, whose
+      pop-up opens blank exactly as before. */
+  savedFillout?: {
+    division: string | null;
+    doName: string | null;
+    doInitials: string | null;
+    notes: string | null;
+    filledByInitials: string | null;
+  } | null;
   onClose: () => void;
   onApproved: (reqNo: string) => void;
 }) {
-  const reqCode = reqCodeOf(business);
-  const reqNo = reqNoToday(business);
-  const [division, setDivision] = useState(business.division ?? "");
-  const [preparerName, setPreparerName] = useState(business.preparerName ?? "");
-  const [approver, setApprover] = useState(business.approverName ?? "");
+  const [division, setDivision] = useState(
+    savedFillout?.division ?? business.division ?? "",
+  );
+  // The D.O. Name starts BLANK in a fresh requisition's
+  // review pop-up (Derek, 2026-11-19): the business's
+  // recorded Duty Officer name is NOT pre-populated — the
+  // name is typed (or picked from the remembered-names
+  // dropdown) fresh for this requisition, so a previous
+  // D.O.'s name never rides onto a new form unnoticed.
+  // Approving still records the typed name on the business,
+  // exactly as before; it just never fills itself in. The
+  // one exception is the edit of an already-saved
+  // requisition: its own saved name pre-fills (savedFillout
+  // above), because that name belongs to THIS form.
+  const [doName, setDoName] = useState(savedFillout?.doName ?? "");
   // Typed initials that "sign" the form, exactly as in the
   // Requisition tab: rendered in cursive into the signature
-  // boxes; blank leaves that box blank. Not saved anywhere.
-  const [preparerInitials, setPreparerInitials] = useState("");
-  const [approverInitials, setApproverInitials] = useState("");
+  // box; blank leaves that box blank. On approve they are
+  // retained on the requisition with the rest of the
+  // fill-out, so an edit of that requisition pre-fills them.
+  // No approver initials here — the District Chief signs on
+  // their end when they receive the form.
+  const [doInitials, setDoInitials] = useState(
+    savedFillout?.doInitials ?? "",
+  );
+  // The form's bottom section (Derek, 2026-11-19): optional
+  // Notes for the form's Notes field, and the typed initials
+  // of the person who filled out the requisition, signed into
+  // the form's "Filled by" box the same cursive way. Both
+  // optional; blank leaves that part of the form blank. Both
+  // are retained on the requisition at approve time, like
+  // the D.O. initials above.
+  const [notes, setNotes] = useState(savedFillout?.notes ?? "");
+  const [filledByInitials, setFilledByInitials] = useState(
+    savedFillout?.filledByInitials ?? "",
+  );
+  // The width of the row the D.O. signature box sits in,
+  // measured so the cursive lettering can be capped at that
+  // box's inner width (the row's width less the box's own
+  // padding and border) from the first render.
+  const sigRowRef = useRef<HTMLDivElement | null>(null);
+  const [sigRowW, setSigRowW] = useState(0);
+  useEffect(() => {
+    const el = sigRowRef.current;
+    if (!el) return;
+    const update = () => setSigRowW(el.clientWidth);
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  // The form preview starts COLLAPSED in the review pop-up
+  // (Derek, 2026-11-19): its "Preview form" button expands
+  // it, the button (then "Hide form preview") collapses it
+  // again, and tapping into any typing box in the pop-up —
+  // the D.O. name, the D.O. initials, the Filled by initials
+  // or the Notes field — collapses it automatically so the
+  // field and the on-screen keyboard have the room.
+  const [formExpanded, setFormExpanded] = useState(false);
+  const collapseFormOnFocus = () => setFormExpanded(false);
   const [approveError, setApproveError] = useState<string | null>(null);
+  // Multi-page forms (Derek, 2026-11-19): the preview can be
+  // swiped left / right to turn its pages. The page count
+  // comes back with each built preview; the page showing is
+  // this state, fed back to the viewer as its initial page
+  // (the viewer is remounted per page — its own prev / next
+  // buttons keep working between swipes).
+  const [previewPages, setPreviewPages] = useState(1);
+  const [previewPage, setPreviewPage] = useState(1);
+  const swipeRef = useRef<{ x: number; y: number } | null>(null);
   const urlRef = useRef<string | null>(null);
   const seqRef = useRef(0);
 
@@ -7119,6 +15573,27 @@ function ReqFormReviewPopup({
   const linesKey = formLines
     .map((l) => `${l.name}:${l.qty}:${l.unit}`)
     .join("|");
+
+  // Recommendations for the review box, drawn from this
+  // requisition itself: a resubmitted line (ordered on the last
+  // requisition but never received — the SOG has no back
+  // orders) suggests ordering more of it this time, and a line
+  // with no Material # goes out with that box blank on the
+  // form. Nothing else is inferred; when neither applies the
+  // box shows its heading alone.
+  const recommendations: string[] = [];
+  for (const l of formLines) {
+    if (l.resubmitted) {
+      recommendations.push(
+        `Consider ordering more of ${l.name} — it was ordered on the last requisition but never arrived, so it is going out again.`,
+      );
+    }
+    if (!l.materialNo) {
+      recommendations.push(
+        `${l.name} has no Material # recorded — that box will be blank on the form.`,
+      );
+    }
+  }
 
   // Build (and rebuild) the preview of the filled form from the
   // header and initials exactly as they stand, debounced so
@@ -7131,11 +15606,13 @@ function ReqFormReviewPopup({
           const res = await api.getBitRequisitionFormPdf({
             businessId: business.id,
             division: division.trim() || null,
-            preparerName: preparerName.trim() || null,
-            approverName: approver.trim() || null,
-            preparerSignaturePng: await renderSignaturePng(preparerInitials),
-            approverSignaturePng:
-              await renderSignaturePng(approverInitials),
+            dutyOfficerName: doName.trim() || null,
+            approverName: null,
+            doSignaturePng: await renderSignaturePng(doInitials),
+            approverSignaturePng: null,
+            notes: notes.trim() || null,
+            filledBySignaturePng:
+              await renderSignaturePng(filledByInitials),
             lines: formLines.map((l) => ({
               name: l.name,
               materialNo: l.materialNo,
@@ -7159,6 +15636,8 @@ function ReqFormReviewPopup({
           if (urlRef.current) URL.revokeObjectURL(urlRef.current);
           urlRef.current = url;
           setPreviewUrl(url);
+          setPreviewPages(Math.max(1, res.pageCount || 1));
+          setPreviewPage(1);
           setPreviewError(null);
         } catch {
           if (seqRef.current === seq) {
@@ -7169,15 +15648,7 @@ function ReqFormReviewPopup({
     }, 450);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    business.id,
-    division,
-    preparerName,
-    approver,
-    preparerInitials,
-    approverInitials,
-    linesKey,
-  ]);
+  }, [business.id, division, doName, doInitials, notes, filledByInitials, linesKey]);
 
   useEffect(
     () => () => {
@@ -7191,10 +15662,19 @@ function ReqFormReviewPopup({
       await api.approveBitRequisitionForm({
         businessId: business.id,
         division: division.trim() || null,
-        preparerName: preparerName.trim() || null,
-        approverName: approver.trim() || null,
-        preparerSignaturePng: await renderSignaturePng(preparerInitials),
-        approverSignaturePng: await renderSignaturePng(approverInitials),
+        dutyOfficerName: doName.trim() || null,
+        approverName: null,
+        shift,
+        editingRequisitionId: editingRequisitionId ?? null,
+        doSignaturePng: await renderSignaturePng(doInitials),
+        approverSignaturePng: null,
+        notes: notes.trim() || null,
+        filledBySignaturePng:
+          await renderSignaturePng(filledByInitials),
+        // The typed initials themselves, retained on the
+        // requisition so an edit pre-fills them.
+        doInitials: doInitials.trim() || null,
+        filledByInitials: filledByInitials.trim() || null,
         lines: formLines.map((l) => ({
           itemId: l.itemId,
           name: l.name,
@@ -7210,12 +15690,12 @@ function ReqFormReviewPopup({
         onApproved(res.reqNo);
       } else {
         setApproveError(
-          res.error ?? "The form couldn't be approved. Try again.",
+          res.error ?? "The form couldn't be saved. Try again.",
         );
       }
     },
     onError: () =>
-      setApproveError("The form couldn't be approved. Try again."),
+      setApproveError("The form couldn't be saved. Try again."),
   });
 
   const fieldCls =
@@ -7226,30 +15706,85 @@ function ReqFormReviewPopup({
   } as const;
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-end justify-center p-4 sm:items-center"
-      style={{ backgroundColor: "rgba(0, 0, 0, 0.45)" }}
-      onClick={onClose}
-    >
+    <TopPopupShell onBackdropClick={onClose}>
       <div
         role="dialog"
         aria-modal="true"
         aria-label="Review the requisition form"
-        className="max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-2xl border p-4"
+        className="w-full max-w-lg rounded-2xl border p-4 pb-5"
         style={{
           borderColor: "var(--border)",
           backgroundColor: "var(--surface)",
         }}
         onClick={(e) => e.stopPropagation()}
       >
-        <h3 className="text-base font-bold">Review the requisition form</h3>
-        <p className="mt-1 text-sm text-[var(--dim)]">
-          The inventory check is finished. The {formLines.length}{" "}
-          item{formLines.length === 1 ? "" : "s"} it left at or below
-          par are on the filled requisition form for Requisition {reqNo} —
-          {business.name}. Check the form over; approving saves
-          it and records the requisition as sent.
-        </p>
+        <div className="flex items-start justify-between gap-2">
+          <h3 className="text-base font-bold">
+            Review the requisition form
+          </h3>
+          <button
+            type="button"
+            aria-label="Close without sending"
+            onClick={onClose}
+            className="-mr-2 -mt-2 flex h-12 w-12 shrink-0 items-center justify-center rounded-full text-xl leading-none"
+            style={{ color: "var(--dim)" }}
+          >
+            ✕
+          </button>
+        </div>
+        {/* No intro / status text here (Derek's request): the
+            pop-up opens straight on the review box and the
+            form — nothing saying the check is finished or how
+            many items it flagged. */}
+        {/* Review box (Derek's request): the "Review before
+            populating email." heading with this requisition's
+            recommendation bullets under it. The bullet list is
+            capped and scrolls inside its own area, so a long
+            list never pushes the form or the buttons out of
+            reach; with no recommendations the heading stands
+            alone. */}
+        <div
+          className="mt-3 rounded-3xl border p-4"
+          style={{
+            borderColor: "var(--border)",
+            backgroundColor: "var(--surface-alt)",
+          }}
+        >
+          <p className="text-sm font-bold">
+            Review before populating email.
+          </p>
+          {recommendations.length > 0 && (
+            <ul className="mt-1 max-h-32 list-disc space-y-0.5 overflow-y-auto overscroll-contain py-0.5 pl-5 pr-1 text-sm [-webkit-overflow-scrolling:touch] [touch-action:pan-y]">
+              {recommendations.map((r) => (
+                <li key={r}>{r}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+        {/* The form preview's collapse toggle (Derek,
+            2026-11-19): the form starts collapsed; this button
+            expands it and collapses it again. Typing in any
+            box below collapses it on its own (see the fields'
+            onFocus). */}
+        <div className="mt-3">
+          <button
+            type="button"
+            aria-expanded={formExpanded}
+            aria-label={
+              formExpanded
+                ? "Hide form preview"
+                : "Preview form"
+            }
+            onClick={() => setFormExpanded((v) => !v)}
+            className="rounded-full px-4 py-2 text-sm font-bold"
+            style={{
+              backgroundColor: "var(--surface-alt)",
+              color: "var(--text)",
+            }}
+          >
+            {formExpanded ? "Hide form preview" : "Preview form"}
+          </button>
+        </div>
         {previewError ? (
           <p
             role="alert"
@@ -7258,126 +15793,190 @@ function ReqFormReviewPopup({
             {previewError}
           </p>
         ) : previewUrl ? (
-          <PdfViewer
-            src={previewUrl}
-            ariaLabel="Filled requisition form preview"
-            className="mt-2 w-full rounded-lg border"
-            style={{ borderColor: "var(--border)", height: 360 }}
-          />
+          formExpanded ? (
+          <div
+            onTouchStart={(e) => {
+              const t = e.touches[0];
+              if (t) swipeRef.current = { x: t.clientX, y: t.clientY };
+            }}
+            onTouchEnd={(e) => {
+              const start = swipeRef.current;
+              swipeRef.current = null;
+              const t = e.changedTouches[0];
+              if (!start || !t || previewPages <= 1) return;
+              const dx = t.clientX - start.x;
+              const dy = t.clientY - start.y;
+              // A page turn is a clear horizontal swipe, not
+              // a scroll: mostly sideways and far enough.
+              if (Math.abs(dx) < 48 || Math.abs(dx) < Math.abs(dy) * 1.5)
+                return;
+              setPreviewPage((p) =>
+                dx < 0
+                  ? Math.min(previewPages, p + 1)
+                  : Math.max(1, p - 1),
+              );
+            }}
+          >
+            <PdfViewer
+              key={previewPage}
+              src={previewUrl}
+              initialPage={previewPage}
+              ariaLabel="Filled requisition form preview"
+              className="mt-2 w-full rounded-lg border"
+              style={{ borderColor: "var(--border)", height: 360 }}
+            />
+            {previewPages > 1 && (
+              <p className="mt-1 text-center text-xs text-[var(--dim)]">
+                Swipe left or right across the form to turn its
+                pages.
+              </p>
+            )}
+          </div>
+          ) : null
         ) : (
           <p className="mt-2 text-sm text-[var(--dim)]">
             Building the filled form…
           </p>
         )}
+        {/* Division and D.O. Name: equal halves of the row —
+            both boxes fill their column at the same length
+            (Derek, 2026-11-19: the D.O. box was bigger than
+            the Division box). The D.O. field keeps its
+            remembered-names dropdown; its type area starts
+            blank (see doName above). */}
         <div className="mt-3 grid grid-cols-2 gap-2">
-          <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
+          <label className="flex min-w-0 flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
             Division
             <DivisionSelect value={division} onChange={setDivision} />
           </label>
+          <label className="flex min-w-0 flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
+            D.O. Name
+            <DutyOfficerNameField
+              value={doName}
+              onChange={setDoName}
+              names={business.dutyOfficerNames}
+              fieldProps={{
+                ...FIELDS.approveBitRequisitionForm.dutyOfficerName,
+                onFocus: collapseFormOnFocus,
+              }}
+              inputClassName={fieldCls}
+              inputStyle={fieldStyle}
+            />
+          </label>
+        </div>
+        {/* Signature: the D.O.'s typed-initials box, as in the
+            Requisition tab — what is typed here signs the saved
+            form in a generic cursive. The approver signature box
+            stays blank on this form for the District Chief. The
+            type box holds up to 20 characters (Derek's request).
+            The preview box below is the SAME SIZE as that type
+            box (Derek, 2026-11-19, superseding the earlier
+            hug-the-lettering sizing, which left the visible
+            preview box far bigger than the box the initials
+            are typed into): same full-row width, same height
+            as the input (its 24px line + py-2 padding + border
+            = 42px), and the cursive is sized to fit inside it
+            with clear margin. The form is signed the same way. */}
+        <div className="mt-3">
+          <div ref={sigRowRef}>
+            <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
+              D.O. Initials
+              <input
+                {...FIELDS.approveBitRequisitionForm.doInitials}
+                value={doInitials}
+                aria-label="Duty Officer initials"
+                onFocus={collapseFormOnFocus}
+                onChange={(e) => setDoInitials(e.target.value)}
+                placeholder="Type initials"
+                className="rounded-lg border px-3 py-2 text-base font-normal text-[var(--text)]"
+                style={fieldStyle}
+                autoComplete="off"
+              />
+            </label>
+            <div
+              aria-label="Duty Officer signature"
+              className="mt-1 flex h-[42px] w-full items-center overflow-hidden rounded-lg border px-3"
+              style={{
+                borderColor: "var(--border)",
+                backgroundColor: "var(--surface-alt)",
+              }}
+            >
+              {doInitials.trim() ? (
+                <SignaturePreview
+                  text={doInitials.trim()}
+                  inkTarget={20}
+                  maxFont={24}
+                  capWidth={sigRowW > 0 ? sigRowW - 26 : undefined}
+                />
+              ) : (
+                <span className="text-sm text-[var(--dim)]">
+                  D.O. Signature
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+        {/* The form's bottom section (Derek, 2026-11-19):
+            optional Notes for the form's Notes field, and a
+            Filled by initials box signed the same cursive way
+            into the form's "Filled by" box. The form's bottom
+            date spot is filled with the same date as the top
+            one by the form builder — nothing to type for it.
+            The Filled by preview box is EXACTLY the D.O.
+            preview box (Derek, 2026-11-19): same size as its
+            type box (full-row width, 42px tall) and the same
+            cursive sizing, so the two signature boxes in this
+            pop-up match each other precisely. */}
+        <div className="mt-3">
           <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
-            Prepared by
+            Notes (optional)
             <input
-              value={preparerName}
-              aria-label="Preparer name"
-              onChange={(e) => setPreparerName(e.target.value)}
-              placeholder="Not set yet"
-              className={fieldCls}
+              {...FIELDS.approveBitRequisitionForm.notes}
+              value={notes}
+              aria-label="Notes for the requisition form"
+              onFocus={collapseFormOnFocus}
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="Anything to note on the form"
+              className="rounded-lg border px-3 py-2 text-base font-normal text-[var(--text)]"
               style={fieldStyle}
               autoComplete="off"
             />
           </label>
         </div>
-        <label className="mt-2 flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
-          Approver
-          <input
-            value={approver}
-            aria-label="Approver name"
-            onChange={(e) => setApprover(e.target.value)}
-            placeholder="Not recorded yet"
-            className={fieldCls}
-            style={fieldStyle}
-            autoComplete="off"
-          />
-        </label>
-        {approver.trim() &&
-          preparerName.trim() &&
-          approver.trim().toLowerCase() ===
-            preparerName.trim().toLowerCase() && (
-            <p
-              role="alert"
-              className="mt-1 text-xs font-semibold text-[var(--red)]"
-            >
-              The approver must be different from the preparer who
-              prepared the requisition.
-            </p>
-          )}
-        {!approver.trim() && (
-          <p className="mt-1 text-xs text-[var(--dim)]">
-            An approver is required before the form can be approved.
-          </p>
-        )}
-        {/* Signatures: the same typed-initials boxes as the
-            Requisition tab — what is typed here signs the saved
-            form in a generic cursive. */}
-        <div className="mt-3 grid grid-cols-2 gap-2">
+        <div className="mt-3">
           <div>
             <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
-              Preparer initials
+              Filled by — Initials
               <input
-                value={preparerInitials}
-                aria-label="Preparer initials"
-                onChange={(e) => setPreparerInitials(e.target.value)}
+                {...FIELDS.approveBitRequisitionForm.filledByInitials}
+                value={filledByInitials}
+                aria-label="Filled by initials"
+                onFocus={collapseFormOnFocus}
+                onChange={(e) => setFilledByInitials(e.target.value)}
                 placeholder="Type initials"
-                maxLength={8}
-                className={fieldCls}
+                className="rounded-lg border px-3 py-2 text-base font-normal text-[var(--text)]"
                 style={fieldStyle}
                 autoComplete="off"
               />
             </label>
             <div
-              aria-label="Preparer signature"
-              className="mt-1 flex min-h-12 items-center overflow-hidden rounded-lg border px-2"
+              aria-label="Filled by signature"
+              className="mt-1 flex h-[42px] w-full items-center overflow-hidden rounded-lg border px-3"
               style={{
                 borderColor: "var(--border)",
                 backgroundColor: "var(--surface-alt)",
               }}
             >
-              {preparerInitials.trim() ? (
-                <SignaturePreview text={preparerInitials.trim()} />
+              {filledByInitials.trim() ? (
+                <SignaturePreview
+                  text={filledByInitials.trim()}
+                  inkTarget={20}
+                  maxFont={24}
+                  capWidth={sigRowW > 0 ? sigRowW - 26 : undefined}
+                />
               ) : (
-                <span className="text-xs text-[var(--dim)]">
-                  Preparer signature
-                </span>
-              )}
-            </div>
-          </div>
-          <div>
-            <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
-              Approver Initials
-              <input
-                value={approverInitials}
-                aria-label="Approver initials"
-                onChange={(e) => setApproverInitials(e.target.value)}
-                placeholder="Type initials"
-                maxLength={8}
-                className={fieldCls}
-                style={fieldStyle}
-                autoComplete="off"
-              />
-            </label>
-            <div
-              aria-label="Approver signature"
-              className="mt-1 flex min-h-12 items-center overflow-hidden rounded-lg border px-2"
-              style={{
-                borderColor: "var(--border)",
-                backgroundColor: "var(--surface-alt)",
-              }}
-            >
-              {approverInitials.trim() ? (
-                <SignaturePreview text={approverInitials.trim()} />
-              ) : (
-                <span className="text-xs text-[var(--dim)]">
-                  Approver Signature
+                <span className="text-sm text-[var(--dim)]">
+                  Filled by Signature
                 </span>
               )}
             </div>
@@ -7396,17 +15995,6 @@ function ReqFormReviewPopup({
             type="button"
             className="rounded-full px-4 py-2 text-sm font-bold"
             style={{
-              backgroundColor: "var(--surface-alt)",
-              color: "var(--text)",
-            }}
-            onClick={onClose}
-          >
-            Not yet
-          </button>
-          <button
-            type="button"
-            className="rounded-full px-4 py-2 text-sm font-bold"
-            style={{
               backgroundColor: "var(--accent)",
               color: "var(--accent-text)",
             }}
@@ -7416,15 +16004,15 @@ function ReqFormReviewPopup({
               approve.mutate();
             }}
           >
-            {approve.isPending ? "Saving…" : "Approve & save form"}
+            {approve.isPending ? "Saving…" : "Go to email"}
           </button>
         </div>
       </div>
-    </div>
+    </TopPopupShell>
   );
 }
 
-/** The requisition build order: the order sequence
+/** The requisition build order: the SOG order sequence
     (category rank), then by name. */
 function reqLineCompare(a: ReqBuildLine, b: ReqBuildLine): number {
   return (
@@ -7434,42 +16022,24 @@ function reqLineCompare(a: ReqBuildLine, b: ReqBuildLine): number {
 }
 
 /**
- * The automatic part of the requisition build list, shared by
- * the Requisition tab and the post-check review pop-up so both
- * always show the same draft: items at or below par (qty =
- * order-up-to minus on hand), merged with the not-received lines
- * carried over from the last closed requisition (badged
- * "Resubmitted" — there are no back orders) and the catalogue
- * draft extras, all in the order sequence. Only items WITH
- * a par auto-appear: an item with no par set (par 0 — e.g. the
- * catalogue items) is ordered only when added by
- * hand (the tab layers those on top of this list).
+ * Merges a requisition draft's seed lines with the not-received
+ * lines carried over from the last closed requisition (badged
+ * "Resubmitted" — the SOG has no back orders) and the catalogue
+ * draft extras, all in the SOG order sequence. Shared by both
+ * seed builders below so the Requisition tab and the post-check
+ * review pop-up always show the same draft.
  */
-function buildReqAutoLines(
-  items: BitItem[],
+function mergeReqLines(
+  seed: ReqBuildLine[],
   resubmittedLines: BitState["resubmittedLines"],
   draftExtras: BitState["draftExtras"],
 ): ReqBuildLine[] {
-  const lines: ReqBuildLine[] = [];
+  const lines: ReqBuildLine[] = [...seed];
   const byItemId = new Map<number, ReqBuildLine>();
   const byName = new Map<string, ReqBuildLine>();
-  for (const it of items.filter((i) => i.par > 0 && i.onHand <= i.par)) {
-    const line: ReqBuildLine = {
-      key: `item-${it.id}`,
-      itemId: it.id,
-      name: it.name,
-      materialNo: it.sku,
-      qty: Math.max(0, it.par - it.onHand),
-      unit: it.unit,
-      category: it.category,
-      resubmittedFromLineId: null,
-      resubmitted: false,
-      draftExtraId: null,
-      manual: false,
-    };
-    lines.push(line);
-    byItemId.set(it.id, line);
-    byName.set(it.name.trim().toLowerCase(), line);
+  for (const line of lines) {
+    if (line.itemId != null) byItemId.set(line.itemId, line);
+    byName.set(line.name.trim().toLowerCase(), line);
   }
   for (const rl of resubmittedLines) {
     const match =
@@ -7513,757 +16083,501 @@ function buildReqAutoLines(
   return lines;
 }
 
-function RequisitionTab({
-  business,
-  items,
-  requisition,
-  history,
-  resubmittedLines,
-  draftExtras,
+/**
+ * The seed for the requisition build list (Beta 0.24): the
+ * amounts flagged as needed — in an inventory check (the
+ * finish response's neededItems, used by the post-check review
+ * pop-up) or standing on the items (neededQty, used by the
+ * Requisition tab) — at exactly the quantities entered. TFS
+ * doesn't count against pars: the crew walks the storage
+ * areas, enters how many of an item to order, and that number
+ * is the order quantity. (Before Beta 0.24 the seed was
+ * par-based — items at or below par at par − on hand.)
+ */
+function buildReqNeedLines(
+  items: BitItem[],
+  needs: { itemId: number; qty: number }[],
+  resubmittedLines: BitState["resubmittedLines"],
+  draftExtras: BitState["draftExtras"],
+): ReqBuildLine[] {
+  const byId = new Map(items.map((it) => [it.id, it]));
+  const seed: ReqBuildLine[] = [];
+  for (const n of needs) {
+    const it = byId.get(n.itemId);
+    if (!it || n.qty < 1) continue;
+    seed.push({
+      key: `item-${it.id}`,
+      itemId: it.id,
+      name: it.name,
+      materialNo: it.sku,
+      qty: n.qty,
+      unit: it.unit,
+      category: it.category,
+      resubmittedFromLineId: null,
+      resubmitted: false,
+      draftExtraId: null,
+      manual: false,
+    });
+  }
+  return mergeReqLines(seed, resubmittedLines, draftExtras);
+}
+
+/** The ⓘ button carrying prose guidance beside a BIT header
+    (the BitInfoListButton pattern with prose, via useHoldInfo):
+    the popup sits above the button, clamped fully on screen,
+    hold-to-show because the text runs past two rows. Its use
+    beside the "New requisition" header — carrying the
+    walk-the-storage-areas guidance — was removed in the
+    2026-11-22 header-ⓘ pass and restored the same day, that
+    removal having been meant only for the top two HIT Shopping
+    List section banners. */
+function BitInfoTextButton({
+  text,
+  ariaLabel,
 }: {
-  business: BitBusiness;
-  items: BitItem[];
-  requisition: BitRequisition | null;
-  history: BitState["requisitionHistory"];
-  resubmittedLines: BitState["resubmittedLines"];
-  draftExtras: BitState["draftExtras"];
+  text: string;
+  ariaLabel: string;
 }) {
-  const queryClient = useQueryClient();
-  const reqCode = reqCodeOf(business);
-  const reqNo = reqNoToday(business);
-  const todayLong = new Date().toLocaleDateString("en-CA", {
-    year: "numeric",
-    month: "long",
-    day: "numeric",
-  });
-
-  const [division, setDivision] = useState(business.division ?? "");
-  const [preparerName, setPreparerName] = useState(business.preparerName ?? "");
-  const [approver, setApprover] = useState(business.approverName ?? "");
-  // Typed initials that "sign" the filled requisition form: whatever is
-  // typed here is rendered in a generic cursive into the matching
-  // signature box on the downloaded form (and shown in the
-  // signature boxes below). Signing is per-download — the
-  // initials are not saved with the header details.
-  const [preparerInitials, setPreparerInitials] = useState("");
-  const [approverInitials, setApproverInitials] = useState("");
-  // Who the requisition email goes to — typed per send, not
-  // stored: the supplier's email address.
-  const [sendTo, setSendTo] = useState("");
-  const [profileMsg, setProfileMsg] = useState<string | null>(null);
-  // Pre-send completeness popup (audit #8): opened by "Mark
-  // requisition as sent" whenever a header box is unfilled. The
-  // popup carries its own approver field — a missing approver is
-  // the one gap that cannot be waived.
-  const [sendPopupOpen, setSendPopupOpen] = useState(false);
-  const [popupApprover, setPopupApprover] = useState("");
-  const [popupError, setPopupError] = useState<string | null>(null);
-  const [qtyEdits, setQtyEdits] = useState<Record<string, number>>({});
-  const [receivedEdits, setReceivedEdits] = useState<
-    Record<number, number>
-  >({});
-  const [copied, setCopied] = useState(false);
-  const [sendMsg, setSendMsg] = useState<string | null>(null);
-  const [sendError, setSendError] = useState<string | null>(null);
-  const [checkMsg, setCheckMsg] = useState<string | null>(null);
-  const [historyOpen, setHistoryOpen] = useState(false);
-  // Item search (Alpha 0.72): the ids of inventory items added to
-  // this draft by hand, the live search text, and the build-line
-  // key currently flashed (when a search result is already on the
-  // draft, tapping it again flashes its line instead of adding a
-  // duplicate).
-  const [addedIds, setAddedIds] = useState<number[]>([]);
-  const [itemSearch, setItemSearch] = useState("");
-  const [flashKey, setFlashKey] = useState<string | null>(null);
-  // The build list's category groups collapse exactly like the
-  // category groups on the Inventory tab: a set of the expanded
-  // category names, empty (all collapsed) by default. View-only —
-  // the requisition text and the send use every build line
-  // regardless of which groups are collapsed.
-  const [expanded, setExpanded] = useState<Set<string>>(new Set());
-
-  function toggleGroup(category: string) {
-    setExpanded((prev) => {
-      const next = new Set(prev);
-      if (next.has(category)) next.delete(category);
-      else next.add(category);
-      return next;
-    });
-  }
-
-  function expandGroup(category: string) {
-    setExpanded((prev) => {
-      if (prev.has(category)) return prev;
-      const next = new Set(prev);
-      next.add(category);
-      return next;
-    });
-  }
-  const flashTimer = useRef<number | null>(null);
-
-  function flashLine(key: string) {
-    setFlashKey(key);
-    if (flashTimer.current != null) {
-      window.clearTimeout(flashTimer.current);
-    }
-    flashTimer.current = window.setTimeout(() => setFlashKey(null), 1600);
-    window.setTimeout(() => {
-      document
-        .getElementById(`req-line-${key}`)
-        ?.scrollIntoView({ block: "nearest", behavior: "smooth" });
-    }, 60);
-  }
-
-  const saveProfile = useMutation({
-    mutationFn: async (vars: { approverName?: string }) =>
-      await api.updateBitRequisitionProfile({
-        businessId: business.id,
-        division: division.trim() || null,
-        preparerName: preparerName.trim() || null,
-        // The pre-send popup can supply the approver it collected.
-        approverName: (vars.approverName ?? approver).trim() || null,
-      }),
-    onSuccess: (res) => {
-      if (res.ok) {
-        setProfileMsg("Saved.");
-        void queryClient.invalidateQueries({ queryKey: ["bit"] });
-      } else {
-        // E.g. approver recorded as the preparer's own name — the
-        // server rejects it and nothing was saved.
-        setProfileMsg(res.error ?? "That didn't save. Try again.");
-      }
-    },
-    onError: () => setProfileMsg("That didn't save. Try again."),
-  });
-
-  // The build list: the shared automatic build (buildReqAutoLines
-  // — at/below-par items, resubmitted lines, catalogue draft
-  // extras) plus any items added by hand from the search.
-  const buildLines = useMemo<ReqBuildLine[]>(() => {
-    const lines = buildReqAutoLines(items, resubmittedLines, draftExtras);
-    const byItemId = new Map<number, ReqBuildLine>();
-    for (const l of lines) {
-      if (l.itemId != null) byItemId.set(l.itemId, l);
-    }
-    // Items added by hand from the search: a line each (qty 1 to
-    // start), unless the item is already on the draft.
-    for (const id of addedIds) {
-      if (byItemId.has(id)) continue;
-      const it = items.find((i) => i.id === id);
-      if (!it) continue;
-      const line: ReqBuildLine = {
-        key: `manual-${it.id}`,
-        itemId: it.id,
-        name: it.name,
-        materialNo: it.sku,
-        qty: 1,
-        unit: it.unit,
-        category: it.category,
-        resubmittedFromLineId: null,
-        resubmitted: false,
-        draftExtraId: null,
-        manual: true,
-      };
-      lines.push(line);
-      byItemId.set(it.id, line);
-    }
-    lines.sort(reqLineCompare);
-    return lines;
-  }, [items, resubmittedLines, draftExtras, addedIds]);
-
-  // The build list grouped by category for display. buildLines is
-  // already in the requisition order sequence, so first-appearance order
-  // keeps the groups in that sequence: Medical, then Stationery /
-  // Office Supplies, then Cleaning / General, then the rest.
-  const lineGroups = useMemo(() => {
-    const map = new Map<string, ReqBuildLine[]>();
-    for (const line of buildLines) {
-      const list = map.get(line.category);
-      if (list) list.push(line);
-      else map.set(line.category, [line]);
-    }
-    return [...map.entries()].map(([category, lines]) => ({
-      category,
-      lines,
-    }));
-  }, [buildLines]);
-
-  // Live search over the station's INVENTORY items only — nothing
-  // else is ever offered here — by name or by SKU / Material #,
-  // word-based so "ice pack" finds "Ice packs".
-  const searchQuery = itemSearch.trim().toLowerCase();
-  const searchResults =
-    searchQuery.length === 0
-      ? []
-      : items
-          .filter((it) => bitItemMatchesSearch(itemSearch, it.name, it.sku))
-          .slice(0, 30);
-
-  // Exactly the inventory items added from the filled requisition
-  // form the user supplied (the third file) — they carry the
-  // provenance tag; nothing else is listed in that section.
-  const filledReqItems = useMemo(
-    () =>
-      items
-        .filter((it) => it.tags.includes(FILLED_REQ_TAG))
-        .sort(
-          (a, b) =>
-            reqCategoryRank(a.category) - reqCategoryRank(b.category) ||
-            a.name.localeCompare(b.name),
-        ),
-    [items],
-  );
-  const [filledReqOpen, setFilledReqOpen] = useState(false);
-
-  // Pre-filled form scan: some halls keep a requisition form
-  // already filled in. The user uploads that file (the filled-in
-  // a filled-in requisition form (PDF) or a photo of the paper form; scanBitRequisitionForm
-  // reads it and cross-references its lines against this station's
-  // inventory list. The review in the tab lists what matched
-  // (ticked by default) and what didn't; "Add … to this
-  // requisition" puts the ticked matches onto the draft at the
-  // form's quantities. Nothing is added until that button.
-  const [formScan, setFormScan] = useState<ApiResponse<
-    typeof api,
-    "scanBitRequisitionForm"
-  > | null>(null);
-  const [formScanFile, setFormScanFile] = useState<string | null>(null);
-  const [formScanError, setFormScanError] = useState<string | null>(null);
-  const [formScanSelected, setFormScanSelected] = useState<Set<number>>(
-    new Set(),
-  );
-  const [formScanMsg, setFormScanMsg] = useState<string | null>(null);
-
-  const scanForm = useMutation({
-    mutationFn: async (vars: { dataBase64: string; mimeType: string }) =>
-      await api.scanBitRequisitionForm({
-        businessId: business.id,
-        file: vars,
-      }),
-    onSuccess: (res) => {
-      if (!res.ok) {
-        setFormScan(null);
-        setFormScanError(
-          res.error ?? "That form couldn't be scanned. Try again.",
-        );
-        return;
-      }
-      setFormScan(res);
-      setFormScanError(null);
-      setFormScanMsg(null);
-      setFormScanSelected(
-        new Set(
-          res.lines
-            .map((l) => l.matchedItemId)
-            .filter((id): id is number => id != null),
-        ),
-      );
-      // Fill any header box the form can fill and this draft
-      // hasn't yet — the form's own Division / preparer / approver.
-      const h = res.header;
-      if (h) {
-        if (h.division && !division.trim()) setDivision(h.division);
-        if (h.preparerName && !preparerName.trim())
-          setPreparerName(h.preparerName);
-        if (h.approverName && !approver.trim()) setApprover(h.approverName);
-      }
-    },
-    onError: () =>
-      setFormScanError("That form couldn't be scanned. Try again."),
-  });
-
-  async function handleFormScanFile(file: File) {
-    setFormScanError(null);
-    setFormScanMsg(null);
-    setFormScanFile(file.name);
-    try {
-      if (file.type === "application/pdf") {
-        const { dataBase64 } = await fileToBase64(file);
-        scanForm.mutate({ dataBase64, mimeType: "application/pdf" });
-      } else {
-        // Downscaled to a legible ~2000px JPEG, like a manifest
-        // photo — the reader needs the lines, not the megapixels.
-        const image = await prepareManifestImage(file);
-        scanForm.mutate(image);
-      }
-    } catch {
-      setFormScanError("That file couldn't be read. Try again.");
-    }
-  }
-
-  /** Put the scan review's ticked matches onto this draft, at the
-      quantities the form asked for. Matches already on the draft
-      keep the quantity they already have. */
-  function applyFormScan() {
-    if (!formScan) return;
-    const newIds: number[] = [];
-    const qtyUpdates: Record<string, number> = {};
-    const cats = new Set<string>();
-    let already = 0;
-    for (const line of formScan.lines) {
-      if (line.matchedItemId == null) continue;
-      if (!formScanSelected.has(line.matchedItemId)) continue;
-      const item = items.find((i) => i.id === line.matchedItemId);
-      if (!item) continue;
-      if (
-        buildLines.some((l) => l.itemId === item.id) ||
-        addedIds.includes(item.id) ||
-        newIds.includes(item.id)
-      ) {
-        already++;
-        continue;
-      }
-      newIds.push(item.id);
-      if (line.qty != null && line.qty > 0) {
-        qtyUpdates[`manual-${item.id}`] = line.qty;
-      }
-      cats.add(item.category);
-    }
-    if (newIds.length > 0) {
-      setAddedIds((prev) => [
-        ...prev,
-        ...newIds.filter((id) => !prev.includes(id)),
-      ]);
-    }
-    if (Object.keys(qtyUpdates).length > 0) {
-      setQtyEdits((prev) => ({ ...prev, ...qtyUpdates }));
-    }
-    cats.forEach((c) => expandGroup(c));
-    const parts: string[] = [];
-    if (newIds.length > 0) {
-      parts.push(
-        `Added ${newIds.length} ${newIds.length === 1 ? "item" : "items"} from the form to this requisition.`,
-      );
-    }
-    if (already > 0) {
-      parts.push(
-        `${already} ${already === 1 ? "was" : "were"} already on the requisition.`,
-      );
-    }
-    setFormScanMsg(parts.length > 0 ? parts.join(" ") : "Nothing was ticked to add.");
-  }
-
-  function addFromSearch(item: BitItem) {
-    const existing = buildLines.find((l) => l.itemId === item.id);
-    if (existing) {
-      // Already a line on this draft — never duplicate it; flash
-      // the line that's there instead (opening its category group
-      // first, so the flash lands on a visible line).
-      expandGroup(existing.category);
-      flashLine(existing.key);
-      return;
-    }
-    setAddedIds((prev) => (prev.includes(item.id) ? prev : [...prev, item.id]));
-    expandGroup(item.category);
-    flashLine(`manual-${item.id}`);
-  }
-
-  function removeManualLine(line: ReqBuildLine) {
-    if (line.itemId != null) {
-      setAddedIds((prev) => prev.filter((id) => id !== line.itemId));
-    }
-    setQtyEdits((prev) => {
-      const next = { ...prev };
-      delete next[line.key];
-      return next;
-    });
-  }
-
-  const qtyOf = (line: ReqBuildLine) => qtyEdits[line.key] ?? line.qty;
-
-  const sendLines = buildLines
-    .map((l) => ({ line: l, qty: qtyOf(l) }))
-    .filter((x) => x.qty >= 1);
-
-  const emailSubject = `Requisition ${reqNo}`;
-  const requisitionText = useMemo(() => {
-    const out: string[] = [
-      business.name.toUpperCase(),
-      "REQUISITION",
-      `SEND TO: ${sendTo.trim() || "—"}`,
-      "",
-      `Division: ${division.trim() || ""}`,
-      `Business: ${business.name}`,
-      `Date: ${todayLong}`,
-      `Req. No.: ${reqNo}`,
-      `Prepared by: ${preparerName.trim() || ""}`,
-      `Approver: ${approver.trim() || ""}`,
-      "",
-      "Item / Description | Qty | Unit | Material # | GL | Comments",
-    ];
-    for (const { line, qty } of sendLines) {
-      out.push(
-        `${line.name} | ${qty} | ${line.unit} | ${line.materialNo ?? ""} | |`,
-      );
-    }
-    out.push(
-      "",
-      // Plain text can't carry the cursive, so the email / copy
-      // text shows the typed initials themselves on the
-      // signature line; the filled PDF form signs in cursive.
-      preparerInitials.trim()
-        ? `Preparer signature: ${preparerInitials.trim()}`
-        : "Preparer signature: ______________________",
-      approverInitials.trim()
-        ? `Approver signature: ${approverInitials.trim()}`
-        : "Approver signature: ______________________",
-    );
-    return out.join("\n");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    sendLines,
-    division,
-    preparerName,
-    approver,
-    preparerInitials,
-    approverInitials,
-    reqNo,
-    todayLong,
-    sendTo,
-    business.name,
-  ]);
-
-  const mailto = `mailto:${sendTo.trim()}?subject=${encodeURIComponent(emailSubject)}&body=${encodeURIComponent(requisitionText)}`;
-
-  async function copyText() {
-    try {
-      await navigator.clipboard.writeText(
-        `To: ${sendTo}\nSubject: ${emailSubject}\n\n${requisitionText}`,
-      );
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2500);
-    } catch {
-      setCopied(false);
-    }
-  }
-
-  // The filled requisition form (PDF): the server builds the
-  // generic requisition form with this draft's header and lines;
-  // the returned base64 becomes a download named for the requisition.
-  const [formPdfMsg, setFormPdfMsg] = useState<string | null>(null);
-  const [formPdfError, setFormPdfError] = useState<string | null>(null);
-  const formPdf = useMutation({
-    mutationFn: async () =>
-      await api.getBitRequisitionFormPdf({
-        businessId: business.id,
-        division: division.trim() || null,
-        preparerName: preparerName.trim() || null,
-        approverName: approver.trim() || null,
-        // The typed initials, rendered in cursive, sign the
-        // form's two signature boxes (null = left blank).
-        preparerSignaturePng: await renderSignaturePng(preparerInitials),
-        approverSignaturePng: await renderSignaturePng(approverInitials),
-        lines: sendLines.map(({ line, qty }) => ({
-          name: line.name,
-          materialNo: line.materialNo,
-          qty,
-          unit: line.unit,
-        })),
-      }),
-    onSuccess: (res) => {
-      if (!res.ok || !res.pdfBase64) {
-        setFormPdfMsg(null);
-        setFormPdfError(
-          res.error ?? "The filled form couldn't be built.",
-        );
-        return;
-      }
-      if (
-        downloadPdfBase64(
-          res.pdfBase64,
-          res.filename ?? `Requisition ${reqNo}.pdf`,
-        )
-      ) {
-        setFormPdfError(null);
-        setFormPdfMsg(
-          res.pageCount > 1
-            ? `Filled requisition form downloaded — ${res.pageCount} pages, numbered page by page.`
-            : "Filled requisition form downloaded.",
-        );
-      } else {
-        setFormPdfMsg(null);
-        setFormPdfError("The filled form couldn't be downloaded.");
-      }
-    },
-    onError: () => {
-      setFormPdfMsg(null);
-      setFormPdfError("The filled form couldn't be built. Try again.");
-    },
-  });
-
-  // The saved approved form (the post-check review flow): once a
-  // form has been approved in the review pop-up and saved,
-  // "Download PDF" serves that exact copy; until then it builds
-  // one from the current draft (the formPdf mutation above).
-  const savedFormInfo = useQuery({
-    queryKey: ["bit-req-saved-form", business.id],
-    queryFn: async () =>
-      await api.getBitSavedRequisitionFormInfo({
-        businessId: business.id,
-      }),
-  });
-  const hasSavedForm = savedFormInfo.data?.exists === true;
-  const savedDownload = useMutation({
-    mutationFn: async () =>
-      await api.downloadBitSavedRequisitionForm({
-        businessId: business.id,
-      }),
-    onSuccess: (res) => {
-      if (!res.ok || !res.pdfBase64) {
-        setFormPdfMsg(null);
-        setFormPdfError(
-          res.error ?? "The saved form couldn't be downloaded.",
-        );
-        return;
-      }
-      if (
-        downloadPdfBase64(
-          res.pdfBase64,
-          res.filename ?? `Requisition ${reqNo}.pdf`,
-        )
-      ) {
-        setFormPdfError(null);
-        setFormPdfMsg(
-          res.pageCount > 1
-            ? `Saved requisition form downloaded — ${res.pageCount} pages, numbered page by page.`
-            : "Saved requisition form downloaded.",
-        );
-      } else {
-        setFormPdfMsg(null);
-        setFormPdfError("The saved form couldn't be downloaded.");
-      }
-    },
-    onError: () => {
-      setFormPdfMsg(null);
-      setFormPdfError("The saved form couldn't be downloaded. Try again.");
-    },
-  });
-
-  const send = useMutation({
-    mutationFn: async () =>
-      await api.sendBitRequisition({
-        businessId: business.id,
-        lines: sendLines.map(({ line, qty }) => ({
-          itemId: line.itemId,
-          name: line.name,
-          materialNo: line.materialNo,
-          qty,
-          unit: line.unit,
-          category: line.category,
-          resubmittedFromLineId: line.resubmittedFromLineId,
-        })),
-      }),
-    onSuccess: (res) => {
-      if (res.ok) {
-        setSendError(null);
-        setSendMsg(
-          `Requisition ${res.reqNo ?? reqNo} marked as sent — it's now the station's outstanding requisition, ready for the delivery check-off.`,
-        );
-        setQtyEdits({});
-        setAddedIds([]);
-        setItemSearch("");
-        void queryClient.invalidateQueries({ queryKey: ["bit"] });
-      } else {
-        setSendMsg(null);
-        setSendError(res.error ?? "The requisition couldn't be sent.");
-      }
-    },
-    onError: () => {
-      setSendMsg(null);
-      setSendError("The requisition couldn't be sent. Try again.");
-    },
-  });
-
-  const checkOff = useMutation({
-    mutationFn: async (vars: {
-      lineId: number;
-      outcome: "received" | "not_received";
-      qtyReceived: number | null;
-    }) => await api.checkOffBitRequisitionLine(vars),
-    onSuccess: (res, vars) => {
-      if (res.ok) {
-        setCheckMsg(
-          res.closed
-            ? "Check-off complete — the requisition is closed and on file in the history below."
-            : vars.outcome === "received"
-              ? "Marked received — stock updated."
-              : "Marked not received — it will be resubmitted on the next requisition.",
-        );
-        void queryClient.invalidateQueries({ queryKey: ["bit"] });
-      } else {
-        setCheckMsg(res.error ?? "That check-off didn't save.");
-      }
-    },
-    onError: () => setCheckMsg("That check-off didn't save. Try again."),
-  });
-
-  const removeExtra = useMutation({
-    mutationFn: async (id: number) =>
-      await api.removeBitRequisitionDraftExtra({ id }),
-    onSuccess: () =>
-      void queryClient.invalidateQueries({ queryKey: ["bit"] }),
-  });
-
-  const profileDirty =
-    division !== (business.division ?? "") ||
-    preparerName !== (business.preparerName ?? "") ||
-    approver !== (business.approverName ?? "");
-
-  // Pre-send completeness (audit #8): which header boxes are
-  // unfilled, read from the fields exactly as they stand.
-  const missingDivision = division.trim() === "";
-  const missingDoName = preparerName.trim() === "";
-  const missingApprover = approver.trim() === "";
-  const anyMissing = missingDivision || missingDoName || missingApprover;
-
-  /** Save any unsaved header edits, then mark the requisition
-      sent. A rejected save (approver recorded as the preparer's own
-      name) stops the send and surfaces its message. */
-  async function doSend() {
-    if (profileDirty) {
-      try {
-        const res = await saveProfile.mutateAsync({});
-        if (!res.ok) {
-          setSendMsg(null);
-          setSendError(res.error ?? "The header details didn't save.");
-          return;
-        }
-      } catch {
-        setSendMsg(null);
-        setSendError("The header details didn't save. Try again.");
-        return;
-      }
-    }
-    send.mutate();
-  }
-
-  /** "Mark requisition as sent": if anything is unfilled, the
-      completeness popup lists exactly which boxes are empty
-      first; a complete header sends straight away. */
-  function attemptSend() {
-    setSendError(null);
-    if (anyMissing) {
-      setPopupApprover(approver);
-      setPopupError(null);
-      setSendPopupOpen(true);
-      return;
-    }
-    void doSend();
-  }
-
-  /** The popup's send button. Division / Prepared by gaps are
-      waived ("Send anyway"); a missing approver is not — the
-      popup's own approver field must hold a name different from
-      the preparer's, which is recorded before the send. */
-  async function confirmPopupSend() {
-    if (missingApprover) {
-      const name = popupApprover.trim();
-      if (!name) {
-        setPopupError(
-          "An approver is required before sending — enter the approver's name.",
-        );
-        return;
-      }
-      if (
-        preparerName.trim() &&
-        name.toLowerCase() === preparerName.trim().toLowerCase()
-      ) {
-        setPopupError(
-          "The approver must be different from the preparer.",
-        );
-        return;
-      }
-      setApprover(name);
-      setSendPopupOpen(false);
-      try {
-        const res = await saveProfile.mutateAsync({
-          approverName: name,
-        });
-        if (!res.ok) {
-          setSendMsg(null);
-          setSendError(res.error ?? "The header details didn't save.");
-          return;
-        }
-      } catch {
-        setSendMsg(null);
-        setSendError("The header details didn't save. Try again.");
-        return;
-      }
-      send.mutate();
-      return;
-    }
-    setSendPopupOpen(false);
-    void doSend();
-  }
-
-  // The draft's state, shown plainly like a sent requisition's
-  // (audit #15). A recorded date shows when the name on screen is
-  // the one on file; a name still being typed has no date yet.
-  const draftPreparedDate =
-    preparerName.trim() && preparerName.trim() === (business.preparerName ?? "")
-      ? longDateOrEmpty(business.preparerRecordedAt)
-      : "";
-  const draftApprovedDate =
-    approver.trim() && approver.trim() === (business.approverName ?? "")
-      ? longDateOrEmpty(business.approverRecordedAt)
-      : "";
-  const draftState = [
-    preparerName.trim()
-      ? `Prepared by ${preparerName.trim()}${draftPreparedDate ? ` · ${draftPreparedDate}` : ""}`
-      : "Prepared by —",
-    approver.trim()
-      ? `Approved by ${approver.trim()}${draftApprovedDate ? ` · ${draftApprovedDate}` : ""}`
-      : "Approved by —",
-    "Not sent yet",
-  ].join(" → ");
-
-  // The form scan's lines, split for the review: matched against
-  // the inventory list vs. on the form but not found on it.
-  const formScanMatched = formScan?.ok
-    ? formScan.lines.filter((l) => l.matchedItemId != null)
-    : [];
-  const formScanUnmatched = formScan?.ok
-    ? formScan.lines.filter((l) => l.matchedItemId == null)
-    : [];
-
-  const fieldCls =
-    "rounded-lg border px-2 py-1.5 text-sm font-normal text-[var(--text)]";
-  const fieldStyle = {
-    borderColor: "var(--border)",
-    backgroundColor: "var(--surface)",
-  } as const;
-
+  const hold = useHoldInfo();
   return (
-    <div className="flex flex-col gap-2 pt-2">
-      {requisition ? (
-        <>
-          <div
-            className="rounded-xl border p-3"
-            style={{
-              borderColor: "var(--accent)",
-              backgroundColor: "var(--surface)",
-            }}
+    <span
+      data-hold-info-root=""
+      className="relative inline-flex shrink-0 items-center align-middle"
+    >
+      {hold.visible && (
+        <span
+          ref={hold.popupRef}
+          role="tooltip"
+          className="info-popover pointer-events-none absolute bottom-full left-0 z-50 mb-1 w-60 max-w-[calc(100vw-2rem)] rounded-lg border px-2.5 py-1.5 text-left shadow-lg"
+          style={{
+            backgroundColor: "var(--surface)",
+            color: "var(--text)",
+            borderColor: "var(--border)",
+            fontSize: 13,
+            boxShadow: "0 6px 20px rgba(0,0,0,0.22)",
+            opacity: hold.fading ? 0 : 1,
+            transition: "opacity 0.7s ease",
+          }}
+        >
+          <span className="block">{text}</span>
+        </span>
+      )}
+      <button
+        type="button"
+        aria-label={ariaLabel}
+        {...hold.buttonProps}
+        className="hit24 inline-flex shrink-0 items-center justify-center rounded-full leading-none"
+        style={{
+          width: 18,
+          height: 18,
+          minHeight: 18,
+          padding: 0,
+          fontSize: 13,
+          color: "var(--dim)",
+          backgroundColor: "transparent",
+          ...INFO_BUTTON_STYLE,
+        }}
+      >
+        ⓘ
+      </button>
+    </span>
+  );
+}
+
+/** The ⓘ button beside the saved-place line in a saved
+    requisition form's panel (Derek's correction): the line
+    itself stays short — "Saved to:" plus the clickable file
+    name — and this button carries the full detail the line
+    used to print: where the file was saved on this device,
+    that this copy is the one to attach when the email is
+    sent, and that tapping the file name copies it. Same
+    ⓘ pattern as BitInfoListButton (the app's one info-popup
+    spec, popupHooks.ts), with wrapped lines for the
+    sentences. The box is width-capped to the screen and
+    clamped inside the viewport by the hook's popupRef —
+    Derek flagged an earlier build whose text ran off the
+    screen edge. */
+function SavedPlaceInfoButton({ where }: { where: string }) {
+  const hold = useHoldInfo();
+  return (
+    <span
+      data-hold-info-root=""
+      className="relative inline-flex shrink-0 items-center align-middle"
+    >
+      {hold.visible && (
+        <span
+          ref={hold.popupRef}
+          role="tooltip"
+          className="info-popover pointer-events-none absolute bottom-full left-0 z-50 mb-1 w-60 max-w-[calc(100vw-2rem)] rounded-lg border px-2.5 py-1.5 text-left shadow-lg"
+          style={{
+            backgroundColor: "var(--surface)",
+            color: "var(--text)",
+            borderColor: "var(--border)",
+            fontSize: 13,
+            boxShadow: "0 6px 20px rgba(0,0,0,0.22)",
+            opacity: hold.fading ? 0 : 1,
+            transition: "opacity 0.7s ease",
+          }}
+        >
+          <span className="block font-semibold">
+            Saved in {where}.
+          </span>
+          <span className="mt-0.5 block">
+            That's the copy on this device to attach when you
+            send the email. Tap the file name to copy it.
+          </span>
+        </span>
+      )}
+      <button
+        type="button"
+        aria-label="About where this form was saved"
+        {...hold.buttonProps}
+        className="hit24 inline-flex shrink-0 items-center justify-center rounded-full leading-none"
+        style={{
+          width: 18,
+          height: 18,
+          minHeight: 18,
+          padding: 0,
+          fontSize: 13,
+          color: "var(--dim)",
+          backgroundColor: "transparent",
+          ...INFO_BUTTON_STYLE,
+        }}
+      >
+        ⓘ
+      </button>
+    </span>
+  );
+}
+
+/** The requisition Edit button's one look (Derek, 2026-11-19):
+    the small pill that sits in the same row as the "Saved to:"
+    line in a saved requisition's dropdown — the Requisitions
+    tab's Shift A dropdown is the reference he named — shared
+    by every requisition dropdown in the app (the saved-form
+    preview with or without a remembered save, and the
+    Inventory Checks completed-day unlock), so the button is
+    the same length and style everywhere it appears. The .hit24
+    overlay still gives it the standard tappable area. */
+const REQ_EDIT_BUTTON_CLASS =
+  "hit24 inline-flex min-h-0 items-center rounded-full px-2 py-0.5 align-middle text-xs font-bold";
+const REQ_EDIT_BUTTON_STYLE = {
+  backgroundColor: "var(--surface-alt)",
+  color: "var(--text)",
+  border: "1px solid var(--border)",
+} as const;
+
+/** The saved approved requisition form, previewed in place in
+    the Requisition tab (Derek's request): the exact PDF the
+    review pop-up saved on the requisition, fetched on first
+    open and shown with the same viewer the pop-up uses, so the
+    form can be looked over without downloading it.
+    The preview is also the tab's single gateway to the form
+    (Derek's consolidation): there is no standalone Download
+    PDF or Send email button in the tab anymore — the bottom
+    of the open preview carries both. Download PDF runs the
+    save-location flow (the desktop Save As dialog, or the
+    in-app save-where pop-up) and the save is remembered;
+    Send email hands the loaded form to the tab's email
+    handler, which puts it through the native share sheet —
+    the Save to Files route — so it can go out as a real
+    attachment (the mailto reminder flow remains only where
+    file sharing doesn't exist). Both actions are the tab's
+    own handlers, passed in as props. */
+function SavedRequisitionFormPreview({
+  businessId,
+  requisitionId,
+  onDownloadPdf,
+  onSendEmail,
+  emailBusy,
+  consolidateSaveButton,
+  savedPlace,
+  shift,
+  onAssignShift,
+  onEdit,
+  titleSlot,
+}: {
+  businessId: number;
+  requisitionId?: number;
+  onDownloadPdf: (pdf: {
+    base64: string;
+    filename: string;
+    pageCount: number;
+  }) => void;
+  onSendEmail?: (pdf: {
+    base64: string;
+    filename: string;
+    pageCount: number;
+  }) => void;
+  emailBusy?: boolean;
+  /** Consolidate the save buttons into one (Derek's call,
+      first for the Inventory Checks day view, then extended
+      to the Requisitions tab's completed-requisition
+      dropdown): the separate "Save file" button and the
+      "Download PDF" button in the button row run the
+      identical save flow on the same loaded PDF — one
+      action with two entry points — so where this is set,
+      the standalone Save file button is not rendered and
+      the single surviving button is the row's "Download
+      PDF", keeping the full working save behaviour. */
+  consolidateSaveButton?: boolean;
+  /** Where this requisition's form was saved on this device,
+      when the app remembers a save — shown under the buttons
+      as the save LOCATION, so the attach step in the email
+      can go straight to that copy. Derek asked for a link to
+      where the file was saved: a web page cannot open or
+      link into the device's own folders (browsers block it,
+      and no API reveals the folder), so the note shows the
+      recorded location itself — never an in-app copy dressed
+      up as the device folder. The note's line stays short
+      (Derek's tidy-up, corrected the same day): "Saved to:"
+      plus the file name only — the name itself is the copy
+      button, tapping it copies the exact name so it can be
+      pasted into the Files / Downloads search — and an ⓘ
+      button beside it (SavedPlaceInfoButton) carries the
+      full detail the line used to print: where the file was
+      saved and that this copy is the one to attach. */
+  savedPlace?: ReqFormSavePlace | null;
+  /** The shift recorded as having saved this requisition,
+      and the picker beside the saved file name: A / B / C / D
+      buttons in the saved-place note assign the shift —
+      requisitions sent before shifts were recorded sit in the
+      Requisitions tab's "No shift recorded" folder, and
+      picking a shift files the requisition under that shift's
+      folder. The picker renders only when no shift is
+      recorded (Derek, 2026-11-19): with a shift already
+      selected when the requisition was made, its finished
+      dropdown shows no selection. Optional: only the
+      Requisitions tab passes it. */
+  shift?: string | null;
+  onAssignShift?: (shift: "A" | "B" | "C" | "D") => void;
+  /** The panel's title line, when the caller has one (the
+      Inventory Checks day panel: requisition number, date and
+      "Saved by Shift …"). When given, the Preview form button
+      moves INTO that title's row (Derek, 2026-11-19), sized
+      like the Edit pill (REQ_EDIT_BUTTON_CLASS) so the button
+      matches the length of the text in its row — the same
+      row-and-size standard as the Edit button. Without it the
+      button stands on its own row, as in the Requisitions
+      tab. */
+  titleSlot?: ReactNode;
+  /** The Edit button (Derek, 2026-11-19): in the "Saved to"
+      row when a save is remembered, and beside the save
+      buttons when none is, so it is always there once the
+      form has loaded. From the Requisitions tab it goes back
+      to this requisition's day in Inventory Checks to edit
+      the requisition there; in the Checks day panel itself it
+      unlocks that completed day for editing (a completed day
+      is otherwise not a fresh check — new items go through
+      the edit). Optional: the Requisitions tab and the Checks
+      day panel pass it. One look everywhere
+      (REQ_EDIT_BUTTON_CLASS): the small pill from the
+      "Saved to:" row. */
+  onEdit?: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  // Once the panel is open, its toggle hides ONLY the form
+  // preview itself (Derek's call): the Download PDF / Send
+  // email buttons and the saved-place note stay visible.
+  const [previewShown, setPreviewShown] = useState(true);
+  const [url, setUrl] = useState<string | null>(null);
+  const [pdf, setPdf] = useState<{
+    base64: string;
+    filename: string;
+    pageCount: number;
+  } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  // Brief "Copied" confirmation under the saved-place note,
+  // shown after its file name is tapped to copy it.
+  const [copiedSaveName, setCopiedSaveName] = useState(false);
+  const urlRef = useRef<string | null>(null);
+  useEffect(
+    () => () => {
+      if (urlRef.current) URL.revokeObjectURL(urlRef.current);
+    },
+    [],
+  );
+  // Form previews start COLLAPSED (Derek, 2026-11-19):
+  // wherever a saved form is offered — the Requisitions tab's
+  // shift dropdowns and the Inventory Checks day panels — the
+  // preview stays shut until its "Preview form" button is
+  // tapped, so opening a requisition never pushes the rest of
+  // the page (or the day's editing area) down under a full
+  // form. The PDF loads on that first tap, as before.
+  async function toggle() {
+    if (open) {
+      // Hide/show only the form preview — the rest of the
+      // panel (Download PDF, Send email, saved-place note)
+      // stays on screen.
+      setPreviewShown((v) => !v);
+      return;
+    }
+    setOpen(true);
+    setPreviewShown(true);
+    if (url || loading) return;
+    setLoading(true);
+    try {
+      const res = await api.downloadBitSavedRequisitionForm({
+        businessId,
+        requisitionId,
+      });
+      if (!res.ok || !res.pdfBase64) {
+        setError(res.error ?? "The saved form couldn't be loaded.");
+        return;
+      }
+      const bytes = Uint8Array.from(atob(res.pdfBase64), (c) =>
+        c.charCodeAt(0),
+      );
+      const u = URL.createObjectURL(
+        new Blob([bytes], { type: "application/pdf" }),
+      );
+      urlRef.current = u;
+      setUrl(u);
+      setPdf({
+        base64: res.pdfBase64,
+        filename: res.filename ?? "Requisition form.pdf",
+        pageCount: res.pageCount,
+      });
+      setError(null);
+    } catch {
+      setError("The saved form couldn't be loaded.");
+    } finally {
+      setLoading(false);
+    }
+  }
+  // The shift picker: A / B / C / D buttons beside the saved
+  // file name — picking one files this requisition under that
+  // shift. Rendered in the saved-place note when a save is
+  // remembered, and on its own under the buttons when none
+  // is. It shows ONLY when no shift was recorded for the
+  // requisition (Derek, 2026-11-19): a requisition whose shift
+  // was selected when it was made needs no selection in its
+  // finished dropdown — the recorded shift already names its
+  // folder and its entry line — while one with no shift sits
+  // in the "No shift recorded" folder and keeps the picker
+  // there so a shift can still be assigned.
+  const shiftPicker = onAssignShift && !shift?.trim() ? (
+    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+      <span className="text-xs font-bold text-[var(--dim)]">
+        Shift:
+      </span>
+      {(["A", "B", "C", "D"] as const).map((s) => {
+        const active = shift?.trim() === s;
+        const colors = shiftColorVars(s);
+        return (
+          <button
+            key={s}
+            type="button"
+            aria-label={`Assign Shift ${s} to this requisition`}
+            aria-pressed={active}
+            className="min-h-0 rounded-full border px-3 py-1 text-xs font-bold"
+            style={
+              active && colors
+                ? {
+                    borderColor: colors.fg,
+                    backgroundColor: colors.bg,
+                    color: colors.fg,
+                  }
+                : {
+                    borderColor: "var(--border)",
+                    backgroundColor: "var(--surface)",
+                    color: "var(--accent)",
+                  }
+            }
+            onClick={() => onAssignShift(s)}
           >
-            <h3 className="text-base font-bold">
-              Outstanding requisition {requisition.reqNo}
-            </h3>
-            <p className="text-sm text-[var(--dim)]">
-              Sent{" "}
-              {new Date(requisition.sentAt).toLocaleDateString("en-CA", {
-                year: "numeric",
-                month: "long",
-                day: "numeric",
-              })}{" "}
-              to the supplier. When the supplies come
-              back with the marked requisition, check off each item
-              received and remark the ones not received — items not
-              received are never back-ordered; they are resubmitted
-              on the next requisition.
-            </p>
-            <div className="mt-1">
-              <RequisitionStateLine req={requisition} />
-            </div>
-            {hasSavedForm && savedFormInfo.data && (
+            {s}
+          </button>
+        );
+      })}
+    </div>
+  ) : null;
+  // The one-click save (Derek's request): a clearly
+  // clickable Save file button in the saved-form area that
+  // saves the form PDF straight away through the tab's
+  // existing environment-aware save flow (onDownloadPdf —
+  // the desktop Save As picker, or the in-app save-where
+  // pop-up), no other steps. Rendered in the saved-place
+  // note when a save is remembered, and under the buttons
+  // when none is, like the shift picker. It runs the exact
+  // same flow as the button row's Download PDF — where
+  // consolidateSaveButton is set (the Inventory Checks day
+  // view and the Requisitions tab's completed-requisition
+  // dropdown, Derek's call) it is not rendered at all,
+  // leaving Download PDF as the one save button.
+  const saveFileButton = pdf && !consolidateSaveButton ? (
+    <button
+      type="button"
+      aria-label={`Save the form file ${pdf.filename}`}
+      className="rounded-full px-4 py-2 text-sm font-bold"
+      style={{
+        backgroundColor: "var(--accent)",
+        color: "var(--accent-text)",
+      }}
+      onClick={() => onDownloadPdf(pdf)}
+    >
+      Save file
+    </button>
+  ) : null;
+  const previewButtonLabel = open
+    ? previewShown
+      ? "Hide form preview"
+      : "Show form preview"
+    : "Preview form";
+  return (
+    <div className={titleSlot ? undefined : "mt-2"}>
+      {titleSlot ? (
+        // The title row (Derek, 2026-11-19): the requisition
+        // number / date / "Saved by Shift …" line and the
+        // Preview form button share one row, the button sized
+        // to the row's text like the Edit pill.
+        <div className="flex items-center gap-2">
+          <div className="min-w-0 flex-1">{titleSlot}</div>
+          <button
+            type="button"
+            aria-expanded={open && previewShown}
+            aria-label={previewButtonLabel}
+            onClick={() => void toggle()}
+            className={`${REQ_EDIT_BUTTON_CLASS} shrink-0`}
+            style={REQ_EDIT_BUTTON_STYLE}
+          >
+            {previewButtonLabel}
+          </button>
+        </div>
+      ) : (
+        <button
+          type="button"
+          aria-expanded={open && previewShown}
+          onClick={() => void toggle()}
+          className="rounded-full px-4 py-2 text-sm font-bold"
+          style={{
+            backgroundColor: "var(--surface-alt)",
+            color: "var(--text)",
+          }}
+        >
+          {previewButtonLabel}
+        </button>
+      )}
+      {open &&
+        (error ? (
+          <p
+            role="alert"
+            className="mt-2 text-sm font-semibold text-[var(--red)]"
+          >
+            {error}
+          </p>
+        ) : url ? (
+          <>
+            {previewShown && (
+              <PdfViewer
+                src={url}
+                ariaLabel="Saved requisition form preview"
+                className="mt-2 w-full rounded-lg border"
+                style={{ borderColor: "var(--border)", height: 420 }}
+              />
+            )}
+            {pdf && (
               <div className="mt-2 flex flex-wrap items-center gap-2">
                 <button
                   type="button"
@@ -8272,1248 +16586,1987 @@ function RequisitionTab({
                     backgroundColor: "var(--surface-alt)",
                     color: "var(--text)",
                   }}
-                  disabled={savedDownload.isPending}
-                  onClick={() => savedDownload.mutate()}
+                  onClick={() => onDownloadPdf(pdf)}
                 >
-                  {savedDownload.isPending
-                    ? "Preparing PDF…"
-                    : "Download PDF"}
+                  Download PDF
                 </button>
-                <span className="text-sm text-[var(--dim)]">
-                  The approved form for Requisition{" "}
-                  {savedFormInfo.data.reqNo}
-                  {savedFormInfo.data.savedAt
-                    ? `, saved ${longDateOrEmpty(savedFormInfo.data.savedAt)}`
-                    : ""}
-                  .
-                </span>
-              </div>
-            )}
-            {formPdfError && (
-              <p
-                role="alert"
-                className="mt-2 text-sm font-semibold text-[var(--red)]"
-              >
-                {formPdfError}
-              </p>
-            )}
-            {formPdfMsg && (
-              <p className="mt-2 text-sm font-semibold" role="status">
-                {formPdfMsg}
-              </p>
-            )}
-            {checkMsg && (
-              <p className="mt-2 text-sm font-semibold" role="status">
-                {checkMsg}
-              </p>
-            )}
-            <div className="mt-2 flex flex-col gap-1">
-              {requisition.lines.map((l) => {
-                const receivedQty =
-                  receivedEdits[l.id] ?? l.qtyOrdered;
-                return (
-                  <div
-                    key={l.id}
-                    className="rounded-xl border px-2 py-1.5"
-                    style={{
-                      borderColor: "var(--border)",
-                      backgroundColor: "var(--surface)",
-                    }}
-                  >
-                    <div className="flex items-center gap-2">
-                      <div className="min-w-0 flex-1">
-                        <p className="text-sm font-semibold leading-tight">
-                          {l.name}
-                        </p>
-                        <p className="text-xs text-[var(--dim)]">
-                          Ordered {l.qtyOrdered} {l.unit}
-                          {l.materialNo
-                            ? ` · Material # ${l.materialNo}`
-                            : ""}
-                        </p>
-                      </div>
-                      {l.status === "received" && (
-                        <span
-                          className="shrink-0 rounded-full px-2 py-0.5 text-[13px] font-bold"
-                          style={{
-                            backgroundColor: "var(--ok-bg)",
-                            color: "var(--ok-text)",
-                          }}
-                        >
-                          Received {l.qtyReceived ?? l.qtyOrdered}
-                        </span>
-                      )}
-                      {l.status === "not_received" && (
-                        <span
-                          className="shrink-0 rounded-full px-2 py-0.5 text-[13px] font-bold"
-                          style={{
-                            backgroundColor: "var(--out-bg)",
-                            color: "var(--out-text)",
-                          }}
-                        >
-                          Not received — will resubmit
-                        </span>
-                      )}
-                      {l.status !== "pending" && (
-                        <span className="shrink-0 text-xs text-[var(--dim)]">
-                          {l.actor === "connected"
-                            ? "Connected account"
-                            : "Primary"}
-                          {l.permanent ? " · Permanent" : ""}
-                        </span>
-                      )}
-                    </div>
-                    {l.status === "pending" && (
-                      <div className="mt-1.5 flex flex-wrap items-center gap-2">
-                        <label className="flex items-center gap-1 text-xs font-semibold text-[var(--dim)]">
-                          Qty received
-                          <input
-                            type="number"
-                            inputMode="numeric"
-                            min={0}
-                            value={receivedQty}
-                            aria-label={`Quantity received of ${l.name}`}
-                            onChange={(e) =>
-                              setReceivedEdits((prev) => ({
-                                ...prev,
-                                [l.id]: Math.max(
-                                  0,
-                                  Math.floor(Number(e.target.value) || 0),
-                                ),
-                              }))
-                            }
-                            className="w-16 rounded-lg border px-2 py-1 text-sm font-normal text-[var(--text)]"
-                            style={fieldStyle}
-                          />
-                        </label>
-                        <button
-                          type="button"
-                          className="rounded-full px-3 py-1.5 text-sm font-bold"
-                          style={{
-                            backgroundColor: "var(--accent)",
-                            color: "var(--accent-text)",
-                          }}
-                          disabled={checkOff.isPending}
-                          onClick={() =>
-                            checkOff.mutate({
-                              lineId: l.id,
-                              outcome: "received",
-                              qtyReceived: receivedQty,
-                            })
-                          }
-                        >
-                          Received
-                        </button>
-                        <button
-                          type="button"
-                          className="rounded-full px-3 py-1.5 text-sm font-bold"
-                          style={{
-                            backgroundColor: "var(--surface-alt)",
-                            color: "var(--text)",
-                          }}
-                          disabled={checkOff.isPending}
-                          onClick={() =>
-                            checkOff.mutate({
-                              lineId: l.id,
-                              outcome: "not_received",
-                              qtyReceived: null,
-                            })
-                          }
-                        >
-                          Not received
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </>
-      ) : (
-        <>
-          <p className="text-sm text-[var(--dim)]">
-            Built from everything at or below par after the latest
-            inventory check, in the requisition's order —
-            Medical supplies first, then Stationery, then general
-            items. The preparer signs, the approver reviews
-            and signs, and it goes to the supplier.
-          </p>
-
-          <div
-            className="rounded-xl border p-3"
-            style={{
-              borderColor: "var(--border)",
-              backgroundColor: "var(--surface)",
-            }}
-          >
-            <div className="grid grid-cols-2 gap-2">
-              <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
-                Division
-                <DivisionSelect value={division} onChange={setDivision} />
-              </label>
-              <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
-                Prepared by
-                <input
-                  value={preparerName}
-                  aria-label="Preparer name"
-                  onChange={(e) => setPreparerName(e.target.value)}
-                  placeholder="Not set yet"
-                  className={fieldCls}
-                  style={fieldStyle}
-                  autoComplete="off"
-                />
-              </label>
-            </div>
-            {/* Approver separation (audit #15): the approver —
-                the form's approver name/signature line — recorded
-                apart from the preparer who prepared it. No
-                approver, no send; and the approver can never be
-                the preparer's own name. */}
-            <label className="mt-2 flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
-              Approver
-              <input
-                value={approver}
-                aria-label="Approver name"
-                onChange={(e) => setApprover(e.target.value)}
-                placeholder="Not recorded yet"
-                className={fieldCls}
-                style={fieldStyle}
-                autoComplete="off"
-              />
-            </label>
-            {approver.trim() &&
-              preparerName.trim() &&
-              approver.trim().toLowerCase() ===
-                preparerName.trim().toLowerCase() && (
-                <p
-                  role="alert"
-                  className="mt-1 text-xs font-semibold text-[var(--red)]"
-                >
-                  The approver must be different from the preparer who
-                  prepared the requisition.
-                </p>
-              )}
-            <p className="mt-1 text-xs text-[var(--dim)]">
-              {business.approverName && business.approverRecordedAt
-                ? `Approver recorded ${longDateOrEmpty(business.approverRecordedAt)}.`
-                : "No approver recorded yet — one is required before this requisition can be sent."}
-            </p>
-            {/* Signatures: type initials in a box and they sign
-                the matching signature box of the filled requisition form
-                in a generic cursive — the boxes below preview
-                exactly what the form gets. Blank initials leave
-                that signature box blank. */}
-            <div className="mt-3 grid grid-cols-2 gap-2">
-              <div>
-                <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
-                  Preparer initials
-                  <input
-                    value={preparerInitials}
-                    aria-label="Preparer initials"
-                    onChange={(e) => setPreparerInitials(e.target.value)}
-                    placeholder="Type initials"
-                    maxLength={8}
-                    className={fieldCls}
-                    style={fieldStyle}
-                    autoComplete="off"
-                  />
-                </label>
-                <div
-                  aria-label="Preparer signature"
-                  className="mt-1 flex min-h-12 items-center overflow-hidden rounded-lg border px-2"
-                  style={{
-                    borderColor: "var(--border)",
-                    backgroundColor: "var(--surface-alt)",
-                  }}
-                >
-                  {preparerInitials.trim() ? (
-                    <SignaturePreview text={preparerInitials.trim()} />
-                  ) : (
-                    <span className="text-xs text-[var(--dim)]">
-                      Preparer signature
-                    </span>
-                  )}
-                </div>
-              </div>
-              <div>
-                <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
-                  Approver Initials
-                  <input
-                    value={approverInitials}
-                    aria-label="Approver initials"
-                    onChange={(e) => setApproverInitials(e.target.value)}
-                    placeholder="Type initials"
-                    maxLength={8}
-                    className={fieldCls}
-                    style={fieldStyle}
-                    autoComplete="off"
-                  />
-                </label>
-                <div
-                  aria-label="Approver signature"
-                  className="mt-1 flex min-h-12 items-center overflow-hidden rounded-lg border px-2"
-                  style={{
-                    borderColor: "var(--border)",
-                    backgroundColor: "var(--surface-alt)",
-                  }}
-                >
-                  {approverInitials.trim() ? (
-                    <SignaturePreview text={approverInitials.trim()} />
-                  ) : (
-                    <span className="text-xs text-[var(--dim)]">
-                      Approver Signature
-                    </span>
-                  )}
-                </div>
-              </div>
-            </div>
-            <p className="mt-1 text-xs text-[var(--dim)]">
-              Typed initials sign the filled requisition form&rsquo;s
-              signature boxes in cursive when you download it below.
-            </p>
-            <p className="mt-2 text-sm">
-              <strong>Business:</strong> {business.name} ·{" "}
-              <strong>Date:</strong> {todayLong} ·{" "}
-              <strong>Req. No.:</strong> {reqNo}
-            </p>
-            <p className="mt-1 text-xs font-semibold text-[var(--dim)]">
-              {draftState}
-            </p>
-            {(profileDirty || profileMsg) && (
-              <div className="mt-2 flex items-center gap-2">
-                <button
-                  type="button"
-                  className="rounded-full px-3 py-1.5 text-sm font-bold"
-                  style={{
-                    backgroundColor: "var(--accent)",
-                    color: "var(--accent-text)",
-                  }}
-                  disabled={!profileDirty || saveProfile.isPending}
-                  onClick={() => saveProfile.mutate({})}
-                >
-                  {saveProfile.isPending ? "Saving…" : "Save header details"}
-                </button>
-                {profileMsg && (
-                  <span className="text-sm font-semibold">{profileMsg}</span>
-                )}
-              </div>
-            )}
-          </div>
-
-          <section
-            aria-label="Scan a pre-filled requisition form"
-            className="rounded-xl border p-3"
-            style={{
-              borderColor: "var(--border)",
-              backgroundColor: "var(--surface)",
-            }}
-          >
-            <h3 className="text-sm font-bold">
-              Already have a filled-in form?
-            </h3>
-            <p className="mt-1 text-xs text-[var(--dim)]">
-              Some halls keep a requisition form already filled in.
-              Upload that file — the filled-in requisition form — or take a
-              photo of the paper form. It&rsquo;s scanned and checked
-              against this station&rsquo;s inventory list, and the
-              items it finds can go straight onto this requisition.
-            </p>
-            <div className="mt-2 flex flex-wrap items-center gap-2">
-              <label
-                className="inline-flex cursor-pointer items-center rounded-full px-3 py-1.5 text-sm font-bold"
-                style={{
-                  backgroundColor: "var(--accent)",
-                  color: "var(--accent-text)",
-                  opacity: scanForm.isPending ? 0.6 : 1,
-                }}
-              >
-                {scanForm.isPending ? "Scanning…" : "Upload the form (PDF)"}
-                <input
-                  type="file"
-                  accept="application/pdf,.pdf"
-                  className="sr-only"
-                  aria-label="Upload a filled-in requisition form PDF"
-                  disabled={scanForm.isPending}
-                  onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    if (f) void handleFormScanFile(f);
-                    e.target.value = "";
-                  }}
-                />
-              </label>
-              <label
-                className="inline-flex cursor-pointer items-center rounded-full px-3 py-1.5 text-sm font-bold"
-                style={{
-                  backgroundColor: "var(--surface-alt)",
-                  color: "var(--text)",
-                  opacity: scanForm.isPending ? 0.6 : 1,
-                }}
-              >
-                Take a photo of the form
-                <input
-                  type="file"
-                  accept="image/*"
-                  className="sr-only"
-                  aria-label="Take or upload a photo of a filled-in requisition form"
-                  disabled={scanForm.isPending}
-                  onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    if (f) void handleFormScanFile(f);
-                    e.target.value = "";
-                  }}
-                />
-              </label>
-              {formScanFile && (
-                <span className="text-xs text-[var(--dim)]">
-                  {formScanFile}
-                </span>
-              )}
-            </div>
-            {formScanError && (
-              <p
-                role="alert"
-                className="mt-2 text-sm font-semibold text-[var(--red)]"
-              >
-                {formScanError}
-              </p>
-            )}
-            {formScan && formScan.ok && (
-              <div
-                className="mt-3 border-t pt-3"
-                style={{ borderColor: "var(--border)" }}
-              >
-                <p className="text-sm font-semibold">
-                  Scanned {formScan.lines.length}{" "}
-                  {formScan.lines.length === 1 ? "line" : "lines"} from
-                  the {formScan.source === "pdf" ? "file" : "photo"} —{" "}
-                  {formScanMatched.length} matched this station&rsquo;s
-                  inventory list
-                  {formScanUnmatched.length > 0
-                    ? `, ${formScanUnmatched.length} didn't`
-                    : ""}
-                  .
-                </p>
-                {formScan.header &&
-                  (formScan.header.division ||
-                    formScan.header.preparerName ||
-                    formScan.header.approverName) && (
-                    <p className="mt-1 text-xs text-[var(--dim)]">
-                      On the form:{" "}
-                      {[
-                        formScan.header.division &&
-                          `Division ${formScan.header.division}`,
-                        formScan.header.preparerName &&
-                          `Preparer ${formScan.header.preparerName}`,
-                        formScan.header.approverName &&
-                          `Approver ${formScan.header.approverName}`,
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
-                      . Any header box above that was blank has been
-                      filled from it.
-                    </p>
-                  )}
-                {formScanMatched.length > 0 && (
-                  <div className="mt-2 flex flex-col gap-1">
-                    {formScanMatched.map((l) => (
-                      <label
-                        key={l.matchedItemId}
-                        className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5"
-                        style={{
-                          backgroundColor: "var(--surface-alt)",
-                        }}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={formScanSelected.has(
-                            l.matchedItemId ?? -1,
-                          )}
-                          onChange={(e) => {
-                            const id = l.matchedItemId;
-                            if (id == null) return;
-                            setFormScanSelected((prev) => {
-                              const next = new Set(prev);
-                              if (e.target.checked) next.add(id);
-                              else next.delete(id);
-                              return next;
-                            });
-                          }}
-                          aria-label={`Add ${l.matchedName} from the scanned form`}
-                          className="h-4 w-4 shrink-0"
-                        />
-                        <span className="min-w-0 flex-1">
-                          <span className="block truncate text-sm font-semibold leading-tight">
-                            {l.matchedName}
-                          </span>
-                          <span className="block text-xs text-[var(--dim)]">
-                            {l.matchedCategory}
-                            {l.matchedMaterialNo
-                              ? ` · Material # ${l.matchedMaterialNo}`
-                              : ""}
-                            {` · ${l.matchedOnHand} on hand`}
-                            {l.matchKind === "material"
-                              ? " · matched by Material #"
-                              : ""}
-                          </span>
-                          <span className="block text-xs text-[var(--dim)]">
-                            Form says: &ldquo;{l.scannedName}&rdquo;
-                            {l.qty != null
-                              ? ` × ${l.qty}${l.unit ? ` ${l.unit}` : ""}`
-                              : ""}
-                          </span>
-                        </span>
-                      </label>
-                    ))}
-                  </div>
-                )}
-                {formScanUnmatched.length > 0 && (
-                  <div className="mt-2">
-                    <p className="text-xs font-bold text-[var(--dim)]">
-                      On the form, but not in this station&rsquo;s
-                      inventory list:
-                    </p>
-                    <div className="mt-1 flex flex-col gap-1">
-                      {formScanUnmatched.map((l, i) => (
-                        <div
-                          key={`${l.scannedName}-${i}`}
-                          className="rounded-lg px-2 py-1.5 text-sm"
-                          style={{
-                            backgroundColor: "var(--surface-alt)",
-                          }}
-                        >
-                          {l.scannedName}
-                          <span className="text-xs text-[var(--dim)]">
-                            {l.qty != null
-                              ? ` · × ${l.qty}${l.unit ? ` ${l.unit}` : ""}`
-                              : ""}
-                            {l.materialNo
-                              ? ` · Material # ${l.materialNo}`
-                              : ""}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                    <p className="mt-1 text-xs text-[var(--dim)]">
-                      If one of these is on the list under a different
-                      name, the search below can add it by hand.
-                    </p>
-                  </div>
-                )}
-                <div className="mt-2 flex flex-wrap items-center gap-2">
+                {onSendEmail && (
                   <button
                     type="button"
-                    className="rounded-full px-3 py-1.5 text-sm font-bold disabled:opacity-50"
+                    className="rounded-full px-4 py-2 text-sm font-bold"
                     style={{
                       backgroundColor: "var(--accent)",
                       color: "var(--accent-text)",
                     }}
-                    disabled={formScanSelected.size === 0}
-                    onClick={applyFormScan}
+                    disabled={emailBusy}
+                    onClick={() => onSendEmail(pdf)}
                   >
-                    Add {formScanSelected.size} ticked{" "}
-                    {formScanSelected.size === 1 ? "item" : "items"} to
-                    this requisition
+                    {emailBusy ? "Preparing…" : "Send email"}
                   </button>
+                )}
+              </div>
+            )}
+            {pdf && savedPlace && (
+              <div className="mt-1.5">
+                <p className="text-xs text-[var(--dim)]">
+                  Saved to:{" "}
                   <button
                     type="button"
-                    className="rounded-full px-3 py-1.5 text-sm font-bold"
-                    style={{
-                      backgroundColor: "var(--surface-alt)",
-                      color: "var(--text)",
-                    }}
+                    aria-label={`Copy the saved file name ${savedPlace.filename}`}
+                    className="hit24 min-h-0 font-bold text-[var(--text)] underline"
                     onClick={() => {
-                      setFormScan(null);
-                      setFormScanMsg(null);
-                      setFormScanFile(null);
+                      void (async () => {
+                        try {
+                          await navigator.clipboard.writeText(
+                            savedPlace.filename,
+                          );
+                          setCopiedSaveName(true);
+                          window.setTimeout(
+                            () => setCopiedSaveName(false),
+                            2000,
+                          );
+                        } catch {
+                          // Clipboard unavailable — the name stays
+                          // on screen to read as-is.
+                        }
+                      })();
                     }}
                   >
-                    Dismiss scan
-                  </button>
-                </div>
-                {formScanMsg && (
-                  <p className="mt-2 text-sm font-semibold" role="status">
-                    {formScanMsg}
-                  </p>
-                )}
-              </div>
-            )}
-          </section>
-
-          <div>
-            <input
-              type="search"
-              value={itemSearch}
-              onChange={(e) => setItemSearch(e.target.value)}
-              placeholder="Add an item…"
-              aria-label="Add an item to the requisition"
-              className="w-full rounded-full border px-3 py-2 text-sm"
-              style={{
-                borderColor: "var(--border)",
-                backgroundColor: "var(--surface)",
-              }}
-              autoComplete="off"
-            />
-            {searchQuery.length > 0 && (
-              <div className="mt-1 flex flex-col gap-1">
-                {searchResults.map((it) => {
-                  const onDraft = buildLines.some(
-                    (l) => l.itemId === it.id,
-                  );
-                  return (
+                    {savedPlace.filename}
+                  </button>{" "}
+                  <SavedPlaceInfoButton where={savedPlace.where} />
+                  {onEdit && (
                     <button
-                      key={it.id}
                       type="button"
-                      onClick={() => addFromSearch(it)}
-                      aria-label={`Add ${it.name} to the requisition`}
-                      className="flex items-center gap-2 rounded-xl border px-2 py-1.5 text-left"
-                      style={{
-                        borderColor: "var(--border)",
-                        backgroundColor: "var(--surface)",
-                      }}
+                      aria-label="Edit this requisition in Inventory Checks"
+                      onClick={onEdit}
+                      className={`${REQ_EDIT_BUTTON_CLASS} ml-1.5`}
+                      style={REQ_EDIT_BUTTON_STYLE}
                     >
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate text-sm font-semibold leading-tight">
-                          {it.name}
-                        </span>
-                        <span className="block text-xs text-[var(--dim)]">
-                          {it.category}
-                          {it.sku
-                            ? ` · Material # ${it.sku}`
-                            : " · Material # —"}
-                          {` · ${it.onHand} on hand`}
-                        </span>
-                      </span>
-                      <span
-                        className="shrink-0 rounded-full px-2.5 py-1 text-xs font-bold"
-                        style={
-                          onDraft
-                            ? {
-                                backgroundColor: "var(--surface-alt)",
-                                color: "var(--text)",
-                              }
-                            : {
-                                backgroundColor: "var(--accent)",
-                                color: "var(--accent-text)",
-                              }
-                        }
-                      >
-                        {onDraft ? "On requisition" : "Add"}
-                      </span>
+                      Edit
                     </button>
-                  );
-                })}
-                {searchResults.length === 0 && (
-                  <p className="px-2 py-1.5 text-sm text-[var(--dim)]">
-                    No inventory items match that search.
+                  )}
+                </p>
+                <div className="mt-2">{saveFileButton}</div>
+                {shiftPicker}
+                {copiedSaveName && (
+                  <p
+                    className="mt-1 text-xs font-bold"
+                    style={{ color: "var(--accent)" }}
+                    role="status"
+                  >
+                    Copied
                   </p>
                 )}
               </div>
             )}
-          </div>
+            {pdf && !savedPlace && (
+              <>
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  {saveFileButton}
+                  {onEdit && (
+                    <button
+                      type="button"
+                      aria-label="Edit this requisition in Inventory Checks"
+                      onClick={onEdit}
+                      className={REQ_EDIT_BUTTON_CLASS}
+                      style={REQ_EDIT_BUTTON_STYLE}
+                    >
+                      Edit
+                    </button>
+                  )}
+                </div>
+                {shiftPicker}
+              </>
+            )}
+          </>
+        ) : (
+          <p className="mt-2 text-sm text-[var(--dim)]">
+            Loading the saved form…
+          </p>
+        ))}
+    </div>
+  );
+}
 
-          <section
-            aria-label="Items added from the filled requisition"
-            className="rounded-xl border"
+/** Saved-form access from an Inventory Checks day (Derek's
+    request): when a calendar day that has a sent requisition
+    is opened, the day's view carries the same saved-form
+    access as the Requisitions tab — the form preview with
+    Download PDF / Save file, Send email, and the saved-place
+    line — so the saved file can be reached again from the
+    date it belongs to, not only from the Requisitions tab.
+    The flow is the Requisitions tab's own, kept in step with
+    it: the environment-aware save (desktop Save As picker,
+    in-app save-where pop-up), every save remembered on this
+    device, and Send email through the native share sheet —
+    the Save to Files route — with the mailto reminder flow
+    kept only where file sharing doesn't exist. This
+    component owns that flow's state for one requisition in
+    the day view; the tab's own copy stays in
+    RequisitionTab. */
+function DayRequisitionFormPanel({
+  business,
+  req,
+  onEdit,
+  titleSlot,
+}: {
+  business: BitBusiness;
+  req: BitRequisition;
+  /** The same Edit button the Requisitions tab carries
+      (Derek, 2026-11-19): here it unlocks the completed day
+      for editing — new items are added through the edit of
+      the day's requisition form, not a fresh check. */
+  onEdit?: () => void;
+  /** The panel's title line (requisition number, date and
+      "Saved by Shift …"), rendered by the preview in the
+      same row as its Preview form button (Derek, 2026-11-19). */
+  titleSlot?: ReactNode;
+}) {
+  const stationNo = stationNoOf(business);
+  const [msg, setMsg] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [emailBusy, setEmailBusy] = useState(false);
+  const [saveChoice, setSaveChoice] = useState<{
+    base64: string;
+    filename: string;
+    pageCount: number;
+    requisitionId: number;
+  } | null>(null);
+  const [emailReminder, setEmailReminder] = useState<{
+    mailtoHref: string;
+    filename: string;
+    where: string;
+  } | null>(null);
+  // Bumped whenever a form save is remembered, so the
+  // saved-place note re-reads.
+  const [, bumpSavePlaces] = useState(0);
+
+  const downloadedMsg = (pageCount: number) =>
+    pageCount > 1
+      ? `Saved REQ form downloaded — ${pageCount} pages, numbered page by page.`
+      : "Saved REQ form downloaded.";
+
+  /** Download PDF / Save file from the preview: the same
+      environment-aware save as the Requisitions tab — the
+      desktop Save As picker where it exists, otherwise the
+      in-app save-where pop-up. Every completed save is
+      remembered on this device. */
+  async function handleFormReady(pdf: {
+    base64: string;
+    filename: string;
+    pageCount: number;
+  }) {
+    setError(null);
+    setMsg(null);
+    if (desktopSavePickerAvailable()) {
+      const outcome = await savePdfWithPicker(pdf.base64, pdf.filename);
+      if (outcome.outcome === "saved") {
+        rememberReqFormSave(
+          business.id,
+          req.id,
+          {
+            filename: outcome.savedName,
+            where: "the folder you picked",
+          },
+          outcome.handle,
+        );
+        bumpSavePlaces((n) => n + 1);
+        setMsg(
+          pdf.pageCount > 1
+            ? `Saved REQ form saved as "${outcome.savedName}" — ${pdf.pageCount} pages, numbered page by page.`
+            : `Saved REQ form saved as "${outcome.savedName}" in the folder you picked.`,
+        );
+        return;
+      }
+      if (outcome.outcome === "cancelled") {
+        setMsg("Save cancelled — the form wasn't saved.");
+        return;
+      }
+      if (downloadPdfBase64(pdf.base64, pdf.filename)) {
+        rememberReqFormSave(business.id, req.id, {
+          filename: pdf.filename,
+          where: "your Downloads folder",
+        });
+        bumpSavePlaces((n) => n + 1);
+        setMsg(downloadedMsg(pdf.pageCount));
+      } else {
+        setError("The saved form couldn't be downloaded.");
+      }
+      return;
+    }
+    setSaveChoice({ ...pdf, requisitionId: req.id });
+  }
+
+  /** The email's subject and header-only body (no items,
+      no reminder line): one composition feeding both Send
+      email routes — the share sheet's title and text on the
+      phone, and the mailto fallback's subject and body
+      where file sharing doesn't exist. */
+  function reqEmailParts(): { subject: string; body: string } {
+    const sentLong = fmtDateDMY(req.sentAt);
+    const subject = reqEmailSubject({
+      division: business.division ?? "",
+      stationNo,
+      dateLong: sentLong,
+      doName: req.preparedBy ?? "",
+    });
+    const body = [
+      "Send to: tfsqm@toronto.ca",
+      "",
+      `Division: ${business.division ?? ""}`,
+      `Station: ${stationNo}`,
+      `Date: ${sentLong}`,
+      `Req. No.: ${req.reqNo}`,
+      `D.O. Name: ${req.preparedBy ?? ""}`,
+    ].join("\n");
+    return { subject, body };
+  }
+
+  function reqMailtoHref(): string {
+    const { subject, body } = reqEmailParts();
+    return `mailto:tfsqm@toronto.ca?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+  }
+
+  /** Send email from the preview (Derek's direction): the
+      same route as Save to Files — the form goes out
+      through the native share sheet as a real attachment,
+      the composed subject and header riding along as the
+      share's title and text; the user picks Mail in the
+      sheet. Only where file sharing doesn't exist does the
+      old flow run: the reminder pop-up naming the remembered
+      saved copy — or, when none is remembered, the form
+      downloads first and the reminder names that copy — and
+      the mail app opens from the reminder's Continue
+      anchor. */
+  async function startReqEmail(pdf: {
+    base64: string;
+    filename: string;
+    pageCount: number;
+  }) {
+    setMsg(null);
+    setError(null);
+    if (canSharePdfFile(pdf.base64, pdf.filename)) {
+      setEmailBusy(true);
+      try {
+        const { subject, body } = reqEmailParts();
+        const outcome = await sharePdfFileWithText(
+          pdf.base64,
+          pdf.filename,
+          subject,
+          body,
+        );
+        if (outcome === "shared") {
+          setMsg(
+            "Form shared — if you picked Mail, the form is attached to the email; send it to tfsqm@toronto.ca.",
+          );
+          return;
+        }
+        if (outcome === "cancelled") {
+          // Dismissing the share sheet without choosing
+          // anything is silent (Derek's direction): no
+          // "Share cancelled" status is added.
+          return;
+        }
+      } finally {
+        setEmailBusy(false);
+      }
+    }
+    const place = readReqFormSave(business.id, req.id);
+    if (place) {
+      setEmailReminder({
+        mailtoHref: reqMailtoHref(),
+        filename: place.filename,
+        where: place.where,
+      });
+      return;
+    }
+    setEmailBusy(true);
+    try {
+      const res = await api.downloadBitSavedRequisitionForm({
+        businessId: business.id,
+        requisitionId: req.id,
+      });
+      if (!res.ok || !res.pdfBase64) {
+        setError(
+          res.error ?? "The saved form couldn't be loaded for email.",
+        );
+        return;
+      }
+      const filename = res.filename ?? `Requisition ${req.reqNo}.pdf`;
+      if (!downloadPdfBase64(res.pdfBase64, filename)) {
+        setError("The saved form couldn't be downloaded.");
+        return;
+      }
+      const newPlace: ReqFormSavePlace = {
+        filename,
+        where: "your Downloads folder",
+      };
+      rememberReqFormSave(business.id, req.id, newPlace);
+      bumpSavePlaces((n) => n + 1);
+      setEmailReminder({
+        mailtoHref: reqMailtoHref(),
+        filename: newPlace.filename,
+        where: newPlace.where,
+      });
+    } catch {
+      setError("The email couldn't be prepared. Try again.");
+    } finally {
+      setEmailBusy(false);
+    }
+  }
+
+  /** Bookkeeping for the reminder pop-up's Continue tap —
+      the anchor's own navigation opens the mail app; this
+      only dismisses the pop-up and sets the status line. */
+  function noteEmailOpened() {
+    if (!emailReminder) return;
+    const reminder = emailReminder;
+    setEmailReminder(null);
+    setMsg(
+      `Email opened to tfsqm@toronto.ca with the subject filled in. Attach the form from where you saved it: "${reminder.filename}" in ${reminder.where}.`,
+    );
+  }
+
+  const savePlace = readReqFormSave(business.id, req.id);
+
+  return (
+    <div>
+      {error && (
+        <p role="alert" className="mt-1 text-sm font-semibold text-[var(--red)]">
+          {error}
+        </p>
+      )}
+      {msg && (
+        <p className="mt-1 text-sm font-semibold" role="status">
+          {msg}
+        </p>
+      )}
+      <SavedRequisitionFormPreview
+        businessId={business.id}
+        requisitionId={req.id}
+        onDownloadPdf={(pdf) => void handleFormReady(pdf)}
+        onSendEmail={(pdf) => void startReqEmail(pdf)}
+        emailBusy={emailBusy}
+        consolidateSaveButton
+        savedPlace={savePlace}
+        onEdit={onEdit}
+        titleSlot={titleSlot}
+      />
+      {saveChoice && (
+        <VoiceUpdateTopPopup label="Save the form">
+          <div
+            className="rounded-3xl border p-4"
             style={{
               borderColor: "var(--border)",
               backgroundColor: "var(--surface)",
             }}
           >
-            <button
-              type="button"
-              aria-expanded={filledReqOpen}
-              onClick={() => setFilledReqOpen((o) => !o)}
-              className="flex w-full items-center gap-2 px-3 py-2.5 text-left"
-            >
-              <span className="min-w-0 flex-1">
-                <span className="block text-sm font-bold">
-                  Added from the filled requisition — 3rd file
-                </span>
-                <span className="block text-xs text-[var(--dim)]">
-                  {filledReqItems.length}{" "}
-                  {filledReqItems.length === 1 ? "item" : "items"} from
-                  that form are on the inventory list — these, and
-                  nothing else, came from that file.
-                </span>
-              </span>
-              <span
-                className="shrink-0 rounded-full px-2.5 py-1 text-xs font-bold"
+            <p className="text-sm font-bold">Save the form where?</p>
+            <p className="mt-0.5 text-xs text-[var(--dim)]">
+              {saveChoice.filename}
+            </p>
+            <div className="mt-3 flex flex-col gap-2">
+              {canSharePdfFile(saveChoice.base64, saveChoice.filename) && (
+                <button
+                  type="button"
+                  aria-label="Save to Files"
+                  className="rounded-full px-4 py-2 text-sm font-bold"
+                  style={{
+                    backgroundColor: "var(--accent)",
+                    color: "var(--accent-text)",
+                  }}
+                  onClick={() => {
+                    const choice = saveChoice;
+                    setSaveChoice(null);
+                    void (async () => {
+                      if (
+                        await sharePdfFile(choice.base64, choice.filename)
+                      ) {
+                        rememberReqFormSave(
+                          business.id,
+                          choice.requisitionId,
+                          {
+                            filename: choice.filename,
+                            where:
+                              "Files, where you put it in the share sheet",
+                          },
+                        );
+                        bumpSavePlaces((n) => n + 1);
+                        setMsg(
+                          "Form shared — it's saved where you picked in the share sheet.",
+                        );
+                      }
+                    })();
+                  }}
+                >
+                  Save to Files
+                </button>
+              )}
+              {/* The plain download is offered only where
+                  the share sheet can't take the file: in
+                  the in-app view the anchor download is
+                  silently ignored by the webview (Derek's
+                  report — the button appeared to work and
+                  no file ever arrived), while Save to Files
+                  above is the working route there. In a
+                  full browser without file sharing the
+                  download works and stays. */}
+              {!canSharePdfFile(saveChoice.base64, saveChoice.filename) && (
+                <button
+                  type="button"
+                  aria-label="Download the form"
+                  className="rounded-full px-4 py-2 text-sm font-bold"
+                  style={{
+                    backgroundColor: "var(--surface-alt)",
+                    color: "var(--text)",
+                  }}
+                  onClick={() => {
+                    const choice = saveChoice;
+                    setSaveChoice(null);
+                    if (downloadPdfBase64(choice.base64, choice.filename)) {
+                      rememberReqFormSave(
+                        business.id,
+                        choice.requisitionId,
+                        {
+                          filename: choice.filename,
+                          where: "your Downloads folder",
+                        },
+                      );
+                      bumpSavePlaces((n) => n + 1);
+                      setMsg(downloadedMsg(choice.pageCount));
+                    } else {
+                      setError("The saved form couldn't be downloaded.");
+                    }
+                  }}
+                >
+                  Download
+                </button>
+              )}
+              <button
+                type="button"
+                aria-label="Cancel saving the form"
+                className="rounded-full border px-4 py-2 text-sm font-bold"
                 style={{
-                  backgroundColor: "var(--surface-alt)",
+                  borderColor: "var(--border)",
+                  backgroundColor: "var(--surface)",
                   color: "var(--text)",
                 }}
+                onClick={() => setSaveChoice(null)}
               >
-                {filledReqOpen ? "Hide" : "Show"}
-              </span>
-            </button>
-            {filledReqOpen && (
-              <div className="flex flex-col gap-1 px-3 pb-3">
-                {filledReqItems.map((it) => (
-                  <div
-                    key={it.id}
-                    className="flex items-center gap-2 rounded-lg px-2 py-1.5"
-                    style={{ backgroundColor: "var(--surface-alt)" }}
-                  >
-                    <span className="min-w-0 flex-1 text-sm font-semibold">
-                      {it.name}
-                    </span>
-                    <span className="shrink-0 text-xs text-[var(--dim)]">
-                      {it.category} · {it.onHand} on hand
-                    </span>
-                  </div>
-                ))}
-                {filledReqItems.length === 0 && (
-                  <p className="text-sm text-[var(--dim)]">
-                    No items from that form are on the inventory list
-                    yet.
-                  </p>
-                )}
-              </div>
-            )}
-          </section>
-
-          {buildLines.length === 0 ? (
-            <p
-              className="rounded-xl px-3 py-3 text-sm font-semibold"
-              style={{
-                backgroundColor: "var(--ok-bg)",
-                color: "var(--ok-text)",
-              }}
-            >
-              Nothing to requisition — every item is above par and
-              nothing is waiting to be resubmitted. Use the search
-              above to add an item by hand.
-            </p>
-          ) : (
-            <div className="flex flex-col gap-2">
-              {lineGroups.map((g) => {
-                const isOpen = expanded.has(g.category);
-                return (
-                  <section key={g.category} aria-label={g.category}>
-                    <button
-                      type="button"
-                      aria-expanded={isOpen}
-                      onClick={() => toggleGroup(g.category)}
-                      className="flex w-full items-center gap-2 rounded-xl border-2 px-3 py-2 text-left"
-                      style={{
-                        borderColor: "var(--accent)",
-                        backgroundColor: "var(--accent-soft)",
-                      }}
-                    >
-                      {/* One header spec (Beta 0.05, audit #9):
-                          chevron on the LEFT, item count in the
-                          title as "- X", no right-side count. */}
-                      <Chevron collapsed={!isOpen} />
-                      <span
-                        aria-hidden="true"
-                        className="h-3.5 w-3.5 shrink-0 rounded-full"
-                        style={{
-                          backgroundColor: catColor(
-                            business.colors,
-                            g.category,
-                          ),
-                        }}
-                      />
-                      <span className="min-w-0 flex-1 truncate font-bold">
-                        {g.category} - {g.lines.length}
-                      </span>
-                    </button>
-                    {isOpen && (
-                      <div className="mt-1 flex flex-col gap-1">
-                        {g.lines.map((line) => {
-                          const qty = qtyOf(line);
-                          return (
-                  <div
-                    key={line.key}
-                    id={`req-line-${line.key}`}
-                    className="flex items-center gap-2 rounded-xl border px-2 py-1.5"
-                    style={
-                      flashKey === line.key
-                        ? {
-                            borderColor: "var(--accent)",
-                            backgroundColor: "var(--accent-soft)",
-                          }
-                        : {
-                            borderColor: "var(--border)",
-                            backgroundColor: "var(--surface)",
-                          }
-                    }
-                  >
-                    <div className="min-w-0 flex-1">
-                      <p className="text-sm font-semibold leading-tight">
-                        {line.name}
-                        {line.resubmitted && (
-                          <span
-                            className="ml-2 rounded-full px-1.5 py-0.5 text-[13px] font-bold"
-                            style={{
-                              backgroundColor: "var(--amber-soft)",
-                              color: "var(--amber)",
-                            }}
-                          >
-                            Resubmitted
-                          </span>
-                        )}
-                      </p>
-                      <p className="text-xs text-[var(--dim)]">
-                        {line.category}
-                        {line.materialNo
-                          ? ` · Material # ${line.materialNo}`
-                          : " · Material # —"}
-                      </p>
-                    </div>
-                    <span className="shrink-0 text-xs font-semibold text-[var(--dim)]">
-                      Qty
-                    </span>
-                    <div className="flex shrink-0 items-center gap-1">
-                      <button
-                        type="button"
-                        aria-label={`Order fewer of ${line.name}`}
-                        className="h-8 w-8 rounded-full text-lg font-bold"
-                        style={{ backgroundColor: "var(--surface-alt)" }}
-                        disabled={qty <= 0}
-                        onClick={() =>
-                          setQtyEdits((prev) => ({
-                            ...prev,
-                            [line.key]: Math.max(0, qty - 1),
-                          }))
-                        }
-                      >
-                        −
-                      </button>
-                      <span className="min-w-10 rounded-lg px-1 py-1.5 text-center text-sm font-bold" style={{ backgroundColor: "var(--surface-alt)" }}>
-                        {qty}
-                      </span>
-                      <button
-                        type="button"
-                        aria-label={`Order more of ${line.name}`}
-                        className="h-8 w-8 rounded-full text-lg font-bold"
-                        style={{ backgroundColor: "var(--surface-alt)" }}
-                        onClick={() =>
-                          setQtyEdits((prev) => ({
-                            ...prev,
-                            [line.key]: qty + 1,
-                          }))
-                        }
-                      >
-                        +
-                      </button>
-                    </div>
-                    <span className="w-12 shrink-0 text-xs text-[var(--dim)]">
-                      {line.unit}
-                    </span>
-                    {line.draftExtraId != null && (
-                      <button
-                        type="button"
-                        aria-label={`Remove ${line.name} from the requisition`}
-                        className="shrink-0 rounded-full px-2 py-1 text-xs font-bold"
-                        style={{
-                          backgroundColor: "var(--surface-alt)",
-                          color: "var(--text)",
-                        }}
-                        onClick={() =>
-                          removeExtra.mutate(line.draftExtraId as number)
-                        }
-                      >
-                        Remove
-                      </button>
-                    )}
-                    {line.manual && (
-                      <button
-                        type="button"
-                        aria-label={`Remove ${line.name} from the requisition`}
-                        className="shrink-0 rounded-full px-2 py-1 text-xs font-bold"
-                        style={{
-                          backgroundColor: "var(--surface-alt)",
-                          color: "var(--text)",
-                        }}
-                        onClick={() => removeManualLine(line)}
-                      >
-                        Remove
-                      </button>
-                    )}
-                          </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </section>
-                );
-              })}
+                Cancel
+              </button>
             </div>
-          )}
-
+          </div>
+        </VoiceUpdateTopPopup>
+      )}
+      {emailReminder && (
+        <VoiceUpdateTopPopup label="Attach the form">
           <div
-            className="rounded-xl border p-3"
+            className="rounded-3xl border p-4"
             style={{
               borderColor: "var(--border)",
               backgroundColor: "var(--surface)",
             }}
           >
-            <h3 className="text-base font-bold">Requisition</h3>
-            <label className="mt-2 flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
-              Send to (email)
-              <input
-                value={sendTo}
-                aria-label="Send to email address"
-                onChange={(e) => setSendTo(e.target.value)}
-                placeholder="Supplier's email address"
-                className={fieldCls}
-                style={fieldStyle}
-                autoComplete="off"
-              />
-            </label>
-            <p className="mt-1 text-xs font-semibold text-[var(--dim)]">
-              To: {sendTo.trim() || "Not set yet"} · Subject: {emailSubject}
+            <p className="text-sm font-bold">
+              Attach the form before sending
             </p>
-            <pre
-              className="mt-2 overflow-x-auto whitespace-pre-wrap rounded-lg border p-2 text-xs"
-              style={{
-                borderColor: "var(--border)",
-                backgroundColor: "var(--surface-alt)",
-              }}
-            >
-              {requisitionText}
-            </pre>
-            <div className="mt-3 flex flex-wrap items-center gap-2">
+            <p className="mt-1 text-sm text-[var(--dim)]">
+              Your mail app will open addressed to
+              tfsqm@toronto.ca with the subject filled in. The
+              form can't be attached automatically — attach the
+              saved copy:{" "}
+              <span className="font-bold text-[var(--text)]">
+                {emailReminder.filename}
+              </span>
+              , saved in {emailReminder.where}.
+            </p>
+            <div className="mt-3 flex flex-col gap-2">
               <a
-                href={mailto}
-                className="rounded-full px-4 py-2 text-sm font-bold"
+                href={emailReminder.mailtoHref}
+                aria-label="Continue to the mail app"
+                className="flex min-h-12 items-center justify-center rounded-full px-4 py-2 text-sm font-bold"
                 style={{
                   backgroundColor: "var(--accent)",
                   color: "var(--accent-text)",
                 }}
+                onClick={noteEmailOpened}
               >
-                Open in email app
+                Continue to email
               </a>
               <button
                 type="button"
-                className="rounded-full px-4 py-2 text-sm font-bold"
+                aria-label="Cancel sending the email"
+                className="rounded-full border px-4 py-2 text-sm font-bold"
                 style={{
-                  backgroundColor: "var(--surface-alt)",
+                  borderColor: "var(--border)",
+                  backgroundColor: "var(--surface)",
                   color: "var(--text)",
                 }}
-                onClick={() => void copyText()}
+                onClick={() => setEmailReminder(null)}
               >
-                Copy requisition text
+                Cancel
               </button>
-              <button
-                type="button"
-                className="rounded-full px-4 py-2 text-sm font-bold"
-                style={{
-                  backgroundColor: "var(--surface-alt)",
-                  color: "var(--text)",
-                }}
-                disabled={
-                  formPdf.isPending ||
-                  savedDownload.isPending ||
-                  (!hasSavedForm && sendLines.length === 0)
-                }
-                onClick={() => {
-                  if (hasSavedForm) savedDownload.mutate();
-                  else formPdf.mutate();
-                }}
-              >
-                {formPdf.isPending || savedDownload.isPending
-                  ? "Preparing PDF…"
-                  : "Download PDF"}
-              </button>
-              <button
-                type="button"
-                className="rounded-full px-4 py-2 text-sm font-bold"
-                style={{
-                  backgroundColor: "var(--surface-alt)",
-                  color: "var(--text)",
-                }}
-                disabled={send.isPending || sendLines.length === 0}
-                onClick={attemptSend}
-              >
-                {send.isPending ? "Sending…" : "Mark requisition as sent"}
-              </button>
-              {copied && (
-                <span className="text-sm font-bold text-[var(--ok-text)]">
-                  Copied ✓
-                </span>
-              )}
             </div>
-            {sendLines.length === 0 && buildLines.length > 0 && (
-              <p className="mt-2 text-sm text-[var(--dim)]">
-                Every quantity is 0 — raise at least one quantity to
-                send the requisition.
-              </p>
-            )}
-            {sendError && (
-              <p
-                role="alert"
-                className="mt-2 text-sm font-semibold text-[var(--red)]"
-              >
-                {sendError}
-              </p>
-            )}
-            {sendMsg && (
-              <p className="mt-2 text-sm font-semibold" role="status">
-                {sendMsg}
-              </p>
-            )}
-            {formPdfError && (
-              <p
-                role="alert"
-                className="mt-2 text-sm font-semibold text-[var(--red)]"
-              >
-                {formPdfError}
-              </p>
-            )}
-            {formPdfMsg && (
-              <p className="mt-2 text-sm font-semibold" role="status">
-                {formPdfMsg}
-              </p>
-            )}
-            {hasSavedForm && savedFormInfo.data && (
-              <p className="mt-2 text-sm text-[var(--dim)]">
-                Download PDF gets the approved form for Requisition{" "}
-                {savedFormInfo.data.reqNo}
-                {savedFormInfo.data.savedAt
-                  ? `, saved ${longDateOrEmpty(savedFormInfo.data.savedAt)}`
-                  : ""}{" "}
-                — the copy reviewed and approved after the inventory
-                check.
-              </p>
-            )}
           </div>
-        </>
+        </VoiceUpdateTopPopup>
       )}
+    </div>
+  );
+}
 
-      {!requisition && checkMsg && (
-        <p className="text-sm font-semibold" role="status">
-          {checkMsg}
+/**
+ * The Requisitions tab (Derek's simplification): just the
+ * heading "Requisitions" and the list of recent requisitions —
+ * the outstanding one first, then the closed history, newest
+ * first. Everything else that used to live here (the draft
+ * builder, header fields, form scan, check-off) is gone: a
+ * requisition is created and sent from Inventory Checks
+ * through the review pop-up, and this tab is its file.
+ * The list is filed by month, then by shift (Derek's
+ * requests): exactly three month dropdowns always show —
+ * the previous month, the current month (highlighted around
+ * its border) and the next month (a view-only look-ahead
+ * listing its requisition days and the shift on duty for
+ * each) — newest month first, the window rolling forward on
+ * its own as months turn; inside each month the shift
+ * folders — one per shift that saved a requisition that
+ * month, the shift recorded when its check was
+ * finished — with each requisition's line saying which shift
+ * saved it. Requisitions with no shift recorded collect in
+ * their month's "No shift recorded" folder. The current
+ * month's dropdown starts open; the other months and all
+ * shift folders start collapsed. An opened requisition's panel
+ * carries
+ * A / B / C / D buttons beside the saved file name that
+ * assign its shift and file it under that shift's folder. Every row
+ * swipes left to delete (the Checks rows' red Delete box):
+ * deleting removes the requisition for good, and its day's
+ * ✓ Done on the Checks calendar goes with it when no other
+ * requisition was sent that day.
+ * Tapping a requisition opens its saved form preview (the
+ * exact approved PDF) with Download PDF and Send email at the
+ * bottom of the preview — the tab's only path to either
+ * (Derek's consolidation). A requisition with no saved form
+ * (sent before forms were saved) opens its lines instead,
+ * shown plainly — name, amount ordered, Material #.
+ */
+/** One line of the counts editor below: a saved requisition
+    line being re-counted, or a line the edit adds. A `locked`
+    line was already checked off on the delivery — its count is
+    on file (its check-off already moved stock), so the editor
+    shows it read-only and the server locks it the same way. */
+type ReqEditLine = {
+  key: string;
+  lineId: number | null;
+  itemId: number | null;
+  name: string;
+  materialNo: string | null;
+  qty: number;
+  unit: string;
+  category: string;
+  locked: boolean;
+  status: "pending" | "received" | "not_received";
+  qtyReceived: number | null;
+};
+
+/** Edit the counts on a saved requisition, in place in the
+    Requisitions tab (Derek's request — "I forgot to add
+    something"): change any pending line's ordered amount,
+    take a pending line off, or search the inventory and add
+    the item that was missed. Saving runs
+    updateBitRequisitionLines, which updates the requisition
+    and rebuilds its saved form to match — the requisition
+    keeps its number and its sent date; it is the same
+    requisition, corrected, not a new send, and nothing goes
+    back through an inventory check. */
+function RequisitionCountsEditor({
+  business,
+  req,
+  items,
+  manifestItems,
+  onCancel,
+  onSaved,
+}: {
+  business: BitBusiness;
+  req: BitRequisition;
+  items: BitItem[];
+  manifestItems: BitItem[];
+  onCancel: () => void;
+  onSaved: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const [lines, setLines] = useState<ReqEditLine[]>(() =>
+    req.lines.map((l) => ({
+      key: `line-${l.id}`,
+      lineId: l.id,
+      itemId: l.itemId,
+      name: l.name,
+      materialNo: l.materialNo,
+      qty: l.qtyOrdered,
+      unit: l.unit,
+      category: l.category,
+      locked: l.status !== "pending",
+      status: l.status,
+      qtyReceived: l.qtyReceived,
+    })),
+  );
+  const [search, setSearch] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  const save = useMutation({
+    mutationFn: async () =>
+      await api.updateBitRequisitionLines({
+        businessId: business.id,
+        requisitionId: req.id,
+        // The saved form's signatures, re-rendered from the
+        // typed initials retained on the requisition — the
+        // same renderings the review pop-up sends — so the
+        // rebuilt form keeps them.
+        doSignaturePng: await renderSignaturePng(
+          req.formFillout?.doInitials ?? "",
+        ),
+        filledBySignaturePng: await renderSignaturePng(
+          req.formFillout?.filledByInitials ?? "",
+        ),
+        lines: lines.map((l) => ({
+          lineId: l.lineId,
+          itemId: l.itemId,
+          name: l.name,
+          materialNo: l.materialNo,
+          qty: l.qty,
+          unit: l.unit,
+          category: l.category,
+        })),
+      }),
+    onSuccess: (res) => {
+      if (res.ok) {
+        void queryClient.invalidateQueries({ queryKey: ["bit"] });
+        onSaved();
+      } else {
+        setError(res.error ?? "The changes couldn't be saved.");
+      }
+    },
+    onError: () =>
+      setError("The changes couldn't be saved. Try again."),
+  });
+
+  function setQty(key: string, qty: number) {
+    setLines((prev) =>
+      prev.map((l) =>
+        l.key === key
+          ? {
+              ...l,
+              qty: Math.min(
+                100000,
+                Math.max(1, Number.isFinite(qty) ? Math.floor(qty) : 1),
+              ),
+            }
+          : l,
+      ),
+    );
+  }
+
+  function removeLine(key: string) {
+    setLines((prev) => prev.filter((l) => l.key !== key));
+  }
+
+  function addItem(it: BitItem) {
+    setLines((prev) => [
+      ...prev,
+      {
+        key: `new-${it.id}`,
+        lineId: null,
+        itemId: it.id,
+        name: it.name,
+        materialNo: it.sku,
+        qty: 1,
+        unit: it.unit,
+        category: it.category,
+        locked: false,
+        status: "pending",
+        qtyReceived: null,
+      },
+    ]);
+    setSearch("");
+    setError(null);
+  }
+
+  // Add-an-item search: the same full-inventory matching the
+  // Inventory Checks search uses (the active list and the
+  // manifest together, scored by matched words), leaving out
+  // items already standing on this requisition.
+  const searching = search.trim().length > 0;
+  const results = useMemo(() => {
+    if (!searching) return [] as BitItem[];
+    const taken = new Set(
+      lines
+        .map((l) => l.itemId)
+        .filter((id): id is number => id != null),
+    );
+    const seen = new Set<number>();
+    const scored: { it: BitItem; score: number }[] = [];
+    for (const it of [...items, ...manifestItems]) {
+      if (taken.has(it.id) || seen.has(it.id)) continue;
+      seen.add(it.id);
+      const score = bitItemSearchScore(search, it.name, it.sku);
+      if (score > 0) scored.push({ it, score });
+    }
+    scored.sort(
+      (a, b) =>
+        b.score - a.score ||
+        Number(b.it.onList) - Number(a.it.onList) ||
+        a.it.name.localeCompare(b.it.name),
+    );
+    return scored.slice(0, 8).map((s) => s.it);
+  }, [searching, search, items, manifestItems, lines]);
+
+  return (
+    <div className="mt-2 flex flex-col gap-2">
+      <p className="text-sm font-bold">Edit the counts</p>
+      <p className="text-xs text-[var(--dim)]">
+        Change any count, take an item off, or add one you
+        forgot — the requisition and its saved form are updated
+        together. Items already checked off on the delivery are
+        locked.
+      </p>
+      {lines.length === 0 && (
+        <p className="text-sm text-[var(--dim)]">
+          Nothing is on this requisition now. Add an item below
+          to keep it — or Cancel, and delete the requisition
+          instead.
         </p>
       )}
-
-      {history.length > 0 && (
-        <section aria-label="Requisition history">
-          {/* One header spec (Beta 0.05, audit #9): the standard
-              accent box, chevron on the LEFT, the count in the
-              title as "- X" (never "(N on file)"), and an ⓘ beside
-              it listing the requisition numbers it counts. */}
-          <div
-            className="flex w-full items-center gap-2 rounded-xl border-2 px-3 py-2"
-            style={{
-              borderColor: "var(--accent)",
-              backgroundColor: "var(--accent-soft)",
-            }}
-          >
-            <button
-              type="button"
-              aria-expanded={historyOpen}
-              onClick={() => setHistoryOpen((o) => !o)}
-              // -my-2 py-2 (audit #10): the toggle's tappable
-              // area fills the banner's full height, like the
-              // other banner toggles — the negative margins
-              // cancel the extra padding in layout, so the
-              // banner doesn't grow.
-              className="-my-2 flex min-w-0 flex-1 items-center gap-2 py-2 text-left"
-            >
-              <Chevron collapsed={!historyOpen} />
-              <span className="min-w-0 flex-1 font-bold">
-                Requisition history - {history.length}
-              </span>
-            </button>
-            <BitInfoListButton
-              names={history.map((h) => h.reqNo)}
-              emptyText="No requisitions"
-              ariaLabel="Show the requisitions in this history"
-            />
-          </div>
-          {historyOpen && (
-            <div className="mt-1 flex flex-col gap-1">
-              {history.map((h) => (
-                <div
-                  key={h.id}
-                  className="rounded-xl border px-2 py-1.5"
-                  style={{
-                    borderColor: "var(--border)",
-                    backgroundColor: "var(--surface)",
-                  }}
-                >
-                  <p className="text-sm font-semibold">
-                    {h.reqNo} · sent{" "}
-                    {new Date(h.sentAt).toLocaleDateString("en-CA", {
-                      year: "numeric",
-                      month: "long",
-                      day: "numeric",
-                    })}
-                    {h.closedAt
-                      ? ` · checked off ${new Date(h.closedAt).toLocaleDateString("en-CA", { month: "long", day: "numeric" })}`
-                      : ""}
-                  </p>
-                  <RequisitionStateLine req={h} />
-                  <p className="text-xs text-[var(--dim)]">
-                    {h.lines.filter((l) => l.status === "received").length}{" "}
-                    received ·{" "}
-                    {h.lines.filter((l) => l.status === "not_received").length}{" "}
-                    not received
-                    {h.lines.some((l) => l.status === "not_received")
-                      ? `: ${h.lines
-                          .filter((l) => l.status === "not_received")
-                          .map((l) => l.name)
-                          .join(", ")}`
-                      : ""}
-                  </p>
-                  {/* Each line's check-off mark (audit #5
-                      attribution). */}
-                  <div className="mt-1 flex flex-col gap-1">
-                    {h.lines.map((l) => (
-                      <div
-                        key={l.id}
-                        className="flex flex-wrap items-center gap-2"
-                      >
-                        <span className="min-w-0 flex-1 text-xs">
-                          {l.name}{" "}
-                          <span className="text-[var(--dim)]">
-                            — ordered {l.qtyOrdered} {l.unit}
-                          </span>
-                        </span>
-                        {l.status === "received" && (
-                          <span
-                            className="shrink-0 rounded-full px-2 py-0.5 text-xs font-bold"
-                            style={{
-                              backgroundColor: "var(--ok-bg)",
-                              color: "var(--ok-text)",
-                            }}
-                          >
-                            Received {l.qtyReceived ?? l.qtyOrdered}
-                          </span>
-                        )}
-                        {l.status === "not_received" && (
-                          <span
-                            className="shrink-0 rounded-full px-2 py-0.5 text-xs font-bold"
-                            style={{
-                              backgroundColor: "var(--out-bg)",
-                              color: "var(--out-text)",
-                            }}
-                          >
-                            Not received
-                          </span>
-                        )}
-                        {l.status !== "pending" && (
-                          <span className="shrink-0 text-xs text-[var(--dim)]">
-                            {l.actor === "connected"
-                              ? "Connected account"
-                              : "Primary"}
-                            {l.permanent ? " · Permanent" : ""}
-                          </span>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-      )}
-
-      {/* Pre-send completeness popup (audit #8): lists exactly
-          which header boxes are unfilled. Division and Prepared by
-          can be waived with "Send anyway"; a missing approver
-          cannot — the popup offers the approver field right here
-          and that is the only way through. The backdrop follows
-          the typed-input guard: while the popup's approver field
-          holds text that isn't on file, a backdrop tap does
-          nothing (Go back is the deliberate exit). */}
-      {sendPopupOpen && (
+      {lines.map((l) => (
         <div
-          className="fixed inset-0 z-50 flex items-end justify-center p-4 sm:items-center"
-          style={{ backgroundColor: "rgba(0, 0, 0, 0.45)" }}
-          onClick={() => {
-            if (popupApprover === approver) setSendPopupOpen(false);
-          }}
+          key={l.key}
+          className="flex items-center gap-2 rounded-2xl px-2.5 py-1.5"
+          style={{ backgroundColor: "var(--surface-alt)" }}
         >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="Before you send"
-            className="w-full max-w-md rounded-2xl border p-4"
+          <div className="min-w-0 flex-1">
+            <p className="text-sm font-semibold leading-tight">
+              {l.name}
+            </p>
+            <p className="text-xs text-[var(--dim)]">
+              {l.materialNo ? `Material # ${l.materialNo} · ` : ""}
+              {l.unit}
+              {l.locked
+                ? l.status === "received"
+                  ? ` · Received${l.qtyReceived != null ? ` ${l.qtyReceived}` : ""} — locked`
+                  : " · Not received — locked"
+                : ""}
+            </p>
+          </div>
+          {l.locked ? (
+            <span
+              className="shrink-0 rounded-lg px-2 py-1.5 text-sm font-bold"
+              style={{ backgroundColor: "var(--surface)" }}
+            >
+              {l.qty}
+            </span>
+          ) : (
+            <>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  aria-label={`Order fewer of ${l.name}`}
+                  className="h-12 w-12 rounded-full text-lg font-bold"
+                  style={{ backgroundColor: "var(--surface)" }}
+                  disabled={l.qty <= 1}
+                  onClick={() => setQty(l.key, l.qty - 1)}
+                >
+                  −
+                </button>
+                <input
+                  {...FIELDS.updateBitRequisitionLines.lines.qty}
+                  type="number"
+                  aria-label={`Amount to order of ${l.name}`}
+                  value={l.qty}
+                  onChange={(e) =>
+                    setQty(l.key, e.target.valueAsNumber)
+                  }
+                  className="w-16 rounded-lg px-1 py-1.5 text-center text-sm font-bold"
+                  style={{
+                    backgroundColor: "var(--surface)",
+                    color: "var(--text)",
+                  }}
+                />
+                <button
+                  type="button"
+                  aria-label={`Order more of ${l.name}`}
+                  className="h-12 w-12 rounded-full text-lg font-bold"
+                  style={{ backgroundColor: "var(--surface)" }}
+                  onClick={() => setQty(l.key, l.qty + 1)}
+                >
+                  +
+                </button>
+              </div>
+              <button
+                type="button"
+                aria-label={`Take ${l.name} off this requisition`}
+                className="hit24 shrink-0 px-1 text-sm font-bold"
+                style={{ color: "var(--red)" }}
+                onClick={() => removeLine(l.key)}
+              >
+                Remove
+              </button>
+            </>
+          )}
+        </div>
+      ))}
+      <div>
+        <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
+          Add an item
+          <input
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            aria-label="Search items to add to this requisition"
+            placeholder="Search the inventory…"
+            className="rounded-lg border px-2 py-2 text-sm font-normal text-[var(--text)]"
             style={{
               borderColor: "var(--border)",
               backgroundColor: "var(--surface)",
             }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <h3 className="text-base font-bold">Before you send</h3>
-            <p className="mt-1 text-sm text-[var(--dim)]">
-              These boxes are still unfilled:
-            </p>
-            <ul className="mt-2 flex list-disc flex-col gap-1 pl-5 text-sm font-semibold">
-              {missingDivision && <li>Division</li>}
-              {missingDoName && <li>Prepared by</li>}
-              {missingApprover && <li>Approver</li>}
-            </ul>
-            {missingApprover ? (
-              <>
-                <p className="mt-2 text-sm">
-                  An approver is required before sending — this one
-                  can&rsquo;t be waived. The approver must be
-                  different from the preparer who prepared the
-                  requisition.
-                </p>
-                <label className="mt-2 flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
-                  Approver
-                  <input
-                    value={popupApprover}
-                    aria-label="Approver name"
-                    onChange={(e) => {
-                      setPopupApprover(e.target.value);
-                      setPopupError(null);
-                    }}
-                    placeholder="Approver's name"
-                    className={fieldCls}
-                    style={fieldStyle}
-                    autoComplete="off"
-                  />
-                </label>
-                {popupError && (
-                  <p
-                    role="alert"
-                    className="mt-2 text-sm font-semibold text-[var(--red)]"
-                  >
-                    {popupError}
-                  </p>
-                )}
-              </>
-            ) : (
-              <p className="mt-2 text-sm text-[var(--dim)]">
-                You can go back and fill them in, or send anyway —
-                the requisition goes out with them blank.
+            autoComplete="off"
+          />
+        </label>
+        {searching && (
+          <div className="mt-1 flex flex-col gap-1">
+            {results.length === 0 && (
+              <p className="px-1 py-1 text-sm text-[var(--dim)]">
+                No items match that search.
               </p>
             )}
-            <div className="mt-3 flex flex-wrap gap-2">
+            {results.map((it) => (
+              <button
+                key={it.id}
+                type="button"
+                aria-label={`Add ${it.name} to this requisition`}
+                onClick={() => addItem(it)}
+                className="flex min-h-0 w-full items-center gap-2 rounded-2xl px-3 py-2 text-left"
+                style={{ backgroundColor: "var(--surface-alt)" }}
+              >
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-sm font-semibold">
+                    {it.name}
+                  </span>
+                  <span className="block text-xs text-[var(--dim)]">
+                    {it.sku ? `Material # ${it.sku} · ` : ""}
+                    {it.unit}
+                  </span>
+                </span>
+                <span
+                  className="shrink-0 text-sm font-bold"
+                  style={{ color: "var(--accent)" }}
+                >
+                  Add
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+      {error && (
+        <p
+          role="alert"
+          className="text-sm font-semibold text-[var(--red)]"
+        >
+          {error}
+        </p>
+      )}
+      <div className="flex flex-wrap gap-2">
+        <button
+          type="button"
+          className="rounded-full px-4 py-2 text-sm font-bold"
+          style={{
+            backgroundColor: "var(--accent)",
+            color: "var(--accent-text)",
+          }}
+          disabled={save.isPending || lines.length === 0}
+          onClick={() => {
+            setError(null);
+            save.mutate();
+          }}
+        >
+          {save.isPending ? "Saving…" : "Save changes"}
+        </button>
+        <button
+          type="button"
+          aria-label="Cancel editing the counts"
+          className="rounded-full border px-4 py-2 text-sm font-bold"
+          style={{
+            borderColor: "var(--border)",
+            backgroundColor: "var(--surface)",
+            color: "var(--text)",
+          }}
+          onClick={onCancel}
+        >
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function RequisitionTab({
+  business,
+  items,
+  manifestItems,
+  requisition,
+  history,
+  onEditRequisition,
+}: {
+  business: BitBusiness;
+  /** The business's inventory (active list and manifest), for
+      the counts editor's add-an-item search. */
+  items: BitItem[];
+  manifestItems: BitItem[];
+  requisition: BitRequisition | null;
+  history: BitState["requisitionHistory"];
+  /** The Edit button in an opened requisition's "Saved to"
+      row (Derek, 2026-11-19): goes back to that requisition's
+      day in Inventory Checks, where the requisition is edited
+      (the day view with the Shift picker, search and barcode).
+      Wired by BitApp, which owns the tab state. */
+  onEditRequisition?: (req: BitRequisition) => void;
+}) {
+  const stationNo = stationNoOf(business);
+  const allRequisitions: BitRequisition[] = [
+    ...(requisition ? [requisition] : []),
+    ...history,
+  ];
+  const [openReqId, setOpenReqId] = useState<number | null>(null);
+  // The requisition whose counts are being edited in place
+  // (the Edit counts button on an opened outstanding
+  // requisition): while set, that requisition's panel shows
+  // the counts editor instead of its lines and form preview.
+  const [editingCountsId, setEditingCountsId] = useState<
+    number | null
+  >(null);
+  const [formMsg, setFormMsg] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [emailBusy, setEmailBusy] = useState(false);
+  // The in-app save-where choice (Derek's request): on the
+  // phone there is no Save As dialog, so Download PDF from a
+  // preview opens this pop-up (top of the screen) offering
+  // where the PDF goes — Save to Files through the share
+  // sheet, or a plain download. On desktop the Save As picker
+  // opens instead and this never appears.
+  const [saveChoice, setSaveChoice] = useState<{
+    base64: string;
+    filename: string;
+    pageCount: number;
+    requisitionId: number;
+  } | null>(null);
+  // The Send-email reminder (Derek's plan): set when Send
+  // email is tapped and the saved copy is known — the
+  // top-of-screen pop-up names that file and where it was
+  // saved, and its Continue button opens the mail app with
+  // this mailto (whose body names the same file and place).
+  const [emailReminder, setEmailReminder] = useState<{
+    mailtoHref: string;
+    filename: string;
+    where: string;
+  } | null>(null);
+  // Bumped whenever a form save is remembered, so the
+  // remembered-place notes under the previews re-read.
+  const [, bumpSavePlaces] = useState(0);
+
+  const downloadedMsg = (pageCount: number) =>
+    pageCount > 1
+      ? `Saved REQ form downloaded — ${pageCount} pages, numbered page by page.`
+      : "Saved REQ form downloaded.";
+
+  const queryClient = useQueryClient();
+  // Month dropdowns start with the CURRENT month open and
+  // every other month COLLAPSED (Derek, 2026-11-19: "have the
+  // months collapse every one except for the current month");
+  // the shift folders inside still all start collapsed, as
+  // before. The states track what the user has expanded or
+  // shut themselves from there. Shift folder keys are scoped
+  // by month ("2026-11:A"), so the same shift's folder in
+  // different months opens independently.
+  const [expandedMonths, setExpandedMonths] = useState<Set<string>>(
+    // The current month is the app zone's current month.
+    () => new Set([todayKeyInZone().slice(0, 7)]),
+  );
+  const [expandedFolders, setExpandedFolders] = useState<Set<string>>(
+    new Set(),
+  );
+
+  function toggleMonth(key: string) {
+    setExpandedMonths((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }
+
+  function toggleFolder(key: string) {
+    setExpandedFolders((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }
+
+  // Shift folders (Derek's request): the requisitions are
+  // filed under the shift that saved each one — the shift
+  // recorded when its check was finished. The four shift
+  // folders are auto-populated as the shift set stands
+  // (Derek's request): Shift A, B, C and D always show, even
+  // before any requisition is filed under them, then any
+  // other recorded shift, and requisitions carrying no shift
+  // (sent before shifts were recorded) in their own folder
+  // last — that one shows only when it holds something. The
+  // headers carry the folder name only (Derek's tidy-up: no
+  // hyphen, no requisition count).
+  type ShiftFolder = {
+    key: string;
+    title: string;
+    reqs: BitRequisition[];
+  };
+  const buildShiftFolders = (
+    reqs: BitRequisition[],
+  ): ShiftFolder[] => {
+    const byKey = new Map<string, BitRequisition[]>();
+    for (const req of reqs) {
+      const key = req.shift?.trim() ? req.shift.trim() : "";
+      const list = byKey.get(key);
+      if (list) list.push(req);
+      else byKey.set(key, [req]);
+    }
+    const rank = (key: string) => {
+      if (key === "") return 99;
+      const i = "ABCD".indexOf(key);
+      return i >= 0 ? i : 50;
+    };
+    const keys = ["A", "B", "C", "D", ...byKey.keys()];
+    return [...new Set(keys)]
+      .sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
+      .filter((key) => key !== "" || (byKey.get(key)?.length ?? 0) > 0)
+      .map((key) => ({
+        key: key || "none",
+        title: key ? `Shift ${key}` : "No shift recorded",
+        reqs: byKey.get(key) ?? [],
+      }));
+  };
+
+  // Month groups (Derek, 2026-11-19): the tab's requisitions
+  // are grouped FIRST by the month each was sent — one
+  // collapsible dropdown per month, newest month first — and
+  // the shift folders above are built inside each month from
+  // that month's requisitions, so a month's "No shift
+  // recorded" folder holds only that month's unshifted
+  // requisitions. Months and folders both start collapsed.
+  // EXACTLY THREE month dropdowns always show (Derek,
+  // 2026-11-19): the previous month (kept for reference), the
+  // current month (its dropdown is highlighted around the
+  // border), and the next month (a look-ahead: its requisition
+  // days with the shift the rotation puts on duty — nothing
+  // can be added to it; requisitions are still made in
+  // Inventory Checks). The window is computed from today on
+  // every render, so it rolls forward on its own when a new
+  // month starts: the month two months back drops out of the
+  // tab and the new upcoming month appears. Requisitions from
+  // months outside the window are NOT deleted — they stay on
+  // file (their days keep their ✓ on the Checks calendar);
+  // they simply have no dropdown here any more.
+  const monthGroups: {
+    key: string;
+    title: string;
+    isCurrent: boolean;
+    isNext: boolean;
+    folders: ShiftFolder[];
+  }[] = (() => {
+    const byMonth = new Map<string, BitRequisition[]>();
+    for (const req of allRequisitions) {
+      const sent = new Date(req.sentAt);
+      if (Number.isNaN(sent.getTime())) continue;
+      // A requisition files under the month it was sent in the
+      // app's configured time zone (the one app-wide clock).
+      const key = dayKeyInZone(sent).slice(0, 7);
+      const list = byMonth.get(key);
+      if (list) list.push(req);
+      else byMonth.set(key, [req]);
+    }
+    // The current month is the app zone's current month.
+    const [curY = 1970, curM = 1] = todayKeyInZone().split("-").map(Number);
+    const keyOfParts = (yy: number, mm: number) =>
+      `${yy}-${String(mm).padStart(2, "0")}`;
+    const nextY = curM === 12 ? curY + 1 : curY;
+    const nextM = curM === 12 ? 1 : curM + 1;
+    const prevY = curM === 1 ? curY - 1 : curY;
+    const prevM = curM === 1 ? 12 : curM - 1;
+    const currentKey = keyOfParts(curY, curM);
+    const nextKey = keyOfParts(nextY, nextM);
+    // Newest first: next month, current month, previous month.
+    const windowKeys = [nextKey, currentKey, keyOfParts(prevY, prevM)];
+    return windowKeys.map((key) => {
+      const [y = 1970, m = 1] = key.split("-").map(Number);
+      const title = new Date(y, m - 1, 1).toLocaleDateString(
+        "en-CA",
+        { month: "long", year: "numeric" },
+      );
+      return {
+        key,
+        title,
+        isCurrent: key === currentKey,
+        isNext: key === nextKey,
+        folders: buildShiftFolders(byMonth.get(key) ?? []),
+      };
+    });
+  })();
+
+  // Next month's requisition days, for its look-ahead (Derek,
+  // 2026-11-19): the same Sunday rule the Checks calendar
+  // uses — the SOG's ordering Sundays, 1st and 3rd of the
+  // month, or 2nd and 4th when the division names North or
+  // West Command — each with the shift the entered rotation
+  // puts on duty that day (the day/morning crew when the
+  // rotation names several), so the month ahead shows which
+  // shift works each requisition day before the month starts.
+  const nextMonthReqDays: { label: string; shift: string | null }[] =
+    (() => {
+      if (!business.usesRequisition) return [];
+      // The current month is the app zone's current month.
+      const [y = 1970, m = 1] = todayKeyInZone().split("-").map(Number);
+      const daysInMonth = new Date(y, m + 1, 0).getDate();
+      const divisionText = (business.division ?? "").toLowerCase();
+      const secondFourth = /\b(north|west)\b/.test(divisionText);
+      const out: { label: string; shift: string | null }[] = [];
+      for (let d = 1; d <= daysInMonth; d++) {
+        const date = new Date(y, m, d);
+        if (date.getDay() !== 0) continue;
+        const nthSunday = Math.ceil(d / 7);
+        const isReqDay = secondFourth
+          ? nthSunday === 2 || nthSunday === 4
+          : nthSunday === 1 || nthSunday === 3;
+        if (!isReqDay) continue;
+        const onDuty = shiftOnDuty(business.shiftRotation, date);
+        out.push({
+          label: date.toLocaleDateString("en-CA", {
+            weekday: "long",
+            month: "long",
+            day: "numeric",
+          }),
+          shift: onDuty ? (onDuty.split("/")[0] ?? null) : null,
+        });
+      }
+      return out;
+    })();
+
+  /** Swipe-to-delete on a requisition row (Derek's request):
+      the row slides left onto the same red Delete box the
+      Checks rows use; tapping it runs deleteBitRequisition,
+      which removes the requisition, its lines and its saved
+      form. The Checks calendar's Done marks derive from the
+      sent requisitions on file, so the refetch that follows
+      takes the day's ✓ Done away when no other requisition
+      was sent that day. The form's remembered save place on
+      this device goes with the requisition. */
+  const deleteReq = useMutation({
+    mutationFn: async (req: BitRequisition) =>
+      await api.deleteBitRequisition({
+        businessId: business.id,
+        requisitionId: req.id,
+      }),
+    onSuccess: (res, req) => {
+      if (res.ok) {
+        setOpenReqId((cur) => (cur === req.id ? null : cur));
+        forgetReqFormSave(business.id, req.id);
+        bumpSavePlaces((n) => n + 1);
+        setFormError(null);
+        setFormMsg(`Requisition ${req.reqNo} deleted.`);
+        void queryClient.invalidateQueries({ queryKey: ["bit"] });
+      } else {
+        setFormError(
+          res.error ?? "The requisition couldn't be deleted.",
+        );
+      }
+    },
+    onError: () =>
+      setFormError("The requisition couldn't be deleted."),
+  });
+
+  /** Assign a shift to a requisition (Derek's request): the
+      A / B / C / D buttons beside the saved file name in a
+      requisition's panel record that shift as the one that
+      saved it, and the refetch files the requisition under
+      that shift's folder — out of "No shift recorded" when
+      it had none. */
+  const assignShift = useMutation({
+    mutationFn: async (input: {
+      req: BitRequisition;
+      shift: "A" | "B" | "C" | "D";
+    }) =>
+      await api.setBitRequisitionShift({
+        businessId: business.id,
+        requisitionId: input.req.id,
+        shift: input.shift,
+      }),
+    onSuccess: (res, input) => {
+      if (res.ok) {
+        setFormError(null);
+        setFormMsg(
+          `Requisition ${input.req.reqNo} filed under Shift ${input.shift}.`,
+        );
+        void queryClient.invalidateQueries({ queryKey: ["bit"] });
+      } else {
+        setFormError(res.error ?? "The shift couldn't be saved.");
+      }
+    },
+    onError: () => setFormError("The shift couldn't be saved."),
+  });
+
+  /** Download PDF from a form preview (Derek's requests):
+      desktop gets the browser's Save As dialog so the place
+      is chosen (Desktop, the PC's drive, a folder); the
+      in-app view gets the save-where pop-up. Every completed
+      save is remembered (rememberReqFormSave) — the file's
+      name and where it went — so Send email can point the
+      attach step back at this copy. */
+  async function handleFormReady(
+    pdf: {
+      base64: string;
+      filename: string;
+      pageCount: number;
+    },
+    req: BitRequisition,
+  ) {
+    setFormError(null);
+    setFormMsg(null);
+    if (desktopSavePickerAvailable()) {
+      const outcome = await savePdfWithPicker(pdf.base64, pdf.filename);
+      if (outcome.outcome === "saved") {
+        rememberReqFormSave(
+          business.id,
+          req.id,
+          {
+            filename: outcome.savedName,
+            where: "the folder you picked",
+          },
+          outcome.handle,
+        );
+        bumpSavePlaces((n) => n + 1);
+        setFormMsg(
+          pdf.pageCount > 1
+            ? `Saved REQ form saved as "${outcome.savedName}" — ${pdf.pageCount} pages, numbered page by page.`
+            : `Saved REQ form saved as "${outcome.savedName}" in the folder you picked.`,
+        );
+        return;
+      }
+      if (outcome.outcome === "cancelled") {
+        setFormMsg("Save cancelled — the form wasn't saved.");
+        return;
+      }
+      // The picker reported itself unavailable after all —
+      // fall back to a plain download.
+      if (downloadPdfBase64(pdf.base64, pdf.filename)) {
+        rememberReqFormSave(business.id, req.id, {
+          filename: pdf.filename,
+          where: "your Downloads folder",
+        });
+        bumpSavePlaces((n) => n + 1);
+        setFormMsg(downloadedMsg(pdf.pageCount));
+      } else {
+        setFormError("The saved form couldn't be downloaded.");
+      }
+      return;
+    }
+    setSaveChoice({ ...pdf, requisitionId: req.id });
+  }
+
+  /** The email's subject and body for a requisition: the
+      subject composed as Division · Station · Date · D.O.,
+      the body carrying the header information only — the
+      items are never listed in the email (Derek's rule);
+      they live on the form. One composition feeding both
+      Send email routes: the share sheet's title and text on
+      the phone, and the mailto fallback's subject and body
+      where file sharing doesn't exist (whose attach-the-form
+      reminder lives in the pre-mail pop-up only, so the
+      email body itself stays clean). */
+  function reqEmailParts(req: BitRequisition): {
+    subject: string;
+    body: string;
+  } {
+    const sentLong = fmtDateDMY(req.sentAt);
+    const subject = reqEmailSubject({
+      division: business.division ?? "",
+      stationNo,
+      dateLong: sentLong,
+      doName: req.preparedBy ?? "",
+    });
+    const body = [
+      "Send to: tfsqm@toronto.ca",
+      "",
+      `Division: ${business.division ?? ""}`,
+      `Station: ${stationNo}`,
+      `Date: ${sentLong}`,
+      `Req. No.: ${req.reqNo}`,
+      `D.O. Name: ${req.preparedBy ?? ""}`,
+    ].join("\n");
+    return { subject, body };
+  }
+
+  function reqMailtoHref(req: BitRequisition): string {
+    const { subject, body } = reqEmailParts(req);
+    return `mailto:tfsqm@toronto.ca?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+  }
+
+  /** Send email from a form preview (Derek's direction):
+      the same route as Save to Files — the form goes out
+      through the native share sheet as a real attachment,
+      the composed subject and header riding along as the
+      share's title and text; the user picks Mail in the
+      sheet. Only where file sharing doesn't exist does the
+      older reminder plan run: a top-of-screen reminder
+      pop-up names the saved form file and where it was
+      saved, and the mail app opens only from the reminder's
+      Continue tap — the real anchor's own navigation —
+      never directly from here. When a save is remembered on
+      this device, the reminder points at that copy; when
+      none is, the form downloads first (into the Downloads
+      folder), that save is remembered, and the reminder
+      names the just-downloaded copy. */
+  async function startReqEmail(
+    pdf: { base64: string; filename: string; pageCount: number },
+    req: BitRequisition,
+  ) {
+    setFormMsg(null);
+    setFormError(null);
+    if (canSharePdfFile(pdf.base64, pdf.filename)) {
+      setEmailBusy(true);
+      try {
+        const { subject, body } = reqEmailParts(req);
+        const outcome = await sharePdfFileWithText(
+          pdf.base64,
+          pdf.filename,
+          subject,
+          body,
+        );
+        if (outcome === "shared") {
+          setFormMsg(
+            "Form shared — if you picked Mail, the form is attached to the email; send it to tfsqm@toronto.ca.",
+          );
+          return;
+        }
+        if (outcome === "cancelled") {
+          // Dismissing the share sheet without choosing
+          // anything is silent (Derek's direction): no
+          // "Share cancelled" status is added.
+          return;
+        }
+      } finally {
+        setEmailBusy(false);
+      }
+    }
+    const place = readReqFormSave(business.id, req.id);
+    if (place) {
+      setEmailReminder({
+        mailtoHref: reqMailtoHref(req),
+        filename: place.filename,
+        where: place.where,
+      });
+      return;
+    }
+    setEmailBusy(true);
+    try {
+      const res = await api.downloadBitSavedRequisitionForm({
+        businessId: business.id,
+        requisitionId: req.id,
+      });
+      if (!res.ok || !res.pdfBase64) {
+        setFormError(
+          res.error ?? "The saved form couldn't be loaded for email.",
+        );
+        return;
+      }
+      const filename = res.filename ?? `Requisition ${req.reqNo}.pdf`;
+      if (!downloadPdfBase64(res.pdfBase64, filename)) {
+        setFormError("The saved form couldn't be downloaded.");
+        return;
+      }
+      const newPlace: ReqFormSavePlace = {
+        filename,
+        where: "your Downloads folder",
+      };
+      rememberReqFormSave(business.id, req.id, newPlace);
+      bumpSavePlaces((n) => n + 1);
+      setEmailReminder({
+        mailtoHref: reqMailtoHref(req),
+        filename: newPlace.filename,
+        where: newPlace.where,
+      });
+    } catch {
+      setFormError("The email couldn't be prepared. Try again.");
+    } finally {
+      setEmailBusy(false);
+    }
+  }
+
+  /** Bookkeeping for the reminder pop-up's Continue tap:
+      the Continue control is a real anchor whose href is
+      the mailto (see the mailto handoff note earlier in
+      this file), so the tap itself opens the mail app —
+      this handler never navigates and never calls
+      preventDefault; it dismisses the pop-up and sets the
+      status line repeating where the saved copy lives. */
+  function noteEmailOpened() {
+    if (!emailReminder) return;
+    const reminder = emailReminder;
+    setEmailReminder(null);
+    setFormMsg(
+      `Email opened to tfsqm@toronto.ca with the subject filled in. Attach the form from where you saved it: "${reminder.filename}" in ${reminder.where}.`,
+    );
+  }
+
+  return (
+    <div className="flex flex-col gap-2 pt-2">
+      {/* Template screen title (template-led rebuild, Derek,
+          2026-11-27): the tab's name at the template's title
+          size, like the Inventory screen's. */}
+      <h3 className="text-xl font-extrabold">Requisitions</h3>
+      {formError && (
+        <p role="alert" className="text-sm font-semibold text-[var(--red)]">
+          {formError}
+        </p>
+      )}
+      {formMsg && (
+        <p className="text-sm font-semibold" role="status">
+          {formMsg}
+        </p>
+      )}
+      {allRequisitions.length === 0 && (
+        <p className="py-4 text-center text-sm text-[var(--dim)]">
+          No requisitions yet. Finish an inventory check and review
+          the form — the requisition you send is filed here.
+        </p>
+      )}
+      {(
+        <div className="flex flex-col gap-3">
+          {monthGroups.map((month) => {
+            const monthCollapsed = !expandedMonths.has(month.key);
+            return (
+              <section
+                key={month.key}
+                aria-label={
+                  month.isNext
+                    ? `Looking ahead to ${month.title}`
+                    : month.isCurrent
+                      ? `Requisitions sent in ${month.title} (current month)`
+                      : `Requisitions sent in ${month.title}`
+                }
+              >
+                <button
+                  type="button"
+                  aria-expanded={!monthCollapsed}
+                  onClick={() => toggleMonth(month.key)}
+                  className="flex w-full items-center gap-2 rounded-2xl border-2 px-3 py-2 text-left"
+                  style={{
+                    borderColor: "var(--accent)",
+                    // Unfilled (Derek, 2026-11-19): no colour
+                    // fill inside any month dropdown — the
+                    // previous and coming months wear just
+                    // their border, and the current month
+                    // keeps its highlighted border only: an
+                    // extra accent ring outside the border,
+                    // plus the "Current month" pill, so this
+                    // month stands out at a glance.
+                    backgroundColor: "transparent",
+                    boxShadow: month.isCurrent
+                      ? "0 0 0 2px var(--accent)"
+                      : undefined,
+                  }}
+                >
+                  <Chevron collapsed={monthCollapsed} />
+                  <span className="min-w-0 flex-1 truncate font-bold">
+                    {month.title}
+                  </span>
+                  {month.isCurrent && (
+                    <span
+                      className="shrink-0 rounded-full px-2 py-0.5 text-[13px] font-bold"
+                      style={{
+                        backgroundColor: "var(--accent)",
+                        color: "var(--accent-text)",
+                      }}
+                    >
+                      Current month
+                    </span>
+                  )}
+                  {month.isNext && (
+                    <span
+                      className="shrink-0 rounded-full px-2 py-0.5 text-[13px] font-bold"
+                      style={{
+                        backgroundColor: "var(--surface)",
+                        color: "var(--dim)",
+                      }}
+                    >
+                      Coming up
+                    </span>
+                  )}
+                </button>
+                {!monthCollapsed && (
+                  <div className="mt-2 flex flex-col gap-3 pl-3">
+                    {month.isNext &&
+                      nextMonthReqDays.length > 0 && (
+                        <div
+                          className="rounded-3xl border px-3.5 py-3"
+                          style={{
+                            borderColor: "var(--border)",
+                            backgroundColor: "var(--surface)",
+                          }}
+                        >
+                          <p className="text-sm font-bold">
+                            Requisition days in {month.title}
+                          </p>
+                          <ul className="mt-1 flex flex-col gap-0.5">
+                            {nextMonthReqDays.map((rd) => (
+                              <li key={rd.label} className="text-sm">
+                                {rd.label}
+                                <span className="text-[var(--dim)]">
+                                  {rd.shift
+                                    ? ` · Shift ${rd.shift} on duty`
+                                    : " · shift rotation not entered"}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                          <p className="mt-1">
+                            <BitInfoTextButton
+                              ariaLabel="About next month's requisition days"
+                              text="Looking ahead only — nothing is added here. Requisitions are made in Inventory Checks when the day comes."
+                            />
+                          </p>
+                        </div>
+                      )}
+                    {month.folders.map((folder) => {
+                      const folderId = `${month.key}:${folder.key}`;
+                      const collapsed =
+                        !expandedFolders.has(folderId);
+                      // Colour-coordinated with the Inventory
+                      // Checks calendar (Derek, 2026-11-19): a
+                      // shift folder wears its shift's colour
+                      // on its BORDER and stays unfilled,
+                      // exactly like the calendar's day squares
+                      // (same shiftColorVars mapping: A red,
+                      // B grey, C blue, D yellow). A folder
+                      // with no shift colour of its own ("No
+                      // shift recorded", or a recorded shift
+                      // outside A–D) keeps the plain border,
+                      // also unfilled.
+                      const folderColors = shiftColorVars(
+                        folder.key === "none" ? null : folder.key,
+                      );
+                      return (
+                        <section
+                          key={folderId}
+                          aria-label={`${folder.title} requisitions in ${month.title}`}
+                        >
+                          <button
+                            type="button"
+                            aria-expanded={!collapsed}
+                            onClick={() => toggleFolder(folderId)}
+                            className="flex w-full items-center gap-2 rounded-2xl border-2 px-3 py-2 text-left"
+                            style={{
+                              borderColor:
+                                folderColors?.fg ?? "var(--border)",
+                              backgroundColor: "transparent",
+                            }}
+                          >
+                            <Chevron collapsed={collapsed} />
+                            <span className="min-w-0 flex-1 truncate font-bold">
+                              {folder.title}
+                            </span>
+                          </button>
+                {!collapsed && (
+                  <div className="mt-1 flex flex-col gap-1">
+                    {folder.reqs.length === 0 && (
+                      <p className="px-3 py-2 text-sm text-[var(--dim)]">
+                        No requisitions filed under this shift yet.
+                      </p>
+                    )}
+                    {folder.reqs.map((req) => {
+                      const open = openReqId === req.id;
+                      const sentLong = fmtDateDMY(req.sentAt);
+                      const savePlace = readReqFormSave(
+                        business.id,
+                        req.id,
+                      );
+                      return (
+                        <SwipeToDeleteRow
+                          key={req.id}
+                          itemName={`requisition ${req.reqNo}`}
+                          deleteLabel={`Delete requisition ${req.reqNo}`}
+                          onDelete={() => deleteReq.mutate(req)}
+                        >
+                          <div
+                            className="rounded-3xl border px-3.5 py-3"
+                            style={{
+                              borderColor: "var(--border)",
+                              backgroundColor: "var(--surface)",
+                            }}
+                          >
+                            <button
+                              type="button"
+                              aria-expanded={open}
+                              onClick={() => {
+                                if (open) {
+                                  setEditingCountsId((cur) =>
+                                    cur === req.id ? null : cur,
+                                  );
+                                }
+                                setOpenReqId(open ? null : req.id);
+                              }}
+                              className="flex min-h-0 w-full items-center gap-2 text-left"
+                            >
+                              <Chevron collapsed={!open} />
+                              {/* Template status row (template-led
+                                  rebuild, Derek, 2026-11-27): the
+                                  requisition's row leads with the
+                                  tinted document chip, its number
+                                  and sent line beside it, the
+                                  Outstanding pill in the value
+                                  position. */}
+                              <BitIconChip tint="teal" kind="doc" size={36} />
+                              <span className="min-w-0 flex-1">
+                                <span className="block truncate text-sm font-bold">
+                                  Requisition {req.reqNo}
+                                </span>
+                                <span className="block text-xs text-[var(--dim)]">
+                                  {sentLong} · {req.lines.length}{" "}
+                                  {req.lines.length === 1
+                                    ? "item"
+                                    : "items"}
+                                  {req.shift
+                                    ? ` · Saved by Shift ${req.shift}`
+                                    : ""}
+                                </span>
+                              </span>
+                              {req.status === "outstanding" && (
+                                <span
+                                  className="shrink-0 rounded-full px-2 py-0.5 text-[13px] font-bold"
+                                  style={{
+                                    backgroundColor:
+                                      "var(--accent-soft)",
+                                    color: "var(--accent)",
+                                  }}
+                                >
+                                  Outstanding
+                                </span>
+                              )}
+                            </button>
+                            {open &&
+                              (editingCountsId === req.id ? (
+                                <RequisitionCountsEditor
+                                  business={business}
+                                  req={req}
+                                  items={items}
+                                  manifestItems={manifestItems}
+                                  onCancel={() =>
+                                    setEditingCountsId(null)
+                                  }
+                                  onSaved={() => {
+                                    setEditingCountsId(null);
+                                    setFormError(null);
+                                    setFormMsg(
+                                      `Requisition ${req.reqNo} updated — its counts and saved form now match what you entered.`,
+                                    );
+                                  }}
+                                />
+                              ) : (
+                                <>
+                                  {/* The requisition's lines and
+                                      their counts, on view whenever
+                                      the requisition is open — with
+                                      a saved form too, not only
+                                      without one — and, on the
+                                      outstanding requisition, the
+                                      Edit counts button that edits
+                                      them in place (Derek's
+                                      request). */}
+                                  <div className="mt-2 flex flex-col gap-1">
+                                    <div className="flex items-center gap-2">
+                                      <p className="min-w-0 flex-1 text-sm font-bold">
+                                        Items ordered
+                                      </p>
+                                      {req.status ===
+                                        "outstanding" && (
+                                        <button
+                                          type="button"
+                                          aria-label={`Edit the counts on requisition ${req.reqNo}`}
+                                          className={
+                                            REQ_EDIT_BUTTON_CLASS
+                                          }
+                                          style={REQ_EDIT_BUTTON_STYLE}
+                                          onClick={() =>
+                                            setEditingCountsId(req.id)
+                                          }
+                                        >
+                                          Edit counts
+                                        </button>
+                                      )}
+                                    </div>
+                                    {req.lines.map((l) => (
+                                      <p key={l.id} className="text-sm">
+                                        <span className="font-semibold">
+                                          {l.name}
+                                        </span>
+                                        <span className="text-[var(--dim)]">
+                                          {" "}
+                                          · Ordered {l.qtyOrdered}{" "}
+                                          {l.unit}
+                                          {l.materialNo
+                                            ? ` · Material # ${l.materialNo}`
+                                            : ""}
+                                          {l.status === "received"
+                                            ? ` · Received${l.qtyReceived != null ? ` ${l.qtyReceived}` : ""}`
+                                            : l.status ===
+                                                "not_received"
+                                              ? " · Not received"
+                                              : ""}
+                                        </span>
+                                      </p>
+                                    ))}
+                                  </div>
+                                  {req.hasSavedForm ? (
+                                    <SavedRequisitionFormPreview
+                                      // Remount when the lines
+                                      // change (an Edit counts
+                                      // save), so the preview
+                                      // reloads the rebuilt form
+                                      // instead of the copy it
+                                      // already loaded.
+                                      key={req.lines
+                                        .map(
+                                          (l) =>
+                                            `${l.id}x${l.qtyOrdered}`,
+                                        )
+                                        .join(",")}
+                                      businessId={business.id}
+                                      requisitionId={req.id}
+                                      onDownloadPdf={(pdf) =>
+                                        void handleFormReady(pdf, req)
+                                      }
+                                      onSendEmail={(pdf) =>
+                                        void startReqEmail(pdf, req)
+                                      }
+                                      emailBusy={emailBusy}
+                                      consolidateSaveButton
+                                      savedPlace={savePlace}
+                                      shift={req.shift}
+                                      onAssignShift={(s) =>
+                                        assignShift.mutate({
+                                          req,
+                                          shift: s,
+                                        })
+                                      }
+                                      onEdit={
+                                        onEditRequisition
+                                          ? () =>
+                                              onEditRequisition(req)
+                                          : undefined
+                                      }
+                                    />
+                                  ) : (
+                                    <p className="mt-1 text-xs text-[var(--dim)]">
+                                      No filled form was saved for
+                                      this requisition.
+                                    </p>
+                                  )}
+                                </>
+                              ))}
+                          </div>
+                        </SwipeToDeleteRow>
+                      );
+                    })}
+                  </div>
+                )}
+                        </section>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            );
+          })}
+        </div>
+      )}
+      {/* Save-where pop-up (in-app view): where the downloaded
+          form goes — Save to Files through the share sheet,
+          or (only where the share sheet can't take files) a
+          plain download. A pop-up at the top of the screen,
+          like every pop-up in this app. */}
+      {saveChoice && (
+        <VoiceUpdateTopPopup label="Save the form">
+          <div
+            className="rounded-3xl border p-4"
+            style={{
+              borderColor: "var(--border)",
+              backgroundColor: "var(--surface)",
+            }}
+          >
+            <p className="text-sm font-bold">Save the form where?</p>
+            <p className="mt-0.5 text-xs text-[var(--dim)]">
+              {saveChoice.filename}
+            </p>
+            <div className="mt-3 flex flex-col gap-2">
+              {canSharePdfFile(saveChoice.base64, saveChoice.filename) && (
+                <button
+                  type="button"
+                  aria-label="Save to Files"
+                  className="rounded-full px-4 py-2 text-sm font-bold"
+                  style={{
+                    backgroundColor: "var(--accent)",
+                    color: "var(--accent-text)",
+                  }}
+                  onClick={() => {
+                    const choice = saveChoice;
+                    setSaveChoice(null);
+                    void (async () => {
+                      if (
+                        await sharePdfFile(choice.base64, choice.filename)
+                      ) {
+                        rememberReqFormSave(
+                          business.id,
+                          choice.requisitionId,
+                          {
+                            filename: choice.filename,
+                            where:
+                              "Files, where you put it in the share sheet",
+                          },
+                        );
+                        bumpSavePlaces((n) => n + 1);
+                        setFormMsg(
+                          "Form shared — it's saved where you picked in the share sheet.",
+                        );
+                      }
+                    })();
+                  }}
+                >
+                  Save to Files
+                </button>
+              )}
+              {/* The plain download is offered only where
+                  the share sheet can't take the file: in
+                  the in-app view the anchor download is
+                  silently ignored by the webview (Derek's
+                  report — the button appeared to work and
+                  no file ever arrived), while Save to Files
+                  above is the working route there. In a
+                  full browser without file sharing the
+                  download works and stays. */}
+              {!canSharePdfFile(saveChoice.base64, saveChoice.filename) && (
+                <button
+                  type="button"
+                  aria-label="Download the form"
+                  className="rounded-full px-4 py-2 text-sm font-bold"
+                  style={{
+                    backgroundColor: "var(--surface-alt)",
+                    color: "var(--text)",
+                  }}
+                  onClick={() => {
+                    const choice = saveChoice;
+                    setSaveChoice(null);
+                    if (downloadPdfBase64(choice.base64, choice.filename)) {
+                      rememberReqFormSave(
+                        business.id,
+                        choice.requisitionId,
+                        {
+                          filename: choice.filename,
+                          where: "your Downloads folder",
+                        },
+                      );
+                      bumpSavePlaces((n) => n + 1);
+                      setFormMsg(downloadedMsg(choice.pageCount));
+                    } else {
+                      setFormError(
+                        "The saved form couldn't be downloaded.",
+                      );
+                    }
+                  }}
+                >
+                  Download
+                </button>
+              )}
               <button
                 type="button"
-                className="rounded-full px-4 py-2 text-sm font-bold"
+                aria-label="Cancel saving the form"
+                className="rounded-full border px-4 py-2 text-sm font-bold"
                 style={{
-                  backgroundColor: "var(--surface-alt)",
+                  borderColor: "var(--border)",
+                  backgroundColor: "var(--surface)",
                   color: "var(--text)",
                 }}
-                onClick={() => setSendPopupOpen(false)}
+                onClick={() => setSaveChoice(null)}
               >
-                Go back
+                Cancel
               </button>
-              <button
-                type="button"
-                className="rounded-full px-4 py-2 text-sm font-bold"
+            </div>
+          </div>
+        </VoiceUpdateTopPopup>
+      )}
+      {/* Send-email reminder (Derek's plan): shown BEFORE the
+          mail app opens — it names the saved form file and
+          where it was saved, since the email can't carry the
+          file itself; Continue opens the mail app from this
+          tap. A pop-up at the top of the screen, like every
+          pop-up in this app. */}
+      {emailReminder && (
+        <VoiceUpdateTopPopup label="Attach the form">
+          <div
+            className="rounded-3xl border p-4"
+            style={{
+              borderColor: "var(--border)",
+              backgroundColor: "var(--surface)",
+            }}
+          >
+            <p className="text-sm font-bold">
+              Attach the form before sending
+            </p>
+            <p className="mt-1 text-sm text-[var(--dim)]">
+              Your mail app will open addressed to
+              tfsqm@toronto.ca with the subject filled in. The
+              form can't be attached automatically — attach the
+              saved copy:{" "}
+              <span className="font-bold text-[var(--text)]">
+                {emailReminder.filename}
+              </span>
+              , saved in {emailReminder.where}.
+            </p>
+            <div className="mt-3 flex flex-col gap-2">
+              <a
+                href={emailReminder.mailtoHref}
+                aria-label="Continue to the mail app"
+                className="flex min-h-12 items-center justify-center rounded-full px-4 py-2 text-sm font-bold"
                 style={{
                   backgroundColor: "var(--accent)",
                   color: "var(--accent-text)",
                 }}
-                disabled={send.isPending || saveProfile.isPending}
-                onClick={() => void confirmPopupSend()}
+                onClick={noteEmailOpened}
               >
-                {missingApprover ? "Record approver & send" : "Send anyway"}
+                Continue to email
+              </a>
+              <button
+                type="button"
+                aria-label="Cancel sending the email"
+                className="rounded-full border px-4 py-2 text-sm font-bold"
+                style={{
+                  borderColor: "var(--border)",
+                  backgroundColor: "var(--surface)",
+                  color: "var(--text)",
+                }}
+                onClick={() => setEmailReminder(null)}
+              >
+                Cancel
               </button>
             </div>
           </div>
-        </div>
+        </VoiceUpdateTopPopup>
       )}
     </div>
   );
@@ -9573,11 +18626,7 @@ function OrderEmailTab({
     });
   }
 
-  const today = new Date().toLocaleDateString("en-CA", {
-    year: "numeric",
-    month: "long",
-    day: "numeric",
-  });
+  const today = fmtDateDMY(new Date());
   const defaultSubject = `Inventory order — ${business.name} — ${today}`;
   const subject = subjectEdit ?? defaultSubject;
 
@@ -9692,14 +18741,15 @@ function OrderEmailTab({
 
   return (
     <div className="flex flex-col gap-2 pt-2">
-      <p className="text-sm text-[var(--dim)]">
-        Everything at or below par, grouped by supplier. Suggested
-        quantities bring each item back up to par, rounded up to whole
-        packs — adjust any of them before sending.
+      <p>
+        <BitInfoTextButton
+          ariaLabel="About the order list"
+          text="Everything at or below par, grouped by supplier. Suggested quantities bring each item back up to par, rounded up to whole packs — adjust any of them before sending."
+        />
       </p>
       {groups.length === 0 ? (
         <p
-          className="rounded-xl px-3 py-3 text-sm font-semibold"
+          className="rounded-3xl px-3 py-3 text-sm font-semibold"
           style={{
             backgroundColor: "var(--ok-bg)",
             color: "var(--ok-text)",
@@ -9716,16 +18766,20 @@ function OrderEmailTab({
               type="button"
               aria-expanded={isOpen}
               onClick={() => toggleGroup(g.supplier)}
-              className="flex w-full items-center gap-2 rounded-xl border-2 px-3 py-2 text-left"
+              className="flex w-full items-center gap-2.5 rounded-3xl px-3.5 py-3 text-left"
               style={{
-                borderColor: "var(--accent)",
-                backgroundColor: "var(--accent-soft)",
+                backgroundColor: "var(--surface)",
               }}
             >
               {/* One header spec (Beta 0.05, audit #9): chevron on
                   the LEFT, item count in the title as "- X", no
-                  right-side count. */}
+                  right-side count. Template-led rebuild
+                  (2026-11-27): the header is one of the
+                  template's borderless dark cards, with the
+                  order chip leading — the same treatment as the
+                  Inventory tab's section headers. */}
               <Chevron collapsed={!isOpen} />
+              <BitIconChip tint="orange" kind="cart" size={36} />
               <span className="min-w-0 flex-1 truncate font-bold">
                 {g.supplier} - {g.items.length}
               </span>
@@ -9737,12 +18791,15 @@ function OrderEmailTab({
                 return (
                   <div
                     key={it.id}
-                    className="flex items-center gap-2 rounded-xl border px-2 py-1.5"
+                    className="flex items-center gap-2.5 rounded-3xl px-3 py-2.5"
                     style={{
-                      borderColor: "var(--border)",
                       backgroundColor: "var(--surface)",
                     }}
                   >
+                    <BitCatChip
+                      color={catColor(business.colors, it.category)}
+                      name={it.category}
+                    />
                     <div className="min-w-0 flex-1">
                       <p className="text-sm font-semibold leading-tight">
                         {it.name}
@@ -9757,11 +18814,11 @@ function OrderEmailTab({
                     <span className="shrink-0 text-xs font-semibold text-[var(--dim)]">
                       Order
                     </span>
-                    <div className="flex shrink-0 items-center gap-1">
+                    <div className="flex shrink-0 items-center gap-2">
                       <button
                         type="button"
                         aria-label={`Order fewer of ${it.name}`}
-                        className="h-8 w-8 rounded-full text-lg font-bold"
+                        className="h-12 w-12 rounded-full text-lg font-bold"
                         style={{ backgroundColor: "var(--surface-alt)" }}
                         disabled={qty <= 0}
                         onClick={() =>
@@ -9779,7 +18836,7 @@ function OrderEmailTab({
                       <button
                         type="button"
                         aria-label={`Order more of ${it.name}`}
-                        className="h-8 w-8 rounded-full text-lg font-bold"
+                        className="h-12 w-12 rounded-full text-lg font-bold"
                         style={{ backgroundColor: "var(--surface-alt)" }}
                         onClick={() =>
                           setQtyEdits((prev) => ({
@@ -9803,7 +18860,7 @@ function OrderEmailTab({
 
       {latestAlerts.length > 0 && (
         <p
-          className="rounded-xl px-3 py-2 text-sm font-bold"
+          className="rounded-3xl px-3 py-2 text-sm font-bold"
           style={{
             backgroundColor: "var(--red-soft)",
             color: "var(--red)",
@@ -9818,7 +18875,7 @@ function OrderEmailTab({
       )}
 
       <div
-        className="rounded-xl border p-3"
+        className="rounded-3xl border p-4"
         style={{
           borderColor: "var(--border)",
           backgroundColor: "var(--surface)",
@@ -9926,11 +18983,7 @@ function OrderEmailTab({
           "Send anyway". The popup holds no typed input, so its
           backdrop closes it freely. */}
       {emailPopupOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-end justify-center p-4 sm:items-center"
-          style={{ backgroundColor: "rgba(0, 0, 0, 0.45)" }}
-          onClick={() => setEmailPopupOpen(false)}
-        >
+        <TopPopupShell onBackdropClick={() => setEmailPopupOpen(false)}>
           <div
             role="dialog"
             aria-modal="true"
@@ -9983,7 +19036,7 @@ function OrderEmailTab({
               </button>
             </div>
           </div>
-        </div>
+        </TopPopupShell>
       )}
     </div>
   );
@@ -10007,9 +19060,8 @@ function AnalyticsPanel({
 }) {
   return (
     <section
-      className="rounded-xl border p-3"
+      className="rounded-3xl p-4"
       style={{
-        borderColor: "var(--border)",
         backgroundColor: "var(--surface)",
       }}
     >
@@ -10337,15 +19389,14 @@ function AnalyticsTab({ business }: { business: BitBusiness }) {
                   type="button"
                   aria-pressed={selected}
                   onClick={() => setTimeframe(d.id)}
-                  className="rounded-xl border-2 p-3 text-left"
+                  className="rounded-3xl p-3.5 text-left"
                   style={
                     selected
                       ? {
-                          borderColor: "var(--accent)",
                           backgroundColor: "var(--accent-soft)",
+                          boxShadow: "inset 0 0 0 2px var(--accent)",
                         }
                       : {
-                          borderColor: "var(--border)",
                           backgroundColor: "var(--surface)",
                         }
                   }
@@ -10363,68 +19414,91 @@ function AnalyticsTab({ business }: { business: BitBusiness }) {
             {view.data.periodLabel ? ` · ${view.data.periodLabel}` : ""}
           </p>
 
-          {/* Statistics for the selected timeframe */}
+          {/* Statistics for the selected timeframe — the
+              template's Statistics KPI cards (template-led
+              rebuild, Derek, 2026-11-27): tinted circular icon
+              chip leading, the big value beside it, the label
+              under the value, the sub-note under that. The
+              figures and words are the tab's own. */}
           <div className="grid grid-cols-2 gap-2">
             {[
               {
                 label: "Revenue",
                 value: fmtMoney(view.revenue),
+                tint: "teal" as BitTint,
+                kind: "banknote" as BitGlyphKind,
               },
               {
                 label: "Net profit",
                 value: fmtMoney(view.netProfit),
                 sub: `Net margin ${view.pct(view.netMarginPct)}`,
                 alert: view.netProfit < 0,
+                tint: "blue" as BitTint,
+                kind: "chart" as BitGlyphKind,
               },
               {
                 label: "Gross margin",
                 value: view.pct(view.grossMarginPct),
                 sub: `Gross profit ${fmtMoney(view.grossProfit)}`,
+                tint: "gold" as BitTint,
+                kind: "percent" as BitGlyphKind,
               },
               {
                 label: "Transactions",
                 value: view.transactions.toLocaleString("en-CA"),
                 sub: `Avg ticket ${fmtMoney(view.avgTicket)}`,
+                tint: "orange" as BitTint,
+                kind: "receipt" as BitGlyphKind,
               },
               {
                 label: "Units sold",
                 value: view.units.toLocaleString("en-CA"),
+                tint: "teal" as BitTint,
+                kind: "boxes" as BitGlyphKind,
               },
               {
                 label: "Waste cost",
                 value: fmtMoney(view.waste),
                 sub: `${view.pct2(view.wastePct)} of revenue`,
+                tint: "purple" as BitTint,
+                kind: "trash" as BitGlyphKind,
               },
               {
                 label: "Stockout events",
                 value: String(view.stockouts),
                 alert: view.stockouts > 0,
+                tint: "rose" as BitTint,
+                kind: "alert" as BitGlyphKind,
               },
             ].map((card) => (
               <div
                 key={card.label}
-                className="rounded-xl border p-3"
+                className="flex items-start gap-3 rounded-3xl p-4"
                 style={{
-                  borderColor: "var(--border)",
                   backgroundColor: "var(--surface)",
                 }}
               >
-                <p className="text-xs font-semibold text-[var(--dim)]">
-                  {card.label}
-                </p>
-                <p
-                  className="mt-0.5 text-xl font-extrabold"
-                  style={
-                    "alert" in card && card.alert
-                      ? { color: "var(--red)" }
-                      : undefined
-                  }
-                >
-                  {card.value}
-                </p>
-                {"sub" in card && card.sub && (
-                  <p className="mt-0.5 text-xs text-[var(--dim)]">{card.sub}</p>
-                )}
+                <BitIconChip tint={card.tint} kind={card.kind} round size={36} />
+                <div className="min-w-0">
+                  <p
+                    className="text-xl font-extrabold leading-tight"
+                    style={
+                      "alert" in card && card.alert
+                        ? { color: "var(--red)" }
+                        : undefined
+                    }
+                  >
+                    {card.value}
+                  </p>
+                  <p className="mt-0.5 text-xs font-bold text-[var(--dim)]">
+                    {card.label}
+                  </p>
+                  {"sub" in card && card.sub && (
+                    <p className="mt-0.5 text-xs text-[var(--dim)]">
+                      {card.sub}
+                    </p>
+                  )}
+                </div>
               </div>
             ))}
           </div>
@@ -10444,14 +19518,14 @@ function AnalyticsTab({ business }: { business: BitBusiness }) {
                   />
                   <XAxis
                     dataKey="short"
-                    tick={{ fontSize: 11, fill: colors.dim }}
+                    tick={{ fontSize: 12, fill: colors.dim }}
                     tickLine={{ stroke: colors.border }}
                     axisLine={{ stroke: colors.border }}
                     interval={0}
                   />
                   <YAxis
                     domain={[0, "dataMax"]}
-                    tick={{ fontSize: 11, fill: colors.dim }}
+                    tick={{ fontSize: 12, fill: colors.dim }}
                     tickLine={false}
                     axisLine={false}
                     tickFormatter={(v: number) => fmtMoneyShort(v)}
@@ -10501,39 +19575,1267 @@ function AnalyticsTab({ business }: { business: BitBusiness }) {
   );
 }
 
+/**
+ * An uploaded SOG document, shown in place (Derek, 2026-11-19):
+ * a PDF renders with the app's PDF viewer, a photo as an image,
+ * and any other accepted file (plain text) as a plain link to
+ * the stored file. Used where the SOG is followed from — the
+ * Inventory Checks calendar and the business's Settings
+ * Specifics.
+ */
+function SogDocumentView({
+  sog,
+}: {
+  sog: NonNullable<BitBusiness["sog"]>;
+}) {
+  if (!sog.url) {
+    return (
+      <p className="text-sm text-[var(--dim)]">
+        The uploaded SOG couldn't be opened. Try uploading it again
+        from Settings.
+      </p>
+    );
+  }
+  if (sog.mimeType === "application/pdf") {
+    return (
+      <PdfViewer
+        src={sog.url}
+        ariaLabel={`Uploaded SOG ${sog.name}`}
+        className="w-full rounded-lg border"
+        style={{ borderColor: "var(--border)", height: 420 }}
+      />
+    );
+  }
+  if (sog.mimeType?.startsWith("image/")) {
+    return (
+      <img
+        src={sog.url}
+        alt={`Uploaded SOG ${sog.name}`}
+        className="max-h-[420px] w-full rounded-lg border object-contain"
+        style={{ borderColor: "var(--border)" }}
+      />
+    );
+  }
+  return (
+    <a
+      href={sog.url}
+      target="_blank"
+      rel="noreferrer"
+      className="text-sm font-bold underline"
+      style={{ color: "var(--accent)" }}
+    >
+      Open {sog.name}
+    </a>
+  );
+}
+
+// ---- Business page: switch + nested specifics (Beta 0.37) ---------------
+//
+// ONE control in the BIT settings drawer: "Business: …". It opens
+// the Business page, and everything specific to a business is
+// changed from inside that business's own entry on the page —
+// the nesting the user asked for (Beta 0.37, superseding the
+// Beta 0.35 two-entry split, which itself replaced the Beta 0.33
+// combined "Hall: …" entry):
+//   - TFS is one entry; opening it reveals the hall pick INSIDE
+//     it ("Change hall") — there is no separate Hall entry in the
+//     drawer anymore. The Scoop has no halls, so it never shows
+//     a hall pick; that separation stays TFS-specific.
+//   - The same trend holds for the specifics each business's
+//     template put in place: the active business's entry carries
+//     a "Specifics" section with a Change option for each one —
+//     name, team size and freezers (updateBitBusinessSpecifics),
+//     categories (renameBitCategory / addBitGroup), and, for a
+//     TFS hall, the requisition header's Division / D.O. /
+//     Approver (updateBitRequisitionProfile).
+// In the stored data each TFS hall is its own requisition
+// business ("TFS station 226 Inventory"), so "TFS" as a business
+// is the group of requisition businesses, and the hall pick
+// chooses among them. Every other business stands alone as its
+// own business, with no halls under it.
+
+type BitBusinessSummary = BitState["businesses"][number];
+
+/** The short name for the hall being worked on, shown inside the
+    Business page's TFS entry: a requisition business (a TFS fire
+    hall) reads as its station — "TFS station 226 Inventory" →
+    "Station 226" — and any other business by its full name. */
+function hallShortName(b: {
+  name: string;
+  usesRequisition: boolean;
+}): string {
+  if (b.usesRequisition) {
+    const m = /\bstation\s+(\d+)\b/i.exec(b.name);
+    if (m?.[1]) return `Station ${m[1]}`;
+  }
+  return b.name;
+}
+
+/** The name the settings drawer's Business entry shows for the
+    business being worked on: a TFS hall belongs to the TFS
+    business, so it reads "TFS"; any other business reads as its
+    own name ("The Daily Scoop"). */
+function businessShortName(b: {
+  name: string;
+  usesRequisition: boolean;
+}): string {
+  return b.usesRequisition ? "TFS" : b.name;
+}
+
+/**
+ * One template specific's row inside a business's Specifics
+ * section (Beta 0.37): the specific's name and current value,
+ * with a Change button that swaps the row for its editor. The
+ * editors themselves are rendered by BusinessSpecifics below and
+ * passed in as children, shown only while this row is the one
+ * being changed.
+ */
+function SpecificRow({
+  label,
+  value,
+  editing,
+  onChange,
+  onDone,
+  noChange,
+  children,
+}: {
+  label: string;
+  value: string;
+  editing: boolean;
+  onChange: () => void;
+  onDone: () => void;
+  /** True for a specific that has no Change option (the
+      business type): the row then shows no button at all,
+      rather than a button that does nothing. */
+  noChange?: boolean;
+  children?: ReactNode;
+}) {
+  return (
+    <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5">
+      <div className="flex items-center justify-between gap-2">
+        <div className="min-w-0">
+          <span className="block text-sm font-bold text-[var(--text)]">
+            {label}
+          </span>
+          <span className="block truncate text-sm text-[var(--dim)]">
+            {value}
+          </span>
+        </div>
+        {!noChange && (
+          <button
+            type="button"
+            aria-expanded={editing}
+            onClick={() => (editing ? onDone() : onChange())}
+            className="shrink-0 rounded-full border border-[var(--border)] px-3 py-1.5 text-sm font-bold text-[var(--text)]"
+          >
+            {editing ? "Done" : "Change"}
+          </button>
+        )}
+      </div>
+      {editing && <div className="pt-2.5">{children}</div>}
+    </div>
+  );
+}
+
+/** A labelled text field inside a Specifics editor. */
+function SpecificField({
+  label,
+  children,
+}: {
+  label: string;
+  children: ReactNode;
+}) {
+  return (
+    <label className="block">
+      <span className="block pb-1 text-sm font-semibold text-[var(--text)]">
+        {label}
+      </span>
+      {children}
+    </label>
+  );
+}
+
+const SPECIFIC_INPUT_CLASS =
+  "w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-base text-[var(--text)]";
+
+/**
+ * The active business's template specifics, each with its own
+ * Change option (Beta 0.37 — the user's "keep this trend with
+ * the template": every specific the setup template put in place
+ * is changeable from inside that business's own entry, not from
+ * separate top-level controls). Rendered inside the Business
+ * page, under the entry of the business being worked on — the
+ * full profile is only loaded for the active business, so the
+ * specifics live there; switching to a business brings its own
+ * specifics with it.
+ *
+ * The specifics and their save paths:
+ *   - Hall (TFS only): the hall radio list — picking one switches
+ *     the active business to that hall (onPickHall).
+ *   - Business name / Team size / Freezers:
+ *     updateBitBusinessSpecifics (freezers only for food &
+ *     beverage businesses — the only ones with freezer checks).
+ *   - Categories: rename via renameBitCategory (items follow the
+ *     new name), add via addBitGroup.
+ *   - Division / D.O. / Approver (TFS only): the requisition
+ *     header, via updateBitRequisitionProfile — the same fields
+ *     the Requisition tab edits.
+ *   - Shift rotation (TFS only): the anchor date and repeating
+ *     shift pattern, via updateBitBusinessSpecifics — the same
+ *     editor the setup questionnaire's rotation step uses,
+ *     including its dropdown of preset rotations; the Checks
+ *     calendar colours requisition days by it.
+ *   - SOG (TFS only): the hall's uploaded standard operating
+ *     guideline document (uploadBitSog / removeBitSog) — the
+ *     Checks calendar's SOG link opens it so it can be followed.
+ * Business type itself is not editable here: it drives the
+ * business's needs profile and template, so it stays what setup
+ * chose; it is shown for reference.
+ */
+function BusinessSpecifics({
+  business,
+  halls,
+  onPickHall,
+  onAddHall,
+}: {
+  business: BitBusiness;
+  halls: BitBusinessSummary[];
+  onPickHall: (id: number) => void;
+  onAddHall: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const [editing, setEditing] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [noticeIsError, setNoticeIsError] = useState(false);
+  // Editor drafts: seeded from the business when an editor opens
+  // (never a standing copy of server data — each Change tap
+  // re-seeds from the current business before showing its form).
+  const [nameDraft, setNameDraft] = useState("");
+  const [teamDraft, setTeamDraft] = useState("");
+  const [freezersDraft, setFreezersDraft] = useState("");
+  const [renameDrafts, setRenameDrafts] = useState<
+    Record<string, string>
+  >({});
+  const [newCategory, setNewCategory] = useState("");
+  const [divisionDraft, setDivisionDraft] = useState("");
+  const [dutyDraft, setDutyDraft] = useState("");
+  const [approverDraft, setApproverDraft] = useState("");
+  const [rotationDraft, setRotationDraft] =
+    useState<BitShiftRotation | null>(null);
+  // The uploaded SOG opened for a look from its Specifics
+  // editor (the same in-place view the Checks calendar uses).
+  const [sogViewOpen, setSogViewOpen] = useState(false);
+
+  const saved = (msg: string) => {
+    setNotice(msg);
+    setNoticeIsError(false);
+    setEditing(null);
+    void queryClient.invalidateQueries({ queryKey: ["bit"] });
+  };
+  const failed = (msg: string) => {
+    setNotice(msg);
+    setNoticeIsError(true);
+  };
+
+  const specifics = useMutation({
+    mutationFn: async (args: {
+      name?: string;
+      teamSize?: string | null;
+      freezers?: string[];
+      shiftRotation?: BitShiftRotation | null;
+    }) => await api.updateBitBusinessSpecifics({
+      businessId: business.id,
+      ...args,
+    }),
+    onSuccess: (res) => {
+      if (res.ok) saved("Saved.");
+      else failed(res.error ?? "That change couldn't be saved.");
+    },
+    onError: (e) =>
+      failed(e instanceof Error ? e.message : "That change couldn't be saved."),
+  });
+  const renameCategory = useMutation({
+    mutationFn: async (args: { from: string; to: string }) =>
+      await api.renameBitCategory({
+        businessId: business.id,
+        from: args.from,
+        to: args.to,
+      }),
+    onSuccess: () => saved("Category renamed."),
+    onError: (e) =>
+      failed(e instanceof Error ? e.message : "That rename couldn't be saved."),
+  });
+  const addCategory = useMutation({
+    mutationFn: async (name: string) =>
+      await api.addBitGroup({ businessId: business.id, name }),
+    onSuccess: (res) => {
+      if (res.ok) {
+        setNewCategory("");
+        saved("Category added.");
+      } else {
+        failed(res.error ?? "That category couldn't be added.");
+      }
+    },
+    onError: (e) =>
+      failed(e instanceof Error ? e.message : "That category couldn't be added."),
+  });
+  const reqProfile = useMutation({
+    mutationFn: async () =>
+      await api.updateBitRequisitionProfile({
+        businessId: business.id,
+        division: divisionDraft.trim() ? divisionDraft.trim() : null,
+        dutyOfficerName: dutyDraft.trim() ? dutyDraft.trim() : null,
+        approverName: approverDraft.trim() ? approverDraft.trim() : null,
+      }),
+    onSuccess: (res) => {
+      if (res.ok) saved("Requisition header saved.");
+      else failed(res.error ?? "That change couldn't be saved.");
+    },
+    onError: (e) =>
+      failed(e instanceof Error ? e.message : "That change couldn't be saved."),
+  });
+  const sogUpload = useMutation({
+    mutationFn: async (file: File) => {
+      const encoded = await fileToBase64(file);
+      return await api.uploadBitSog({
+        businessId: business.id,
+        fileName: file.name,
+        mimeType: file.type || encoded.mimeType,
+        dataBase64: encoded.dataBase64,
+      });
+    },
+    onSuccess: (res) => {
+      if (res.ok) saved("SOG uploaded.");
+      else failed(res.error ?? "That SOG couldn't be uploaded.");
+    },
+    onError: (e) =>
+      failed(e instanceof Error ? e.message : "That SOG couldn't be uploaded."),
+  });
+  const sogRemove = useMutation({
+    mutationFn: async () =>
+      await api.removeBitSog({ businessId: business.id }),
+    onSuccess: (res) => {
+      if (res.ok) saved("SOG removed.");
+      else failed(res.error ?? "That SOG couldn't be removed.");
+    },
+    onError: (e) =>
+      failed(e instanceof Error ? e.message : "That SOG couldn't be removed."),
+  });
+
+  const openEditor = (key: string) => {
+    setNotice(null);
+    if (key === "name") setNameDraft(business.name);
+    if (key === "team") setTeamDraft(business.teamSize ?? "");
+    if (key === "freezers") setFreezersDraft(business.freezers.join(", "));
+    if (key === "categories") {
+      setRenameDrafts(
+        Object.fromEntries(business.categories.map((c) => [c, c])),
+      );
+      setNewCategory("");
+    }
+    if (key === "reqheader") {
+      setDivisionDraft(business.division ?? "");
+      setDutyDraft(business.dutyOfficerName ?? "");
+      setApproverDraft(business.approverName ?? "");
+    }
+    if (key === "rotation")
+      setRotationDraft(business.shiftRotation ?? null);
+    setEditing(key);
+  };
+
+  const typeDisplay =
+    business.type === "Other" && business.customType
+      ? business.customType
+      : business.type;
+  const busy =
+    specifics.isPending ||
+    renameCategory.isPending ||
+    addCategory.isPending ||
+    reqProfile.isPending ||
+    sogUpload.isPending ||
+    sogRemove.isPending;
+
+  return (
+    <div className="flex flex-col gap-2 pt-3">
+      <h3 className="text-base font-bold text-[var(--text)]">Specifics</h3>
+
+      {business.usesRequisition && (
+        <div className="rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <span className="block text-sm font-bold text-[var(--text)]">
+                Hall
+              </span>
+              <span className="block truncate text-sm text-[var(--dim)]">
+                {hallShortName(business)}
+              </span>
+            </div>
+            <button
+              type="button"
+              aria-expanded={editing === "hall"}
+              onClick={() =>
+                editing === "hall" ? setEditing(null) : openEditor("hall")
+              }
+              className="shrink-0 rounded-full border border-[var(--border)] px-3 py-1.5 text-sm font-bold text-[var(--text)]"
+            >
+              {editing === "hall" ? "Done" : "Change hall"}
+            </button>
+          </div>
+          {editing === "hall" && (
+            <div
+              className="flex flex-col gap-2 pt-2.5"
+              role="radiogroup"
+              aria-label="Halls"
+            >
+              {halls.map((h) => {
+                const active = h.id === business.id;
+                return (
+                  <button
+                    key={h.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => onPickHall(h.id)}
+                    className="rounded-[var(--radius)] border-2 px-3 py-2.5 text-left"
+                    style={
+                      active
+                        ? {
+                            borderColor: "var(--accent)",
+                            backgroundColor: "var(--accent-soft)",
+                          }
+                        : {
+                            borderColor: "var(--border)",
+                            backgroundColor: "var(--surface)",
+                          }
+                    }
+                  >
+                    <span className="block text-base font-bold text-[var(--text)]">
+                      {h.name}
+                    </span>
+                    <span className="block pt-0.5 text-sm text-[var(--dim)]">
+                      Fire hall · requisitions
+                      {active ? " · You're working on this one" : ""}
+                    </span>
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                onClick={onAddHall}
+                className="w-full rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5 text-base font-semibold text-[var(--text)]"
+              >
+                Add another hall
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {business.usesRequisition && (
+        <SpecificRow
+          label="Shift rotation"
+          value={
+            business.shiftRotation
+              ? shiftRotationSummary(business.shiftRotation)
+              : "Not set"
+          }
+          editing={editing === "rotation"}
+          onChange={() => openEditor("rotation")}
+          onDone={() => setEditing(null)}
+        >
+          <div className="flex flex-col gap-2">
+            <ShiftRotationEditor
+              value={rotationDraft}
+              onChange={setRotationDraft}
+            />
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                specifics.mutate({ shiftRotation: rotationDraft })
+              }
+              className="rounded-full px-4 py-2 text-sm font-bold disabled:opacity-50"
+              style={{
+                backgroundColor: "var(--accent)",
+                color: "var(--accent-text)",
+              }}
+            >
+              {specifics.isPending ? "Saving…" : "Save rotation"}
+            </button>
+          </div>
+        </SpecificRow>
+      )}
+
+      {business.usesRequisition && (
+        <SpecificRow
+          label="SOG"
+          value={business.sog ? business.sog.name : "None uploaded"}
+          editing={editing === "sog"}
+          onChange={() => openEditor("sog")}
+          onDone={() => setEditing(null)}
+        >
+          <div className="flex flex-col gap-2">
+            <p>
+              <BitInfoTextButton
+                ariaLabel="About the SOG upload"
+                text="Upload this hall's SOG (standard operating guideline) so the crew can follow it: the SOG link on the Inventory Checks calendar opens the uploaded document. A PDF, a photo, or a plain-text file works."
+              />
+            </p>
+            {business.sog && (
+              <>
+                <p className="text-sm text-[var(--text)]">
+                  On file:{" "}
+                  <span className="font-bold">{business.sog.name}</span>
+                  {business.sog.uploadedAt
+                    ? ` · Uploaded ${fmtDateDMY(business.sog.uploadedAt)}`
+                    : ""}
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    aria-expanded={sogViewOpen}
+                    onClick={() => setSogViewOpen((o) => !o)}
+                    className="rounded-full px-4 py-2 text-sm font-bold"
+                    style={{
+                      backgroundColor: "var(--surface-alt)",
+                      color: "var(--text)",
+                    }}
+                  >
+                    {sogViewOpen ? "Hide SOG" : "View SOG"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => sogRemove.mutate()}
+                    className="rounded-full px-4 py-2 text-sm font-bold disabled:opacity-50"
+                    style={{
+                      backgroundColor: "var(--red-soft)",
+                      color: "var(--red)",
+                    }}
+                  >
+                    {sogRemove.isPending ? "Removing…" : "Remove SOG"}
+                  </button>
+                </div>
+                {sogViewOpen && <SogDocumentView sog={business.sog} />}
+              </>
+            )}
+            <label
+              className="inline-flex cursor-pointer items-center self-start rounded-full px-4 py-2 text-sm font-bold"
+              style={{
+                backgroundColor: "var(--accent)",
+                color: "var(--accent-text)",
+              }}
+            >
+              {sogUpload.isPending
+                ? "Uploading…"
+                : business.sog
+                  ? "Replace SOG"
+                  : "Upload an SOG"}
+              <input
+                type="file"
+                accept=".pdf,.jpg,.jpeg,.png,.txt,application/pdf,image/jpeg,image/png,text/plain"
+                className="sr-only"
+                aria-label="Upload an SOG document"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) sogUpload.mutate(f);
+                  e.target.value = "";
+                }}
+              />
+            </label>
+          </div>
+        </SpecificRow>
+      )}
+
+      <SpecificRow
+        label="Business name"
+        value={business.name}
+        editing={editing === "name"}
+        onChange={() => openEditor("name")}
+        onDone={() => setEditing(null)}
+      >
+        <div className="flex flex-col gap-2">
+          <SpecificField label="Business name">
+            <input
+              {...FIELDS.updateBitBusinessSpecifics.name}
+              aria-label="Business name"
+              value={nameDraft}
+              onChange={(e) => setNameDraft(e.target.value)}
+              className={SPECIFIC_INPUT_CLASS}
+            />
+          </SpecificField>
+          {!nameDraft.trim() && (
+            <p className="text-sm font-semibold text-[var(--red)]">
+              Give the business a name first.
+            </p>
+          )}
+          <button
+            type="button"
+            disabled={busy || !nameDraft.trim()}
+            onClick={() => specifics.mutate({ name: nameDraft.trim() })}
+            className="rounded-full px-4 py-2 text-sm font-bold disabled:opacity-50"
+            style={{
+              backgroundColor: "var(--accent)",
+              color: "var(--accent-text)",
+            }}
+          >
+            {specifics.isPending ? "Saving…" : "Save name"}
+          </button>
+        </div>
+      </SpecificRow>
+
+      <SpecificRow
+        label="Business type"
+        value={typeDisplay}
+        editing={false}
+        onChange={() => undefined}
+        onDone={() => undefined}
+        noChange
+      />
+      <p className="-mt-1 px-1">
+        <BitInfoTextButton
+          ariaLabel="About the business type"
+          text="The type drives this business's template and features, so it stays what setup chose."
+        />
+      </p>
+
+      <SpecificRow
+        label="Team size"
+        value={business.teamSize ?? "Not set"}
+        editing={editing === "team"}
+        onChange={() => openEditor("team")}
+        onDone={() => setEditing(null)}
+      >
+        <div className="flex flex-col gap-2">
+          <SpecificField label="Team size">
+            <input
+              {...FIELDS.updateBitBusinessSpecifics.teamSize}
+              aria-label="Team size"
+              value={teamDraft}
+              onChange={(e) => setTeamDraft(e.target.value)}
+              className={SPECIFIC_INPUT_CLASS}
+            />
+          </SpecificField>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() =>
+              specifics.mutate({
+                teamSize: teamDraft.trim() ? teamDraft.trim() : null,
+              })
+            }
+            className="rounded-full px-4 py-2 text-sm font-bold disabled:opacity-50"
+            style={{
+              backgroundColor: "var(--accent)",
+              color: "var(--accent-text)",
+            }}
+          >
+            {specifics.isPending ? "Saving…" : "Save team size"}
+          </button>
+        </div>
+      </SpecificRow>
+
+      {isFoodAndBeverageType(business.type) && (
+        <SpecificRow
+          label="Freezers"
+          value={
+            business.freezers.length > 0
+              ? business.freezers.join(", ")
+              : "None"
+          }
+          editing={editing === "freezers"}
+          onChange={() => openEditor("freezers")}
+          onDone={() => setEditing(null)}
+        >
+          <div className="flex flex-col gap-2">
+            <SpecificField label="Freezers, separated by commas">
+              <input
+                aria-label="Freezers, separated by commas"
+                value={freezersDraft}
+                onChange={(e) => setFreezersDraft(e.target.value)}
+                className={SPECIFIC_INPUT_CLASS}
+              />
+            </SpecificField>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                specifics.mutate({
+                  freezers: freezersDraft
+                    .split(",")
+                    .map((f) => f.trim())
+                    .filter(Boolean),
+                })
+              }
+              className="rounded-full px-4 py-2 text-sm font-bold disabled:opacity-50"
+              style={{
+                backgroundColor: "var(--accent)",
+                color: "var(--accent-text)",
+              }}
+            >
+              {specifics.isPending ? "Saving…" : "Save freezers"}
+            </button>
+          </div>
+        </SpecificRow>
+      )}
+
+      <SpecificRow
+        label="Categories"
+        value={
+          business.categories.length > 0
+            ? business.categories.join(", ")
+            : "None yet"
+        }
+        editing={editing === "categories"}
+        onChange={() => openEditor("categories")}
+        onDone={() => setEditing(null)}
+      >
+        <div className="flex flex-col gap-3">
+          {business.categories.map((c) => (
+            <div key={c} className="flex items-end gap-2">
+              <div className="min-w-0 flex-1">
+                <SpecificField label={`Rename ${c}`}>
+                  <input
+                    {...FIELDS.renameBitCategory.to}
+                    aria-label={`Rename ${c}`}
+                    value={renameDrafts[c] ?? c}
+                    onChange={(e) =>
+                      setRenameDrafts((d) => ({
+                        ...d,
+                        [c]: e.target.value,
+                      }))
+                    }
+                    className={SPECIFIC_INPUT_CLASS}
+                  />
+                </SpecificField>
+              </div>
+              <button
+                type="button"
+                disabled={
+                  busy ||
+                  !(renameDrafts[c] ?? c).trim() ||
+                  (renameDrafts[c] ?? c).trim() === c
+                }
+                onClick={() =>
+                  renameCategory.mutate({
+                    from: c,
+                    to: (renameDrafts[c] ?? c).trim(),
+                  })
+                }
+                className="shrink-0 rounded-full px-4 py-2 text-sm font-bold disabled:opacity-50"
+                style={{
+                  backgroundColor: "var(--accent)",
+                  color: "var(--accent-text)",
+                }}
+              >
+                Rename
+              </button>
+            </div>
+          ))}
+          <div className="flex items-end gap-2">
+            <div className="min-w-0 flex-1">
+              <SpecificField label="Add a category">
+                <input
+                  {...FIELDS.addBitGroup.name}
+                  aria-label="Add a category"
+                  value={newCategory}
+                  onChange={(e) => setNewCategory(e.target.value)}
+                  className={SPECIFIC_INPUT_CLASS}
+                />
+              </SpecificField>
+            </div>
+            <button
+              type="button"
+              disabled={busy || !newCategory.trim()}
+              onClick={() => addCategory.mutate(newCategory.trim())}
+              className="shrink-0 rounded-full px-4 py-2 text-sm font-bold disabled:opacity-50"
+              style={{
+                backgroundColor: "var(--accent)",
+                color: "var(--accent-text)",
+              }}
+            >
+              Add
+            </button>
+          </div>
+        </div>
+      </SpecificRow>
+
+      {business.usesRequisition && (
+        <SpecificRow
+          label="Requisition header"
+          value={[
+            business.division,
+            business.dutyOfficerName
+              ? `D.O. ${business.dutyOfficerName}`
+              : null,
+            business.approverName
+              ? `Approver ${business.approverName}`
+              : null,
+          ]
+            .filter(Boolean)
+            .join(" · ") || "Not set"}
+          editing={editing === "reqheader"}
+          onChange={() => openEditor("reqheader")}
+          onDone={() => setEditing(null)}
+        >
+          <div className="flex flex-col gap-2">
+            <SpecificField label="Division">
+              <input
+                {...FIELDS.updateBitRequisitionProfile.division}
+                aria-label="Division"
+                value={divisionDraft}
+                onChange={(e) => setDivisionDraft(e.target.value)}
+                className={SPECIFIC_INPUT_CLASS}
+              />
+            </SpecificField>
+            <SpecificField label="Duty Officer">
+              <DutyOfficerNameField
+                value={dutyDraft}
+                onChange={setDutyDraft}
+                names={business.dutyOfficerNames}
+                fieldProps={FIELDS.updateBitRequisitionProfile.dutyOfficerName}
+                inputClassName={SPECIFIC_INPUT_CLASS}
+                ariaLabel="Duty Officer"
+                placeholder=""
+              />
+            </SpecificField>
+            <SpecificField label="Approver">
+              <input
+                {...FIELDS.updateBitRequisitionProfile.approverName}
+                aria-label="Approver"
+                value={approverDraft}
+                onChange={(e) => setApproverDraft(e.target.value)}
+                className={SPECIFIC_INPUT_CLASS}
+              />
+            </SpecificField>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => reqProfile.mutate()}
+              className="rounded-full px-4 py-2 text-sm font-bold disabled:opacity-50"
+              style={{
+                backgroundColor: "var(--accent)",
+                color: "var(--accent-text)",
+              }}
+            >
+              {reqProfile.isPending
+                ? "Saving…"
+                : "Save requisition header"}
+            </button>
+          </div>
+        </SpecificRow>
+      )}
+
+      {notice && (
+        <p
+          className="px-1 text-sm font-semibold"
+          style={{ color: noticeIsError ? "var(--red)" : "var(--accent)" }}
+          role="status"
+        >
+          {notice}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/**
+ * The Business page (Beta 0.37): an in-flow page opened from the
+ * "Business: …" entry in the BIT settings drawer — now the
+ * drawer's ONLY business control. It lists the businesses as
+ * entries: TFS once, as a single business, plus every standalone
+ * business by name (The Daily Scoop). Tapping TFS opens its
+ * entry, where the hall is changed ("Change hall" in its
+ * Specifics) — picking a hall lands on that hall: the hall last
+ * worked on when there is one (held by App as lastTfsHallId),
+ * otherwise the first TFS hall. Tapping a standalone business
+ * makes it the active one. Whichever business is being worked on
+ * carries its Specifics section inside its own entry (see
+ * BusinessSpecifics): every BIT tab (Inventory, Inventory
+ * Checks, Requisition / Order Email) reads the active business's
+ * state, so a pick repopulates the tabs. "Add another business"
+ * hands over to the existing Add New Business setup flow.
+ */
+function BusinessPicker({
+  businesses,
+  activeBusiness,
+  lastHallId,
+  onPick,
+  onAdd,
+}: {
+  businesses: BitBusinessSummary[];
+  activeBusiness: BitBusiness;
+  lastHallId: number | null;
+  /** Picks a business (or a TFS hall). With `stay`, the Business
+      page stays open on the newly picked business so its own
+      specifics show inside its entry; without it, the pick lands
+      on the Inventory tab. */
+  onPick: (id: number, opts?: { stay?: boolean }) => void;
+  onAdd: () => void;
+}) {
+  const halls = businesses.filter((b) => b.usesRequisition);
+  const standalone = businesses.filter((b) => !b.usesRequisition);
+  const activeId = activeBusiness.id;
+  const activeIsHall = activeBusiness.usesRequisition;
+  const rememberedHall =
+    halls.find((b) => b.id === lastHallId) ?? halls[0] ?? null;
+  // Which entry is open: TFS starts open while a TFS hall is the
+  // business being worked on, so the hall pick is right there;
+  // tapping another entry's header opens it instead (switching to
+  // that business when it isn't already the active one).
+  const [openEntry, setOpenEntry] = useState<string | null>(
+    activeIsHall ? "tfs" : `business-${activeId}`,
+  );
+  const entries: {
+    key: string;
+    title: string;
+    sub: string;
+    isActive: boolean;
+    targetId: number | null;
+  }[] = [];
+  if (halls.length > 0 && rememberedHall) {
+    entries.push({
+      key: "tfs",
+      title: "TFS",
+      sub: activeIsHall
+        ? `Fire department · you're working on ${hallShortName(activeBusiness)}`
+        : `Fire department · ${halls.length} hall${halls.length === 1 ? "" : "s"}`,
+      isActive: activeIsHall,
+      targetId: activeIsHall ? activeId : rememberedHall.id,
+    });
+  }
+  for (const b of standalone) {
+    entries.push({
+      key: `business-${b.id}`,
+      title: b.name,
+      sub: b.type,
+      isActive: b.id === activeId,
+      targetId: b.id,
+    });
+  }
+  return (
+    <div className="pt-4">
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="text-xl font-bold">Business</h2>
+        {/* No Back button of its own (Derek, 2026-11-28): the
+            Settings panel header's Back button above this page
+            does the same job. */}
+      </div>
+      <div className="flex flex-col gap-2 pt-3">
+        {entries.map((e) => {
+          const open = openEntry === e.key;
+          return (
+            <div
+              key={e.key}
+              className="rounded-3xl border-2 px-4 py-3"
+              style={
+                e.isActive
+                  ? {
+                      borderColor: "var(--accent)",
+                      backgroundColor: "var(--accent-soft)",
+                    }
+                  : {
+                      borderColor: "var(--border)",
+                      backgroundColor: "var(--surface)",
+                    }
+              }
+            >
+              <button
+                type="button"
+                aria-expanded={open}
+                onClick={() => {
+                  if (open) {
+                    setOpenEntry(null);
+                    return;
+                  }
+                  setOpenEntry(e.key);
+                  // Opening an entry for a business that isn't the
+                  // one being worked on switches to it, so its own
+                  // specifics show inside its entry.
+                  if (!e.isActive && e.targetId != null) {
+                    onPick(e.targetId, { stay: true });
+                  }
+                }}
+                className="flex w-full items-center gap-3 text-left"
+              >
+                {/* Template Menu row (template-led rebuild,
+                    Derek, 2026-11-27): tinted icon chip, name,
+                    sub-line — the Business page's entries wear
+                    the Menu screen's row format. */}
+                <BitIconChip
+                  tint={e.isActive ? "teal" : "blue"}
+                  kind="building"
+                  round
+                />
+                <span className="min-w-0 flex-1">
+                  <span className="block text-base font-bold text-[var(--text)]">
+                    {e.title}
+                  </span>
+                  <span className="block pt-0.5 text-sm text-[var(--dim)]">
+                    {e.sub}
+                    {e.isActive ? " · You're working on this one" : ""}
+                  </span>
+                </span>
+              </button>
+              {open && e.isActive && (
+                <BusinessSpecifics
+                  business={activeBusiness}
+                  halls={halls}
+                  onPickHall={(id) => onPick(id)}
+                  onAddHall={onAdd}
+                />
+              )}
+              {open && !e.isActive && (
+                <p className="pt-2 text-sm text-[var(--dim)]">
+                  Switching to this business…
+                </p>
+              )}
+            </div>
+          );
+        })}
+      </div>
+      <button
+        type="button"
+        onClick={onAdd}
+        className="mt-3 w-full rounded-3xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-base font-semibold text-[var(--text)]"
+      >
+        Add another business
+      </button>
+    </div>
+  );
+}
+
 // ---- BIT root -----------------------------------------------------------
 
+// Tab order: Inventory Checks, then Requisitions (the
+// "order" tab — labelled Order Email for non-requisition
+// businesses), then Inventory.
 const BIT_TABS: { id: BitTab; label: string }[] = [
-  { id: "inventory", label: "Inventory" },
   { id: "rounds", label: "Inventory Checks" },
   { id: "order", label: "Order Email" },
+  { id: "inventory", label: "Inventory" },
 ];
 
-export function BitApp({ onSwitch }: { onSwitch: () => void }) {
+/**
+ * Tab icons for the BIT tab bar (Derek, 2026-11-22): the same
+ * template and treatment the household tab bar got — a line
+ * icon above the tab's name, the name kept as text under it,
+ * the icon at a definite 44px inside an icon/label band
+ * split so it is always fully contained in the tab (h-20
+ * since the two-line "Inventory Checks" label landed).
+ * Drawn in the current colour, so the active tab's icon
+ * takes the active colour and the others the dim colour,
+ * exactly as the labels do. Inventory Checks is a clipboard
+ * with a checkmark (modelled on the clipboard the household
+ * Meal Planner tab used until it became a calendar on
+ * 2026-11-27, with a tick instead of lines), Requisitions /
+ * Order Email is a
+ * document / form, and Inventory is shelves with boxes. The
+ * doorway snapshot shows this same tab bar (the snapshot is
+ * the real BitApp rendered inertly), so it picks the icons up
+ * with no separate copy to keep in step.
+ *
+ * Icon-only tabs (Derek, 2026-11-28): the names under the
+ * icons are gone — the bar is h-16 again, each button's
+ * aria-label carries the full name, and the current tab's
+ * name shows as a label under the "Business Inventory
+ * Tracker" header title instead (the header title shrank so
+ * both lines fit the strip's existing height).
+ */
+function BitTabIcon({ id }: { id: BitTab }) {
+  const common = {
+    className: "h-11 w-11 shrink-0",
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    strokeWidth: 1.8,
+    strokeLinecap: "round" as const,
+    strokeLinejoin: "round" as const,
+    "aria-hidden": true,
+  };
+  if (id === "rounds") {
+    return (
+      <svg {...common}>
+        <rect x="6.5" y="4.5" width="11" height="16" rx="2" />
+        <rect x="9.7" y="2.4" width="4.6" height="3.9" rx="1.2" />
+        <path d="M9.4 13.4l2 2 3.4-4" />
+      </svg>
+    );
+  }
+  if (id === "order") {
+    return (
+      <svg {...common}>
+        <path d="M7 3.8h7l4 4v12.4H7z" />
+        <path d="M14 3.8v4h4" />
+        <path d="M9.6 12.4h4.8M9.6 15.7h4.8" />
+      </svg>
+    );
+  }
+  return (
+    <svg {...common}>
+      <rect x="5" y="3.6" width="5.6" height="5.4" rx="0.7" />
+      <rect x="13.4" y="3.6" width="5.6" height="5.4" rx="0.7" />
+      <path d="M3.8 10.2h16.4" />
+      <rect x="5" y="12.6" width="5.6" height="5.4" rx="0.7" />
+      <rect x="13.4" y="12.6" width="5.6" height="5.4" rx="0.7" />
+      <path d="M3.8 19.2h16.4" />
+    </svg>
+  );
+}
+
+export function BitApp({
+  onSwitch,
+  onShowChooser,
+  activeBusinessId,
+  onActiveBusinessChange,
+  lastTfsHallId,
+  onLastTfsHallChange,
+  openCloudOnMount,
+}: {
+  onSwitch: () => void;
+  /** Back to the launch entry doors (2026-11-27): optional —
+      the chooser's inert doorway snapshot omits it. */
+  onShowChooser?: () => void;
+  activeBusinessId: number | null;
+  onActiveBusinessChange: (id: number | null) => void;
+  lastTfsHallId: number | null;
+  onLastTfsHallChange: (id: number | null) => void;
+  openCloudOnMount: boolean;
+}) {
   const queryClient = useQueryClient();
-  const [tab, setTab] = useState<BitTab>("inventory");
+  // BIT opens on Inventory Checks (Derek, 2026-11-19); the
+  // Business page's pick still lands on Checks explicitly,
+  // as it always has.
+  const [tab, setTab] = useState<BitTab>("rounds");
+  // A request for Inventory Checks to open a specific calendar
+  // day, made from outside that tab (the Requisitions tab's
+  // Edit button on a saved requisition — Derek, 2026-11-19):
+  // the nonce makes every request land, even for the same day
+  // twice in a row.
+  const [checksEnterDay, setChecksEnterDay] = useState<{
+    day: Date;
+    requisitionId: number | null;
+    nonce: number;
+  } | null>(null);
+  const editRequisitionDay = (req: BitRequisition) => {
+    setChecksEnterDay({
+      day: new Date(req.sentAt),
+      requisitionId: req.id,
+      nonce: Date.now(),
+    });
+    setTab("rounds");
+  };
   // Add-only setup (Alpha 0.88): true while the "Add New Business"
   // flow at the bottom of the BIT view is open. There is no
   // re-run/edit mode for an existing business's setup anymore —
   // once a business is set up, its setup cannot be erased.
   const [addOpen, setAddOpen] = useState(false);
-  // The active business (Alpha 0.69): null = the first business,
-  // exactly the pre-switcher behaviour. Switching swaps every tab
-  // — inventory, checks, order email, POS — to the chosen business.
-  const [activeBusinessId, setActiveBusinessId] = useState<number | null>(
-    null,
-  );
-  // Accessibility (audit #5, second half): the Primary vs
-  // Connected settings page, shared with the household side —
-  // opened from the settings drawer, it replaces the BIT content
-  // while open. The policy covers BIT action types too, so it is
-  // reachable from here as well as from HIT.
-  const [policyOpen, setPolicyOpen] = useState(false);
+  // The active business (Alpha 0.69) — the hall being worked on:
+  // null = the first business, exactly the pre-switcher behaviour.
+  // Switching swaps every tab — inventory, checks, requisition /
+  // order email, POS — to the chosen business. The value is held
+  // by App (Beta 0.33) rather than here, so the hall picked in
+  // Settings is still the hall in use after switching to HIT and
+  // back (this component remounts on every side switch).
+  // Settings panel pages (Derek, 2026-11-27): a Settings entry's
+  // page opens INSIDE the settings panel itself — the panel fills
+  // with the chosen page and the BIT content behind it is never
+  // replaced, so the user stays on the tab they were on. Which
+  // page fills the panel, or null for the entry list: "policy"
+  // (Accessibility — the Primary vs Connected settings page,
+  // audit #5 second half, shared with the household side; the
+  // policy covers BIT action types too, so it is reachable from
+  // here as well as from HIT), "backups" (Backups & safeguards,
+  // Beta 0.29 — the whole-app backup / restore page, shared with
+  // the household side; a backup covers BOTH sides together) and
+  // "business" (the Business page, Beta 0.37).
+  const [settingsPage, setSettingsPage] = useState<
+    "policy" | "backups" | "business" | null
+  >(null);
+  // Settings category flow (Derek, 2026-11-27): mirroring the
+  // HIT drawer — the panel's first view lists the CATEGORIES
+  // (General, Appearance & Accessibility, Data & Backup, App);
+  // tapping one flows to a page of that category's options,
+  // and tapping an option flows on to its page (settingsPage
+  // above). settingsCategory is the category whose options are
+  // showing (or whose option page is open); null shows the
+  // category list itself.
+  // "appearance" is deliberately NOT a category here (Derek,
+  // 2026-11-28, mirroring the HIT fix): Appearance &
+  // Accessibility held exactly one option ("Accessibility /
+  // Appearance"), so its category page was just the same button
+  // again. Tapping the category row now opens the Accessibility
+  // / Appearance page directly (settingsPage "policy", category
+  // left null), so the header's Back returns straight to the
+  // category list.
+  const [settingsCategory, setSettingsCategory] = useState<
+    "general" | "data" | "app" | null
+  >(null);
+  const BIT_SETTINGS_CATEGORIES = [
+    { key: "general", label: "General" },
+    { key: "appearance", label: "Appearance & Accessibility" },
+    { key: "data", label: "Data & Backup" },
+    { key: "app", label: "App" },
+  ] as const;
+  const settingsCategoryLabel =
+    BIT_SETTINGS_CATEGORIES.find((c) => c.key === settingsCategory)
+      ?.label ?? "Settings";
   // Settings drawer: opened by the gear beside the BIT title; it
   // holds the Accessibility entry, the Switch to HIT control
-  // (moved out of this strip and the business box), and the Undo
-  // last action button under it (Beta 0.15).
+  // (moved out of this strip and the business box), the Business
+  // entry under Switch (Beta 0.37 — it names the business being
+  // worked on and opens the Business page, where the hall pick
+  // now lives INSIDE the TFS entry and every other template
+  // specific is changed from inside its own business's entry;
+  // there is no separate Hall entry anymore — Beta 0.35's two
+  // entries, themselves replacing the Beta 0.33 combined Hall
+  // entry and the Beta 0.19 business switcher dropdown, are one
+  // again), the Connect Cloud entry (Beta 0.19 — moved out of
+  // the Inventory tab), the Import manifest / Add section /
+  // Connect to POS entries (2026-11-22 — moved out of the
+  // Inventory tab the same way), and the Undo last action
+  // button (Beta 0.15). The BIT entry list is organised under
+  // the same titled groups as the HIT drawer's (Derek,
+  // 2026-11-27): General, Appearance & Accessibility, Data &
+  // Backup, App — organisation only, every entry unchanged.
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // Closing the panel always lands back on the category list
+  // the next time it opens.
+  const closeSettings = () => {
+    setSettingsOpen(false);
+    setSettingsPage(null);
+    setSettingsCategory(null);
+  };
+  // Back steps up ONE level (Derek, 2026-11-27): an option page
+  // returns to its category's options, a category page returns
+  // to the category list.
+  const settingsBack = () => {
+    if (settingsPage !== null) setSettingsPage(null);
+    else setSettingsCategory(null);
+  };
+  // Connect Cloud panel (Beta 0.19): opened from the settings
+  // drawer's Connect Cloud entry; it renders above the tab
+  // content, whatever tab is showing, until closed. Already
+  // open on mount when the HIT drawer's Connect Cloud entry
+  // brought the user here (Beta 0.35 — both drawers carry the
+  // entry; the connection itself is this side's, per business).
+  const [cloudOpen, setCloudOpen] = useState(openCloudOnMount);
+  // Inventory tools (Derek, 2026-11-22): Import manifest, Add
+  // section and Connect POS no longer have buttons on the
+  // Inventory tab — they are entries in the settings drawer
+  // below. Picking one switches to the Inventory tab and asks
+  // it to open the panel (InventoryTab's panelRequest prop);
+  // the nonce makes every pick a fresh request.
+  const [invPanelRequest, setInvPanelRequest] = useState<{
+    panel: "import" | "category" | "pos";
+    nonce: number;
+  } | null>(null);
+  const openInvPanel = (panel: "import" | "category" | "pos") => {
+    closeSettings();
+    setCloudOpen(false);
+    setTab("inventory");
+    setInvPanelRequest({ panel, nonce: Date.now() });
+  };
   const state = useQuery({
     queryKey: ["bit", activeBusinessId],
     queryFn: () => api.getBitState({ businessId: activeBusinessId }),
@@ -10550,68 +20852,337 @@ export function BitApp({ onSwitch }: { onSwitch: () => void }) {
       void queryClient.invalidateQueries({ queryKey: ["bit"] }),
   });
 
-  const data = state.data;
+  const rawData = state.data;
+  // Offline counting (2026-11-27 build): every tab is shown
+  // the items with any counts still waiting in the on-device
+  // outbox folded over the server's numbers, so a count made
+  // with no connection is simply the count — dashboard,
+  // Inventory, Checks — until it syncs and the server's number
+  // becomes the same number.
+  const outbox = useOutbox();
+  const pendingBitCounts = useMemo(
+    () => bitOutboxCounts(outbox.entries),
+    [outbox.entries],
+  );
+  const data = useMemo(() => {
+    if (!rawData || pendingBitCounts.size === 0) return rawData;
+    return {
+      ...rawData,
+      items: rawData.items.map((it) => {
+        const p = pendingBitCounts.get(it.id);
+        return p == null || p === it.onHand ? it : { ...it, onHand: p };
+      }),
+    };
+  }, [rawData, pendingBitCounts]);
   const business = data?.business ?? null;
   const showWizard = business == null || addOpen;
 
+  // Remember the TFS hall being worked on (Beta 0.35): whenever
+  // the active business is a TFS hall, it becomes the remembered
+  // hall, so switching the business to TFS (from the Scoop)
+  // lands back on the hall last worked on. Held by App because
+  // this component remounts on every side switch.
+  useEffect(() => {
+    if (business?.usesRequisition && lastTfsHallId !== business.id) {
+      onLastTfsHallChange(business.id);
+    }
+  }, [business, lastTfsHallId, onLastTfsHallChange]);
+
+  // Day / Night appearance (2026-11-22): the BUSINESS side's own
+  // choice (per-side — themeMode.ts), stamped on this root so the
+  // whole BIT subtree, the doorway snapshot included (it renders
+  // this same component), follows BIT's mode and never HIT's.
+  const [bitMode] = useThemeMode("bit");
+
   return (
-    <div className="bit-scope">
-      {/* Header strip: the BIT title, enlarged to fill its row,
-          with the settings gear beside it. The title flexes and
-          truncates first — the gear is shrink-0 and is never
-          crowded out. The gear opens the settings drawer from the
-          left, which now holds the Accessibility entry, the
-          Switch to HIT control (moved out of this strip and the
-          business box), and the Undo last action button under
-          Switch, so there is always exactly one way back
+    <div
+      className="bit-scope bit-sneaker"
+      data-theme={themeStamp(bitMode)}
+      style={{ backgroundColor: "var(--bg)", color: "var(--text)" }}
+    >
+      {/* Header strip: the BIT title, sized to fill its row on
+          one line with all three words showing (same treatment
+          as the HIT side's header), with the settings gear
+          beside it. The title flexes first — the gear is
+          shrink-0 and is never crowded out. The gear opens the settings drawer from the
+          left, which holds the Accessibility entry, the Switch to
+          HIT control, the Business entry under it naming the
+          business being worked on (Beta 0.37 — the hall pick and
+          every other specific live inside that business's entry
+          on the Business page it opens; the big business box at
+          the top of the view is gone since Beta 0.19), the
+          Connect Cloud entry (Beta 0.19), and the Undo last
+          action button, so there is always exactly one way back
           to HIT, whatever state the business side is in. */}
       <div className="flex items-center gap-2 pt-2">
-        <span
-          className="min-w-0 flex-1 truncate text-base font-extrabold tracking-wide sm:text-xl"
-          style={{ color: "var(--accent)" }}
-        >
-          BIT — BUSINESS INVENTORY TRACKER
-        </span>
+        <div className="flex min-w-0 flex-1 flex-col">
+          <span
+            className="whitespace-nowrap font-extrabold"
+            style={{
+              color: "var(--accent)",
+              // Sized to the row like the HIT side's header:
+              // small enough that all three words show on one
+              // line at phone width (no truncation), growing
+              // with the viewport until it caps at desktop
+              // size — and, since 2026-11-28, small enough
+              // that the current tab's name fits under it
+              // inside the strip's existing height (the 48px
+              // gear sets the row), the same treatment as the
+              // HIT header.
+              fontSize: "clamp(15px, 4.4vw, 24px)",
+              lineHeight: 1.15,
+            }}
+          >
+            Business Inventory Tracker
+          </span>
+          {/* The current tab's name (Derek, 2026-11-28): the
+              BIT tabs are icon-only now, so the header names
+              the tab you're on — shown only while the tab UI
+              is live (a business open, no setup wizard), the
+              same condition the tab bar itself renders under.
+              The order tab takes its business's own name:
+              "Requisitions" for a requisition business,
+              "Order Email" otherwise. */}
+          {data && business && !showWizard && (
+            <span
+              className="text-[13px] font-bold leading-tight"
+              style={{ color: "var(--dim)" }}
+            >
+              {tab === "rounds"
+                ? "Inventory Checks"
+                : tab === "order"
+                  ? business.usesRequisition
+                    ? "Requisitions"
+                    : "Order Email"
+                  : tab === "inventory"
+                    ? "Inventory"
+                    : "Analytics"}
+            </span>
+          )}
+        </div>
         <GearButton
           open={settingsOpen}
-          onClick={() => setSettingsOpen(true)}
+          onClick={() => {
+            setSettingsPage(null);
+            setSettingsCategory(null);
+            setSettingsOpen(true);
+          }}
         />
       </div>
 
+      {/* The Settings panel (Derek, 2026-11-27): the category
+          flow, mirroring the HIT drawer — the panel opens on
+          the category list; tapping a category flows to a page
+          of that category's options, and choosing an option
+          fills THIS panel with its page (settingsPage); the
+          BIT content behind the panel is never replaced, so
+          the user stays on the tab they were on. Back steps up
+          one level at a time — the panel header's Back button
+          is the only back control (the pages carry none of
+          their own, Derek, 2026-11-28): it returns an option
+          page to its category's options, and Back from there
+          returns to the category list. */}
       <SettingsDrawer
         open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
+        onClose={closeSettings}
+        viewKey={
+          settingsPage ??
+          (settingsCategory ? `cat:${settingsCategory}` : "list")
+        }
+        subView={settingsPage !== null || settingsCategory !== null}
+        onBack={settingsBack}
+        backLabel={
+          settingsPage !== null ? settingsCategoryLabel : "Settings"
+        }
+        wide={settingsPage !== null}
       >
+        {settingsPage === "policy" ? (
+          <AccountPolicy side="bit" />
+        ) : settingsPage === "backups" ? (
+          <BackupsPage
+            onConnectCloud={() => {
+              // The no-cloud pop-up's Connect button: close
+              // Settings and open this side's Connect Cloud
+              // panel, the same panel the drawer's Connect
+              // Cloud entry opens.
+              closeSettings();
+              setCloudOpen(true);
+            }}
+          />
+        ) : settingsPage === "business" && data && business ? (
+          <BusinessPicker
+            businesses={data.businesses}
+            activeBusiness={business}
+            lastHallId={lastTfsHallId}
+            onPick={(id, opts) => {
+              // The pick repopulates every tab from the chosen
+              // business or hall (the whole BIT state is read per
+              // business). A plain pick (a hall chosen under
+              // "Change hall") closes the panel and lands on
+              // Inventory Checks, the same tab BIT itself opens
+              // on (Derek, 2026-11-19: this pick was the last
+              // flow still landing on Inventory, and he had it
+              // changed to Checks too); a `stay` pick (opening
+              // another business's entry) keeps the Business page
+              // open in the panel so that business's own
+              // specifics show inside its entry.
+              onActiveBusinessChange(id);
+              setAddOpen(false);
+              if (!opts?.stay) {
+                setCloudOpen(false);
+                setTab("rounds");
+                closeSettings();
+              }
+            }}
+            onAdd={() => {
+              closeSettings();
+              setAddOpen(true);
+            }}
+          />
+        ) : settingsCategory === null ? (
+          <>
+        {/* Category list (Derek, 2026-11-27): the panel's
+            first view — each category is a row that flows to
+            a page of its options, the same flow the HIT
+            drawer's categories use. Every entry keeps its
+            content and behaviour and opens in-panel (or its
+            panel) exactly as before. */}
+        {BIT_SETTINGS_CATEGORIES.map((c) => (
+          <SettingsDrawerItem
+            key={c.key}
+            label={c.label}
+            onClick={() => {
+              // Appearance & Accessibility goes straight to
+              // its page (Derek, 2026-11-28) — no intermediate
+              // page holding just the same button again.
+              if (c.key === "appearance") setSettingsPage("policy");
+              else setSettingsCategory(c.key);
+            }}
+          />
+        ))}
+          </>
+        ) : settingsCategory === "general" ? (
+          <>
+        <SettingsDrawerGroupLabel label="General" />
+        {/* Business entry (Beta 0.37): the drawer's ONLY
+            business control (the Beta 0.35 separate Hall entry
+            is gone, at the user's request): it is always here
+            while a business is set up, names the business
+            currently being worked on (TFS for a TFS hall, the
+            business's own name otherwise), and opens the
+            Business page. On that page, tapping TFS opens its
+            entry, where the hall is changed; every other
+            template specific is changed from inside its own
+            business's entry the same way. Picking a business or
+            hall there swaps every tab — inventory, checks,
+            requisition / order email, POS — to it. */}
+        {business && (
+          <SettingsDrawerItem
+            label={`Business: ${businessShortName(business)}`}
+            onClick={() => setSettingsPage("business")}
+          />
+        )}
+        {/* Inventory tools (Derek, 2026-11-22): Import manifest
+            and Add section used to sit as buttons on the
+            Inventory tab; they live in this drawer now — the
+            BIT side's Settings is their only home. Each one
+            switches to the Inventory tab and opens its panel
+            there (openInvPanel); the panels work exactly as
+            before and each carries its own Close. */}
+        {business && (
+          <SettingsDrawerItem
+            label="Import manifest"
+            onClick={() => openInvPanel("import")}
+          />
+        )}
+        {business && (
+          <SettingsDrawerItem
+            label="Add section"
+            onClick={() => openInvPanel("category")}
+          />
+        )}
+          </>
+        ) : settingsCategory === "data" ? (
+          <>
+        <SettingsDrawerGroupLabel label="Data & Backup" />
         <SettingsDrawerItem
-          label="Accessibility"
-          onClick={() => {
-            setSettingsOpen(false);
-            setPolicyOpen(true);
-          }}
+          label="Backups & safeguards"
+          onClick={() => setSettingsPage("backups")}
         />
+        {/* Connect Cloud (Beta 0.19): moved here from beside
+            Import manifest in the Inventory tab. Opens the same
+            Connect Cloud panel above the tab content; once
+            connected it names the provider, like the old button
+            did. */}
+        {business && (
+          <SettingsDrawerItem
+            label={
+              business.driveBackup
+                ? `Cloud: ${cloudProviderName(business.driveBackup.provider)}`
+                : "Connect Cloud"
+            }
+            onClick={() => {
+              closeSettings();
+              setCloudOpen(true);
+            }}
+          />
+        )}
+        {/* Connect to POS (2026-11-22): the third Inventory-tab
+            tool that moved into this drawer; it switches to the
+            Inventory tab and opens the POS panel there
+            (openInvPanel), and names the connected provider,
+            like the old Inventory tab button did. */}
+        {business && (
+          <SettingsDrawerItem
+            label={
+              business.pos
+                ? `POS: ${posDisplayName(business.pos)}${posEnvironmentSuffix(business.pos)}`
+                : "Connect to POS"
+            }
+            onClick={() => openInvPanel("pos")}
+          />
+        )}
+          </>
+        ) : (
+          <>
+        <SettingsDrawerGroupLabel label="App" />
         <SettingsDrawerItem
           label="⇄ Switch to HIT"
           onClick={() => {
-            setSettingsOpen(false);
+            closeSettings();
             onSwitch();
           }}
         />
-        {/* The app's one Undo (Beta 0.15), under Switch to:
-            reverts the last action taken anywhere in the app.
-            There are no per-record Undo buttons. */}
+        {/* Back to the entry doors (2026-11-27): returns to the
+            launch chooser without switching sides — the way
+            back to the doors once you're in. It sits directly
+            above Undo last action (Derek, 2026-11-28) — the
+            same placement as the HIT side. */}
+        {onShowChooser && (
+          <SettingsDrawerItem
+            label="⌂ Back to entry doors"
+            onClick={() => {
+              closeSettings();
+              onShowChooser();
+            }}
+          />
+        )}
+        {/* The app's one Undo (Beta 0.15), directly under Back
+            to entry doors (Derek, 2026-11-28; it sat directly
+            under Switch to HIT before that): reverts the last
+            action taken anywhere in the app. There are no
+            per-record Undo buttons. */}
         <UndoLastActionItem />
+          </>
+        )}
       </SettingsDrawer>
 
-      {policyOpen && (
-        <AccountPolicy onClose={() => setPolicyOpen(false)} />
-      )}
-
-      {!policyOpen && state.isPending && (
+      {state.isPending && (
         <p className="py-8 text-center text-sm text-[var(--dim)]">
           Loading the business side…
         </p>
       )}
-      {!policyOpen && state.isError && (
+      {state.isError && (
         <div className="py-8 text-center">
           <p className="text-sm font-semibold text-[var(--red)]">
             The business side couldn't load.
@@ -10630,7 +21201,7 @@ export function BitApp({ onSwitch }: { onSwitch: () => void }) {
         </div>
       )}
 
-      {!policyOpen && data && showWizard && (
+      {data && showWizard && (
         <BitSetupWizard
           // The wizard only ever creates a NEW business (first
           // run, or an additional one via "Add New Business"), so
@@ -10642,87 +21213,51 @@ export function BitApp({ onSwitch }: { onSwitch: () => void }) {
           onDone={(newBusinessId) => {
             setAddOpen(false);
             // Land on the business just created; it also appears
-            // in the business switcher alongside the existing
-            // ones, which are completely untouched.
-            setActiveBusinessId(newBusinessId);
+            // on the Business page alongside the existing ones,
+            // which are completely untouched.
+            onActiveBusinessChange(newBusinessId);
           }}
           onCancel={business ? () => setAddOpen(false) : null}
           onDismissScan={(scan) => dismissScan.mutate(scan)}
         />
       )}
 
-      {!policyOpen && data && business && !showWizard && (
+      {data && business && !showWizard && (
         <>
-          {/* The business box: the active business's name and
-              stats, and its business switcher. (The switch control
-              back to HIT lives in the settings drawer now.) */}
-          <div
-            className="mt-2 rounded-2xl border p-3"
-            style={{
-              borderColor: "var(--border)",
-              backgroundColor: "var(--surface)",
-            }}
-          >
-            <div className="flex items-start justify-between gap-2">
-              <header className="min-w-0">
-                <h2 className="truncate text-2xl font-bold">
-                  {business.name}
-                </h2>
-                <p className="text-sm text-[var(--dim)]">
-                  {typeLabel(business)} · {data.items.length} items ·{" "}
-                  {
-                    data.items.filter(
-                      (i) =>
-                        // ONE par definition app-wide (Beta 0.02,
-                        // audit #3): an item needs ordering when it
-                        // is at or below par AND a par is set
-                        // (par > 0). No-par items (par 0 — e.g. the
-                        // catalogue group) never count.
-                        i.onHand <= i.par && i.par > 0,
-                    ).length
-                  }{" "}
-                  at or below par
-                </p>
-              </header>
-            </div>
-            {data.businesses.length > 1 && (
-              <div className="mt-2 flex items-center gap-2">
-                <label
-                  htmlFor="bit-business-switcher"
-                  className="shrink-0 text-sm font-bold text-[var(--dim)]"
-                >
-                  Business
-                </label>
-                <select
-                  id="bit-business-switcher"
-                  aria-label="Switch business"
-                  value={business.id}
-                  onChange={(e) => {
-                    setActiveBusinessId(Number(e.target.value));
-                    setAddOpen(false);
-                    setTab("inventory");
-                  }}
-                  className="min-w-0 flex-1 rounded-full border px-3 py-2 text-sm font-bold"
-                  style={{
-                    borderColor: "var(--border)",
-                    backgroundColor: "var(--surface)",
-                    color: "var(--text)",
-                  }}
-                >
-                  {data.businesses.map((b) => (
-                    <option key={b.id} value={b.id}>
-                      {b.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
-          </div>
+          {/* The big business box that used to sit here — the
+              active business's name, stats and switcher — is
+              gone (Beta 0.19, at the user's request): the
+              business is switched from the settings drawer's
+              Business entry, under Switch to HIT, and the hall
+              is picked inside the TFS entry on the Business
+              page it opens (Beta 0.37). */}
 
-          <nav aria-label="Business tracker" className="pt-2">
+          {/* Connect Cloud panel (Beta 0.19): opened from the
+              settings drawer's Connect Cloud entry; it sits
+              above the tabs until closed. */}
+          {cloudOpen && (
+            <div className="mt-2">
+              <div className="mb-2 flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => setCloudOpen(false)}
+                  className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-sm font-bold text-[var(--text)]"
+                >
+                  Close
+                </button>
+              </div>
+              <CloudConnectPanel business={business} />
+            </div>
+          )}
+
+          <nav aria-label="Business tracker" className="pt-3">
             <div
-              className="flex rounded-full p-1"
-              style={{ backgroundColor: "var(--surface)" }}
+              className="flex rounded-full border p-1.5"
+              style={{
+                backgroundColor: "var(--surface)",
+                borderColor: "var(--border)",
+                boxShadow: "0 10px 28px rgba(0, 0, 0, 0.45)",
+              }}
               role="group"
             >
               {BIT_TABS.map((t) => {
@@ -10735,20 +21270,23 @@ export function BitApp({ onSwitch }: { onSwitch: () => void }) {
                         (i) => i.onHand <= i.par && i.par > 0,
                       ).length
                     : 0;
-                // Requisition businesses call the third tab
-                // "Requisition"; every other business keeps
+                // Requisition businesses (TFS) call the third tab
+                // "Requisitions"; every other business keeps
                 // "Order Email".
                 const label =
                   t.id === "order" && business.usesRequisition
-                    ? "Requisition"
+                    ? "Requisitions"
                     : t.label;
                 return (
                   <button
                     key={t.id}
                     type="button"
                     aria-pressed={tab === t.id}
+                    aria-label={
+                      badge > 0 ? `${label} (${badge})` : label
+                    }
                     onClick={() => setTab(t.id)}
-                    className="min-w-0 flex-1 truncate rounded-full px-0.5 py-2 text-[12px] font-bold"
+                    className="flex h-16 min-w-0 flex-1 items-center justify-center overflow-hidden rounded-full px-0.5 py-0.5"
                     style={
                       tab === t.id
                         ? {
@@ -10758,8 +21296,29 @@ export function BitApp({ onSwitch }: { onSwitch: () => void }) {
                         : { color: "var(--dim)" }
                     }
                   >
-                    {label}
-                    {badge > 0 ? ` (${badge})` : ""}
+                    {/* Icon-only (Derek, 2026-11-28): the label
+                        band is gone and the bar is back to h-16 —
+                        the current tab's name shows under the
+                        header title instead, and each button's
+                        aria-label carries its full name (with the
+                        count appended, as the visible label used
+                        to read). The order tab's at-or-below-par
+                        count, which rode in its label text, is
+                        now a small pill on the icon's corner. */}
+                    <span className="relative" aria-hidden>
+                      <BitTabIcon id={t.id} />
+                      {badge > 0 && (
+                        <span
+                          className="absolute -right-2.5 -top-1 rounded-full px-1 text-[11px] font-extrabold leading-tight"
+                          style={{
+                            color: "var(--red)",
+                            backgroundColor: "var(--red-soft)",
+                          }}
+                        >
+                          {badge}
+                        </span>
+                      )}
+                    </span>
                   </button>
                 );
               })}
@@ -10790,25 +21349,210 @@ export function BitApp({ onSwitch }: { onSwitch: () => void }) {
             )}
           </div>
 
+          {/* Sneaker dashboard header (Derek, 2026-11-27 —
+              the Bakar template leads): the template's
+              dashboard structure — the business profile card
+              and a grid of KPI stat cards — carrying this
+              business's real figures from the same getBitState
+              data the tabs run on. Tapping a card goes to the
+              tab that owns the figure. Order (Derek,
+              2026-11-28): the tab bar sits at the very top of
+              the BIT screen, above this header; inside the
+              header the profile card leads and the KPI cards
+              sit under it, each showing its number with an ⓘ
+              beside it that carries the label and the card's
+              stats. The wide stock-health card that sat
+              between them was removed (Derek, 2026-12-06),
+              as were the Need ordering and Out of stock
+              counters (Derek, 2026-12-06) — only Tracked
+              items and Checks on record remain. */}
+          {(() => {
+            const dashItems = data.items;
+            const dashTotal = dashItems.length;
+            const dashOut = dashItems.filter((i) => i.onHand <= 0).length;
+            const dashIn = dashTotal - dashOut;
+            const dashCards: {
+              label: string;
+              value: string;
+              info: string;
+              go: BitTab;
+              tint: BitTint;
+              kind: BitGlyphKind;
+            }[] = [
+              {
+                label: "Tracked items",
+                value: String(dashTotal),
+                info: `Tracked items: ${dashTotal} on the list — ${dashIn} in stock, ${dashOut} out of stock.`,
+                go: "inventory",
+                tint: "teal",
+                kind: "boxes",
+              },
+              {
+                label: "Checks on record",
+                value: String(data.rounds.length),
+                info: `Checks on record: ${data.rounds.length} finished check${data.rounds.length === 1 ? "" : "s"} — ${data.requisition ? "1 requisition outstanding" : "0 requisitions outstanding"}.`,
+                go: "rounds",
+                tint: "blue",
+                kind: "clipboard",
+              },
+            ];
+            return (
+              <section aria-label="Business dashboard" className="pt-2">
+                {/* The template's Menu-screen profile card
+                    (template-led rebuild, Derek, 2026-11-27): the
+                    dashboard opens on the business being worked
+                    on — its hall or name and its kind, from the
+                    business's own record — the way the template's
+                    Menu opens on the user's profile card. Every
+                    figure under it is THIS business's (the whole
+                    BIT state is read per business), and the card
+                    says so. Tapping it opens the Settings
+                    Business page, where the business or hall is
+                    switched. */}
+                <button
+                  type="button"
+                  aria-label={`Business: ${
+                    business.usesRequisition
+                      ? hallShortName(business)
+                      : business.name
+                  } — open the Business page`}
+                  onClick={() => {
+                    setSettingsCategory(null);
+                    setSettingsPage("business");
+                    setSettingsOpen(true);
+                  }}
+                  className="flex w-full items-center gap-3 rounded-3xl p-3.5 text-left"
+                  style={{ backgroundColor: "var(--surface)" }}
+                >
+                  <BitIconChip tint="teal" kind="building" round size={44} />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-base font-extrabold">
+                      {business.usesRequisition
+                        ? hallShortName(business)
+                        : business.name}
+                    </span>
+                    <span
+                      className="block truncate text-[13px] font-semibold"
+                      style={{ color: "var(--dim)" }}
+                    >
+                      {business.usesRequisition
+                        ? `Fire department · ${businessShortName(business)}`
+                        : business.type === "Other" && business.customType
+                          ? business.customType
+                          : business.type}
+                    </span>
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    className="shrink-0 text-xl font-bold"
+                    style={{ color: "var(--dim)" }}
+                  >
+                    ›
+                  </span>
+                </button>
+                {/* The template's Statistics KPI cards — the
+                    two counters (Derek, 2026-11-28, labels
+                    back): a tinted circular icon chip leads, the
+                    big numeral sits beside it, and the counter's
+                    TEXT LABEL is back on the card under the
+                    numeral, so each number says what it counts
+                    without opening the ⓘ. The number and label
+                    live INSIDE the one tappable counter button
+                    itself, which fills the card and goes to the
+                    tab that owns the figure. The previous build
+                    split this in two — an empty transparent
+                    button layered under pointer-events-none
+                    content, with the ⓘ tucked snug against the
+                    numeral — and the counters read as not
+                    working: the ⓘ's invisible 48px hit area
+                    (.hit24) sat over the numeral at the card's
+                    centre, so a tap on the number landed on the
+                    ⓘ (hold-to-show pop-up) instead of the
+                    counter, and nothing navigated. The ⓘ now
+                    sits in the card's top-right corner, clear of
+                    the number, keeping its tight 18px visual box
+                    and 48px hit area, and still carries the
+                    counter's supporting stats in its pop-up. */}
+                <div className="mt-2 grid grid-cols-2 gap-2">
+                  {dashCards.map((c) => (
+                    <div
+                      key={c.label}
+                      className="relative rounded-3xl"
+                      style={{
+                        backgroundColor: "var(--surface)",
+                      }}
+                    >
+                      <button
+                        type="button"
+                        aria-label={`${c.label}: ${c.value}`}
+                        onClick={() => setTab(c.go)}
+                        className="flex w-full items-center gap-3 rounded-3xl p-3.5 text-left"
+                        style={{
+                          backgroundColor: "transparent",
+                          color: "var(--text)",
+                        }}
+                      >
+                        <BitIconChip tint={c.tint} kind={c.kind} round />
+                        <span className="min-w-0">
+                          <span className="block text-[26px] font-extrabold leading-none">
+                            {c.value}
+                          </span>
+                          <span
+                            className="mt-1 block text-[13px] font-bold leading-tight"
+                            style={{ color: "var(--dim)" }}
+                          >
+                            {c.label}
+                          </span>
+                        </span>
+                      </button>
+                      <span className="absolute right-2.5 top-2.5 inline-flex">
+                        <BitInfoTextButton
+                          text={c.info}
+                          ariaLabel={`About ${c.label}`}
+                        />
+                      </span>
+                    </div>
+                  ))}
+                </div>
+                <BitLegendCard
+                  business={business}
+                  items={dashItems}
+                  showShifts={
+                    business.shiftRotation != null ||
+                    (data.requisition?.shift ?? null) !== null
+                  }
+                  idPrefix="bit-home"
+                />
+              </section>
+            );
+          })()}
+
           {tab === "rounds" && (
             <RoundsTab
               business={business}
               items={data.items}
+              manifestItems={data.manifestItems}
               rounds={data.rounds}
               resubmittedLines={data.resubmittedLines}
               draftExtras={data.draftExtras}
+              requisition={data.requisition}
+              requisitionHistory={data.requisitionHistory}
+              enterDayRequest={checksEnterDay}
             />
           )}
           {tab === "inventory" && (
             <InventoryTab
               business={business}
               items={data.items}
+              manifestItems={data.manifestItems}
+              manifestFiles={data.manifestFiles}
               rounds={data.rounds}
               scans={data.scans}
               wasteLog={data.wasteLog}
               stockEvents={data.stockEvents}
               manifestImports={data.manifestImports}
               onDismissScan={(scan) => dismissScan.mutate(scan)}
+              panelRequest={invPanelRequest}
             />
           )}
           {tab === "analytics" && business.hasAnalytics && (
@@ -10819,10 +21563,10 @@ export function BitApp({ onSwitch }: { onSwitch: () => void }) {
               <RequisitionTab
                 business={business}
                 items={data.items}
+                manifestItems={data.manifestItems}
                 requisition={data.requisition}
                 history={data.requisitionHistory}
-                resubmittedLines={data.resubmittedLines}
-                draftExtras={data.draftExtras}
+                onEditRequisition={editRequisitionDay}
               />
             ) : (
               <OrderEmailTab
@@ -10832,29 +21576,12 @@ export function BitApp({ onSwitch }: { onSwitch: () => void }) {
               />
             ))}
 
-          {/* Add New Business (Alpha 0.88): the very last element
-              of the BIT view, below every tab's content. It opens
-              the setup wizard in add-only mode — finishing adds a
-              new business alongside the existing ones; there is
-              no way to erase or reset an existing business's
-              setup. Sized a touch smaller than the old "Business
-              setup" button it replaces, with its text at the
-              app's 12px floor (audit #10). */}
-          <div className="flex justify-center pt-8 pb-2">
-            <button
-              type="button"
-              onClick={() => setAddOpen(true)}
-              className="font-bold"
-              style={{
-                color: "var(--accent)",
-                fontSize: "12px",
-                lineHeight: "16.2px",
-                padding: "7.2px 14.4px",
-              }}
-            >
-              Add New Business
-            </button>
-          </div>
+          {/* No "Add New Business" button at the bottom of the
+              tabs anymore (Derek's request): adding a business
+              lives in Settings — the drawer's Business entry
+              opens the Business page, whose Add opens the setup
+              wizard in add-only mode alongside the existing
+              businesses. */}
         </>
       )}
     </div>
