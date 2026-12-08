@@ -52,18 +52,18 @@ export function SourceDropdown({
         onClick={() => {
           setOpen((v) => !v);
         }}
-        className="hit24y-lg inline-flex items-center gap-[3px] rounded-full px-[6px] py-[1.25px] text-[12px] leading-none font-bold"
+        className="hit24y-lg inline-flex items-center gap-[3px] rounded-full px-[8px] py-[1.25px] text-[13px] leading-none font-bold"
         style={{
           backgroundColor: "var(--surface-alt)",
           color: "var(--accent)",
           border: "1px solid var(--border)",
           // Same small size as the Shopping List tab's Source
-          // toggle: overrides the global 2rem button minimum in
+          // toggle: overrides the global 3rem button minimum in
           // theme.css so the toggle stays little. The text sits
           // at the 12px floor (audit #10) on a line-height of 1,
           // so the pill's visual height is unchanged; the
           // .hit24y-lg overlay (theme.css) grows the tappable
-          // height to 24.5px.
+          // height to the 48px standard.
           minHeight: "16.5px",
         }}
       >

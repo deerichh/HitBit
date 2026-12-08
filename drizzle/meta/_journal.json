@@ -188,7 +188,7 @@
       "idx": 26,
       "version": "6",
       "when": 1794679063675,
-      "tag": "0027_bit_remove_unchosen_categories",
+      "tag": "0027_bit_tfs_remove_unchosen_categories",
       "breakpoints": true
     },
     {
@@ -273,6 +273,223 @@
       "version": "6",
       "when": 1794882863118,
       "tag": "0039_bit_requisition_line_checked_off_stamp",
+      "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "6",
+      "when": 1794888148226,
+      "tag": "0040_bit_manifest_library_and_active_list",
+      "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "6",
+      "when": 1794889174529,
+      "tag": "0041_bit_google_drive_manifest_backup",
+      "breakpoints": true
+    },
+    {
+      "idx": 41,
+      "version": "6",
+      "when": 1794892045122,
+      "tag": "0042_bit_cloud_connections_multi_provider",
+      "breakpoints": true
+    },
+    {
+      "idx": 42,
+      "version": "6",
+      "when": 1794970849923,
+      "tag": "0043_add_bit_item_needed_qty",
+      "breakpoints": true
+    },
+    {
+      "idx": 43,
+      "version": "6",
+      "when": 1795018852665,
+      "tag": "0044_receipt_log_records_and_scan_store_date",
+      "breakpoints": true
+    },
+    {
+      "idx": 44,
+      "version": "6",
+      "when": 1795020263680,
+      "tag": "0045_app_backups_table",
+      "breakpoints": true
+    },
+    {
+      "idx": 45,
+      "version": "6",
+      "when": 1795045910370,
+      "tag": "0046_hit_item_edits_table",
+      "breakpoints": true
+    },
+    {
+      "idx": 46,
+      "version": "6",
+      "when": 1795059202562,
+      "tag": "0047_meals_is_system_flag_for_leftovers",
+      "breakpoints": true
+    },
+    {
+      "idx": 47,
+      "version": "6",
+      "when": 1795059555393,
+      "tag": "0048_hit_removed_items_table",
+      "breakpoints": true
+    },
+    {
+      "idx": 48,
+      "version": "6",
+      "when": 1795065684943,
+      "tag": "0049_hit_item_pars",
+      "breakpoints": true
+    },
+    {
+      "idx": 49,
+      "version": "6",
+      "when": 1795107013136,
+      "tag": "0050_bit_duty_officer_names_list",
+      "breakpoints": true
+    },
+    {
+      "idx": 50,
+      "version": "6",
+      "when": 1795109346827,
+      "tag": "0051_bit_requisition_shift",
+      "breakpoints": true
+    },
+    {
+      "idx": 51,
+      "version": "6",
+      "when": 1795112866196,
+      "tag": "0052_bit_shift_rotation",
+      "breakpoints": true
+    },
+    {
+      "idx": 52,
+      "version": "6",
+      "when": 1795114678798,
+      "tag": "0053_add_bit_business_sog_upload",
+      "breakpoints": true
+    },
+    {
+      "idx": 53,
+      "version": "6",
+      "when": 1795137038361,
+      "tag": "0054_receipt_scan_amount_only_flag",
+      "breakpoints": true
+    },
+    {
+      "idx": 54,
+      "version": "6",
+      "when": 1795138699609,
+      "tag": "0055_bit_requisition_form_fillout_retention",
+      "breakpoints": true
+    },
+    {
+      "idx": 55,
+      "version": "6",
+      "when": 1795375779217,
+      "tag": "0056_low_stock_upgrades_table",
+      "breakpoints": true
+    },
+    {
+      "idx": 56,
+      "version": "6",
+      "when": 1795388050666,
+      "tag": "0057_hit_analytics_reports_and_budget_settings",
+      "breakpoints": true
+    },
+    {
+      "idx": 57,
+      "version": "6",
+      "when": 1795389004519,
+      "tag": "0058_hit_budget_last_pay_date",
+      "breakpoints": true
+    },
+    {
+      "idx": 58,
+      "version": "6",
+      "when": 1795392258816,
+      "tag": "0059_add_time_zone_to_account_settings",
+      "breakpoints": true
+    },
+    {
+      "idx": 59,
+      "version": "6",
+      "when": 1795404466442,
+      "tag": "0060_list_sale_search_state",
+      "breakpoints": true
+    },
+    {
+      "idx": 60,
+      "version": "6",
+      "when": 1795405695257,
+      "tag": "0061_sale_search_area_settings_and_store_flyer_status",
+      "breakpoints": true
+    },
+    {
+      "idx": 61,
+      "version": "6",
+      "when": 1795410608965,
+      "tag": "0062_retire_google_sheet_db_authority",
+      "breakpoints": true
+    },
+    {
+      "idx": 62,
+      "version": "6",
+      "when": 1795643212595,
+      "tag": "0063_library_recipe_rotation",
+      "breakpoints": true
+    },
+    {
+      "idx": 63,
+      "version": "6",
+      "when": 1795666810010,
+      "tag": "0064_recipe_reserve_library_and_preferences",
+      "breakpoints": true
+    },
+    {
+      "idx": 64,
+      "version": "6",
+      "when": 1795669957839,
+      "tag": "0065_web_reserve_recipe_sources_and_dish_loads",
+      "breakpoints": true
+    },
+    {
+      "idx": 65,
+      "version": "6",
+      "when": 1795802732210,
+      "tag": "0066_recipe_swipe_settings_and_web_search",
+      "breakpoints": true
+    },
+    {
+      "idx": 66,
+      "version": "6",
+      "when": 1795827391335,
+      "tag": "0067_calendar_events_and_sync_state",
+      "breakpoints": true
+    },
+    {
+      "idx": 67,
+      "version": "6",
+      "when": 1795883769782,
+      "tag": "0068_client_ops_idempotency_for_offline_outbox",
+      "breakpoints": true
+    },
+    {
+      "idx": 68,
+      "version": "6",
+      "when": 1795890962639,
+      "tag": "0069_app_backup_cloud_copy_columns",
+      "breakpoints": true
+    },
+    {
+      "idx": 69,
+      "version": "6",
+      "when": 1795899131969,
+      "tag": "0070_out_of_stock_scans",
       "breakpoints": true
     }
   ]

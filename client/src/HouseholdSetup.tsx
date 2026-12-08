@@ -1,6 +1,13 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "./api";
+import { StarterPacks } from "./StarterPacks";
+import { fmtDateDMY } from "./dateFormat";
+import { InfoButton, InfoText } from "./InfoButton";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import type { Actions } from "../../server/src/actions";
+
+const FIELDS = actionFields<typeof Actions>();
 
 /**
  * HIT setup questionnaire (Alpha 0.90) — the household setup flow
@@ -19,10 +26,30 @@ import { api } from "./api";
  * preview box, Review screen, saved).
  *
  * Finishing is NON-DESTRUCTIVE: it saves the answers as the
- * household setup profile, and any starter items/meals it seeds
- * are added only when not already tracked (the server dedupes by
+ * household setup profile, and any starter meals it seeds are
+ * added only when not already tracked (the server dedupes by
  * name, case-insensitive). Existing HIT List items, meals and
  * planner picks are never removed, overwritten, or reset.
+ *
+ * Smoother Inventory Input, slice S1: setup no longer asks for
+ * inventory items — the old proteins/staples steps (which seeded
+ * HIT List items at finish) are gone, so after the household
+ * specifics, finishing lands the user in the app with an
+ * inventory that builds itself as they shop. The one optional
+ * inventory step is Starter packs: keep/remove packs the user
+ * can add from on the spot or skip entirely, shared with the
+ * HIT List empty state (see StarterPacks.tsx).
+ *
+ * Sale Search Area (Derek, 2026-11-22): the questionnaire OPENS
+ * with the sale-search anchor — home address and search radius,
+ * the same fields as HIT Settings → Sale Search Area. The step
+ * seeds from the saved settings (getSaleSearchSettings) and
+ * finishing writes them back through completeHouseholdSetup's
+ * saleSearchArea payload into the SAME sale_search_settings row
+ * the Settings entry edits — one source, so either place shows
+ * the other's values and the morning sale search has its anchor
+ * from day one. The step is skippable like every other step
+ * (Skip / Continue with the fields left as they are).
  */
 
 interface SetupAnswers {
@@ -50,16 +77,26 @@ const EMPTY_ANSWERS: SetupAnswers = {
 type AnswerKey = keyof SetupAnswers;
 
 interface SetupStep {
-  key: AnswerKey | "review";
+  key: AnswerKey | "saleArea" | "packs" | "review";
   title: string;
   sub?: string;
-  kind: "single" | "multi" | "review";
+  kind: "single" | "multi" | "saleArea" | "packs" | "review";
   options?: string[];
   /** Multi steps: choosing this option clears every other pick. */
   noneVal?: string;
 }
 
+/** Sale-search radius choices — the same options the HIT Settings
+ *  Sale Search Area entry offers (SaleSearchSettings.tsx). */
+const SALE_RADIUS_OPTIONS = [5, 10, 15, 25, 50];
+
 const SETUP_STEPS: SetupStep[] = [
+  {
+    key: "saleArea",
+    title: "Where should sale searches look?",
+    sub: "Your home address and how far to search around it. The morning sale search finds the stores near you, checks their flyers, and matches them against your list — set it now and it's anchored from day one. You can skip this and set it later in Settings → Sale Search Area.",
+    kind: "saleArea",
+  },
   {
     key: "householdSize",
     title: "How many people are you shopping for?",
@@ -103,38 +140,6 @@ const SETUP_STEPS: SetupStep[] = [
     noneVal: "None",
   },
   {
-    key: "proteins",
-    title: "Which proteins do you buy most?",
-    sub: "These become your tracked proteins for meal planning. Any that aren't tracked yet are added to your HIT List when you finish.",
-    kind: "multi",
-    options: [
-      "Chicken Breast",
-      "Ground Beef",
-      "Eggs",
-      "Frozen Burgers",
-      "Fish",
-      "Turkey",
-      "Pork Chops",
-      "Salmon Fillets",
-    ],
-  },
-  {
-    key: "staples",
-    title: "Staples to track from day one",
-    sub: "Any that aren't tracked yet are added to your HIT List when you finish.",
-    kind: "multi",
-    options: [
-      "Rice & Pasta",
-      "Coffee & Tea",
-      "Paper Towels",
-      "Cleaning Spray",
-      "Pet food",
-      "Baking Basics",
-      "Breakfast Cereal",
-      "Snacks & Lunchbox",
-    ],
-  },
-  {
     key: "meals",
     title: "Meals you make often",
     sub: "These seed your Meal List so planning works right away — only the ones you don't already have are added.",
@@ -169,6 +174,12 @@ const SETUP_STEPS: SetupStep[] = [
     kind: "single",
     options: ["Yes, add a partner later", "No, just me for now"],
   },
+  {
+    key: "packs",
+    title: "Starter packs (optional)",
+    sub: "A head start without typing: pick a pack, remove what you don't have, and add the rest at quantity 1. Or skip this step — your list builds itself as you shop either way.",
+    kind: "packs",
+  },
   { key: "review", title: "Review your setup", kind: "review" },
 ];
 
@@ -176,8 +187,6 @@ const PREVIEW_ROWS: { label: string; key: AnswerKey }[] = [
   { label: "Household size", key: "householdSize" },
   { label: "Shops at", key: "stores" },
   { label: "Allergies & dietary", key: "allergies" },
-  { label: "Proteins", key: "proteins" },
-  { label: "Staples", key: "staples" },
   { label: "Meals you make often", key: "meals" },
   { label: "Reminders & sale checks", key: "reminders" },
   { label: "Sharing", key: "sharing" },
@@ -207,23 +216,49 @@ const chipOff = {
  * questions. Labels always show; values start blank and fill in as
  * answers are given.
  */
-function SetupPreview({ answers }: { answers: SetupAnswers }) {
+function saleAreaText(address: string, radiusKm: string): string {
+  const parts: string[] = [];
+  if (address.trim()) parts.push(address.trim());
+  if (radiusKm) parts.push(`${radiusKm} km radius`);
+  return parts.join(" · ");
+}
+
+function SetupPreview({
+  answers,
+  saleAddress,
+  saleRadius,
+}: {
+  answers: SetupAnswers;
+  saleAddress: string;
+  saleRadius: string;
+}) {
   return (
     <div
       className="mt-6 rounded-xl border px-3 py-2"
       style={{
         borderColor: "var(--border)",
         backgroundColor: "var(--surface-alt)",
-        fontSize: "11.5px",
-        lineHeight: "16px",
+        fontSize: "13px",
+        lineHeight: "19px",
       }}
       aria-label="Your setup so far"
     >
-      <p className="font-bold" style={{ fontSize: "11.5px" }}>
+      <p className="font-bold" style={{ fontSize: "13px" }}>
         Your setup so far — fills in as you answer
       </p>
-      <table className="mt-1 w-full" style={{ fontSize: "11.5px" }}>
+      <table className="mt-1 w-full" style={{ fontSize: "13px" }}>
         <tbody>
+          <tr>
+            <th
+              className="py-0.5 pr-2 text-left align-top font-bold whitespace-nowrap"
+              style={{ color: "var(--dim)" }}
+            >
+              Sale search area
+            </th>
+            <td className="py-0.5 font-semibold">
+              {saleAreaText(saleAddress, saleRadius)}
+            </td>
+          </tr>
           {PREVIEW_ROWS.map((row) => (
             <tr key={row.key}>
               <th
@@ -260,8 +295,44 @@ export function HouseholdSetup({ onClose }: { onClose: () => void }) {
     queryFn: () => api.getHouseholdSetup({}),
   });
 
+  // Sale Search Area step state: the drafts seed ONCE from the
+  // saved sale search settings (the same row HIT Settings edits)
+  // as soon as they load — unless the user has already typed,
+  // which is never overwritten. saleReady gates the finish
+  // payload: until the saved values have loaded or the user has
+  // typed, finishing sends no saleSearchArea at all, so a stored
+  // address can never be wiped by an unloaded form.
+  const saleSettings = useQuery({
+    queryKey: ["saleSearchSettings"],
+    queryFn: async () => await api.getSaleSearchSettings({}),
+  });
+  const [saleAddress, setSaleAddress] = useState("");
+  const [saleRadius, setSaleRadius] = useState("");
+  const [saleReady, setSaleReady] = useState(false);
+  useEffect(() => {
+    if (!saleSettings.data || saleReady) return;
+    setSaleAddress(saleSettings.data.homeAddress ?? "");
+    setSaleRadius(
+      saleSettings.data.radiusKm != null
+        ? String(saleSettings.data.radiusKm)
+        : "",
+    );
+    setSaleReady(true);
+  }, [saleSettings.data, saleReady]);
+
   const finish = useMutation({
-    mutationFn: async () => await api.completeHouseholdSetup({ answers }),
+    mutationFn: async () =>
+      await api.completeHouseholdSetup({
+        answers,
+        ...(saleReady
+          ? {
+              saleSearchArea: {
+                homeAddress: saleAddress.trim(),
+                radiusKm: saleRadius === "" ? null : Number(saleRadius),
+              },
+            }
+          : {}),
+      }),
     onSuccess: (res) => {
       setFinished({
         addedItems: res.addedItems,
@@ -270,6 +341,9 @@ export function HouseholdSetup({ onClose }: { onClose: () => void }) {
       void queryClient.invalidateQueries({ queryKey: ["hit"] });
       void queryClient.invalidateQueries({ queryKey: ["planner"] });
       void queryClient.invalidateQueries({ queryKey: ["household-setup"] });
+      void queryClient.invalidateQueries({
+        queryKey: ["saleSearchSettings"],
+      });
     },
   });
 
@@ -371,7 +445,7 @@ export function HouseholdSetup({ onClose }: { onClose: () => void }) {
           }}
           onClick={onClose}
         >
-          Done
+          Back
         </button>
       </section>
     );
@@ -414,16 +488,67 @@ export function HouseholdSetup({ onClose }: { onClose: () => void }) {
       {step === 0 && saved.data?.setup?.completedAt && (
         <p className="mt-2 text-sm text-[var(--dim)]">
           You last finished setup on{" "}
-          {new Date(saved.data.setup.completedAt).toLocaleDateString(
-            "en-CA",
-            { month: "short", day: "numeric", year: "numeric" },
-          )}
-          . Running it again only saves your answers and adds anything
+          {fmtDateDMY(saved.data.setup.completedAt)}. Running it again
+          only saves your answers and adds anything
           new — it never removes or resets what you have.
         </p>
       )}
 
-      {!isReview && (
+      {current.kind === "packs" && (
+        <div className="mt-4">
+          <StarterPacks store={answers.stores[0]} />
+        </div>
+      )}
+
+      {current.kind === "saleArea" && (
+        <div className="mt-4 flex flex-col gap-3">
+          <label className="flex flex-col gap-1">
+            <span className="text-sm font-semibold">Home address</span>
+            <input
+              {...FIELDS.completeHouseholdSetup.saleSearchArea.homeAddress}
+              type="text"
+              aria-label="Home address for sale searches"
+              placeholder="e.g. 123 Main St, Newmarket, ON"
+              value={saleAddress}
+              onChange={(e) => {
+                setSaleAddress(e.target.value);
+                setSaleReady(true);
+              }}
+              className="w-full rounded-xl border px-3 py-2 text-base"
+              style={{
+                borderColor: "var(--border)",
+                backgroundColor: "var(--surface)",
+              }}
+              autoComplete="street-address"
+            />
+          </label>
+          <label className="flex flex-col gap-1">
+            <span className="text-sm font-semibold">Search radius</span>
+            <select
+              aria-label="Sale search radius"
+              value={saleRadius}
+              onChange={(e) => {
+                setSaleRadius(e.target.value);
+                setSaleReady(true);
+              }}
+              className="w-full rounded-xl border px-3 py-2 text-base"
+              style={{
+                borderColor: "var(--border)",
+                backgroundColor: "var(--surface)",
+              }}
+            >
+              <option value="">Not set (15 km)</option>
+              {SALE_RADIUS_OPTIONS.map((km) => (
+                <option key={km} value={String(km)}>
+                  {km} km
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+      )}
+
+      {!isReview && current.kind !== "packs" && current.kind !== "saleArea" && (
         <div className="mt-4">
           {current.kind === "multi" && (
             <p
@@ -492,6 +617,7 @@ export function HouseholdSetup({ onClose }: { onClose: () => void }) {
             <div className="mt-3">
               <div className="flex flex-wrap gap-2">
                 <input
+                  {...FIELDS.completeHouseholdSetup.answers.householdSize}
                   value={otherDraft}
                   onChange={(e) => setOtherDraft(e.target.value)}
                   onKeyDown={(e) => {
@@ -533,10 +659,14 @@ export function HouseholdSetup({ onClose }: { onClose: () => void }) {
                   Cancel
                 </button>
               </div>
-              <p className="mt-2 text-sm text-[var(--dim)]">
-                Your own option counts exactly like a preset — it takes
-                the highlight and ✓, and shows in “Your setup so far”
-                and on the Review screen.
+              <p className="mt-2">
+                <InfoButton ariaLabel="About your own options">
+                  <InfoText>
+                    Your own option counts exactly like a preset
+                    — it takes the highlight and ✓, and shows in
+                    “Your setup so far” and on the Review screen.
+                  </InfoText>
+                </InfoButton>
               </p>
               {otherError && (
                 <p
@@ -553,6 +683,20 @@ export function HouseholdSetup({ onClose }: { onClose: () => void }) {
 
       {isReview && (
         <div className="mt-4 flex flex-col gap-2">
+          <div
+            className="rounded-xl border px-3 py-2"
+            style={{
+              borderColor: "var(--border)",
+              backgroundColor: "var(--surface)",
+            }}
+          >
+            <p className="text-xs font-bold tracking-wide text-[var(--dim)]">
+              Sale search area
+            </p>
+            <p className="text-base font-semibold">
+              {saleAreaText(saleAddress, saleRadius) || "—"}
+            </p>
+          </div>
           {PREVIEW_ROWS.map((row) => (
             <div
               key={row.key}
@@ -570,11 +714,17 @@ export function HouseholdSetup({ onClose }: { onClose: () => void }) {
               </p>
             </div>
           ))}
-          <p className="text-sm text-[var(--dim)]">
-            Finishing saves these answers as your household setup.
-            Starter items and meals are added only when they
-            aren&rsquo;t already tracked — nothing is removed,
-            overwritten, or reset.
+          <p>
+            <InfoButton ariaLabel="About finishing setup">
+              <InfoText>
+                Finishing saves these answers as your household
+                setup. Meals you picked are added to your Meal
+                List only when they aren&rsquo;t already there —
+                nothing is removed, overwritten, or reset. Any
+                starter packs you added are already on your HIT
+                List.
+              </InfoText>
+            </InfoButton>
           </p>
           {finish.isError && (
             <p
@@ -587,9 +737,17 @@ export function HouseholdSetup({ onClose }: { onClose: () => void }) {
         </div>
       )}
 
-      {/* The preview box sits UNDER the questions on every step but
-          Review — the Review summary takes its place there. */}
-      {!isReview && <SetupPreview answers={answers} />}
+      {/* The preview box sits UNDER the questions on every question
+          step but Review — the Review summary takes its place
+          there. The starter-packs step carries no answers, so it
+          shows no preview box. */}
+      {!isReview && current.kind !== "packs" && (
+        <SetupPreview
+          answers={answers}
+          saleAddress={saleAddress}
+          saleRadius={saleRadius}
+        />
+      )}
 
       {/* In-flow step navigation — directly under the step. */}
       <div className="mt-6 flex flex-wrap items-center gap-2">
