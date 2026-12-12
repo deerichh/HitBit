@@ -34,8 +34,8 @@ UndoLastActionItem,
 } from "./SettingsDrawer";
 import { HitParSettingsItem } from "./HitParSettings";
 import {
-  SaleSearchSettingsItem,
-  SalesRefreshItem,
+SaleSearchSettingsItem,
+SalesRefreshItem,
 } from "./SaleSearchSettings";
 import { themeStamp, useThemeMode } from "./themeMode";
 import { useOutboxEngine } from "./offlineOutbox";
@@ -1232,7 +1232,7 @@ function LaunchChooser({
                   >
                     <div
                       className="px-4 pb-4"
-                      style={{ backgroundColor: "var(--bg)" }}
+                      style={{ backgroundColor: "#0a0e0c" }}
                     >
                       {bitPreview}
                     </div>
@@ -1285,6 +1285,59 @@ export function App() {
     queryKey: ["account-settings"],
     queryFn: () => api.getAccountSettings({}),
   });
+  // First-run setup gate (Derek, 2026-12-11): the HIT
+  // questionnaire is PART of the app and stays dormant — it
+  // presents itself only when the household side is entered and
+  // setup has never been completed on this install: on the
+  // inaugural entry, or on the first HIT entry after the user
+  // started on the BIT side and later opens this one. (Mark's
+  // fresh install never saw it: it used to exist only as a
+  // Settings entry that nothing ever opened.) Once presented,
+  // finishing it — or tapping its "Set up later" — closes the
+  // gate for the rest of the launch; a later launch presents it
+  // again only while setup is still unfinished, and a completed
+  // setup never triggers it. It stays re-runnable any time from
+  // HIT Settings → Household Setup. The BIT side's counterpart
+  // is its setup wizard, which already presents itself on entry
+  // whenever no business exists yet — so each side's
+  // questionnaire fires on that side's own first entry, in
+  // whichever order the doors are first opened. The query starts
+  // here, on the chooser, so the answer is in hand by the time a
+  // door is picked; the shared ["household-setup"] key is the
+  // same one the questionnaire itself reads and invalidates.
+  const householdSetupGate = useQuery({
+    queryKey: ["household-setup"],
+    queryFn: () => api.getHouseholdSetup({}),
+  });
+  const [hitSetupGateClosed, setHitSetupGateClosed] =
+    useState(false);
+  // The gate latches open once presented: finishing the
+  // questionnaire saves the setup, which flips hitSetupNeeded
+  // off — without the latch the gate would vanish the instant
+  // the save lands and the user would never see the
+  // questionnaire's own "Setup saved" screen. Only its close
+  // (the finish screen's Back, or "Set up later") lets the HIT
+  // side take over.
+  const [hitSetupGateHeld, setHitSetupGateHeld] = useState(false);
+  const hitSetupNeeded =
+    householdSetupGate.data != null &&
+    (householdSetupGate.data.setup == null ||
+      householdSetupGate.data.setup.completedAt == null);
+  const showHitSetupGate =
+    side === "hit" &&
+    !hitSetupGateClosed &&
+    (hitSetupNeeded || hitSetupGateHeld);
+  useEffect(() => {
+    if (showHitSetupGate) setHitSetupGateHeld(true);
+  }, [showHitSetupGate]);
+  // While the gate's answer is still loading, the HIT side waits
+  // rather than flashing its tabs and then swapping in the
+  // questionnaire; a failed read never gates (the side opens as
+  // usual and setup stays one tap away in Settings).
+  const hitSetupGateLoading =
+    side === "hit" &&
+    householdSetupGate.data == null &&
+    !householdSetupGate.isError;
   const savedTimeZone = accountSettings.data?.timeZone;
   useEffect(() => {
     if (savedTimeZone) setAppTimeZone(savedTimeZone);
@@ -1298,6 +1351,15 @@ export function App() {
           : undefined;
     if (stamp) document.documentElement.dataset.theme = stamp;
     else delete document.documentElement.dataset.theme;
+    // The open side is stamped too (Derek, 2026-12-07): the
+    // shell root (.hatch-space-root) paints its bottom
+    // safe-area strip and the overscroll backdrop from the
+    // :root tokens — the Day beige — because BIT's dark tokens
+    // only exist inside .bit-scope. theme.css keys off this
+    // stamp to hold the whole page backdrop at the BIT ground
+    // colour while BIT is open, so scrolling to the end of a
+    // BIT page never shows beige.
+    document.documentElement.dataset.side = side;
   }, [side, hitMode, bitMode]);
   // Walk-in fill overlay (Beta 0.43; synchronized in
   // Beta 0.44): when the door has finished opening the
@@ -1355,8 +1417,10 @@ export function App() {
   // replaced, so the user stays on the tab they were on. Which
   // page fills the panel, or null for the entry list:
   // "account" (Accessibility / Appearance), "setup" (Household
-  // Setup — the Alpha 0.90 questionnaire; it never opens on its
-  // own, the household is already set up), "backups" (Backups &
+  // Setup — the Alpha 0.90 questionnaire; from here it can be
+  // re-run any time, and on an install where setup was never
+  // completed it also presents itself on HIT entry — the
+  // first-run gate above), "backups" (Backups &
   // safeguards, Beta 0.29 — the same page opens from the BIT
   // side's drawer; a backup covers both sides together),
   // "activity" (the Activity log, moved out of the HIT List tab;
@@ -1451,7 +1515,12 @@ export function App() {
             // it cannot scroll, bounce or rubber-band at all;
             // the document lock in LaunchChooser backs this up.
             "fixed inset-0 overflow-hidden overscroll-none bg-[var(--bg)]"
-          : "min-h-screen bg-[var(--bg)]"
+          : // Page bottom lock (Derek, 2026-12-07):
+            // .page-bottom-lock stretches the page to the
+            // screen's bottom edge (100dvh + the shell root's
+            // bottom safe-area padding), so no strip past the
+            // page end can show the :root beige.
+            "page-bottom-lock min-h-screen bg-[var(--bg)]"
       }
       style={
         side === "hit"
@@ -1508,7 +1577,51 @@ export function App() {
           </div>
         )}
 
-        {side === "hit" && (
+        {side === "hit" && hitSetupGateLoading && (
+          <p className="py-12 text-center text-sm text-[var(--dim)]">
+            Loading…
+          </p>
+        )}
+
+        {side === "hit" && showHitSetupGate && (
+          <div
+            className="side-enter hit-rubel -mx-4 px-4"
+            data-theme={themeStamp(hitMode)}
+            style={{ backgroundColor: "var(--bg)", color: "var(--text)" }}
+          >
+            {/* First-run gate view (Derek, 2026-12-11): the
+                side's title strip, then the questionnaire itself
+                in place of the tabs — finishing it (or "Set up
+                later") closes the gate and the HIT side below
+                takes over, with anything setup seeded already on
+                the list. */}
+            <div className="flex items-center gap-2 pt-2">
+              <div className="flex min-w-0 flex-1 flex-col">
+                <span
+                  className="whitespace-nowrap font-extrabold"
+                  style={{
+                    color: "var(--accent)",
+                    fontSize: "clamp(15px, 4.4vw, 24px)",
+                    lineHeight: 1.15,
+                  }}
+                >
+                  Household Inventory Tracker
+                </span>
+                <span
+                  className="text-[13px] font-bold leading-tight"
+                  style={{ color: "var(--dim)" }}
+                >
+                  Household Setup
+                </span>
+              </div>
+            </div>
+            <HouseholdSetup
+              onClose={() => setHitSetupGateClosed(true)}
+            />
+          </div>
+        )}
+
+        {side === "hit" && !hitSetupGateLoading && !showHitSetupGate && (
           <div
             className="side-enter hit-rubel -mx-4 px-4"
             data-theme={themeStamp(hitMode)}

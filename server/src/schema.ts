@@ -398,6 +398,20 @@ export const accountSettings = sqliteTable("account_settings", {
   // ingredient list.
   foodRestriction: text("food_restriction").notNull().default("none"),
   allergies: text("allergies").notNull().default(""),
+  // Employee-side identity (Derek, 2026-12-11): when THIS copy
+  // of the app is acting as a connected employee, these name
+  // the bit_employees row and business the copy is linked as,
+  // so the bare-bones employee side (Scheduling / Inventory
+  // Checks / My Profile) opens on the right person. Set by the
+  // join actions (invite code connects at once; a location
+  // join code sets them with the row still "join_requested"
+  // until the business approves). bit_person_token is this
+  // person's stable token, stamped on every employee row they
+  // connect with, so their rows at sister locations read as
+  // one person's connections. All null on a Primary copy.
+  bitEmployeeId: integer("bit_employee_id"),
+  bitBusinessId: integer("bit_business_id"),
+  bitPersonToken: text("bit_person_token"),
   // Recipe Swipe settings (Derek, 2026-11-27): the HIT Settings
   // "Recipe Swipe" page's adjustments for the Meal Planner's
   // Suggest-a-meal swipe flow. swipe_include_saved: 1 lets
@@ -1289,7 +1303,7 @@ export const recipeNeedPrices = sqliteTable(
 //                        alerts). Finishing a round writes the
 //                        counted values back into bit_items.on_hand.
 //   bit_waste_log      — the waste history (Alpha 0.75):
-//                        Restaurant-profile businesses log spoiled,
+//                        Waste-log-profile businesses log spoiled,
 //                        expired, broken or otherwise wasted stock;
 //                        each entry deducts from the item's on-hand.
 //                        Business-type needs profiles (Alpha 0.75)
@@ -1408,6 +1422,16 @@ export const bitBusiness = sqliteTable("bit_business", {
   // 50") or a custom entry typed through Other. Null for businesses
   // set up before the step existed.
   teamSize: text("team_size"),
+  // Quick-intake sample (Derek, 2026-12-07): when a business was
+  // created by createBitSampleBusiness (the short prospect intake
+  // on the Business page), the intake answers that don't live
+  // anywhere else — the order model ("pars" | "count_needed"),
+  // how often they count and order, the rough staff count and
+  // roles, and when the sample was made — are kept here as one
+  // JSON object, and getBitState returns it as the business's
+  // sampleIntake so the sample is always labelled as one. Null
+  // for every business that didn't come from the intake.
+  sampleIntakeJson: text("sample_intake_json"),
   // Shift rotation (Derek, 2026-11-19): the business's platoon
   // rotation as entered in the setup questionnaire's rotation
   // step and edited in the business's Settings Specifics — a
@@ -1430,6 +1454,17 @@ export const bitBusiness = sqliteTable("bit_business", {
   sogMimeType: text("sog_mime_type"),
   sogBlobKey: text("sog_blob_key"),
   sogUploadedAt: integer("sog_uploaded_at", { mode: "timestamp_ms" }),
+  // Staff connection codes (Derek, 2026-12-11): join_code is
+  // this location's join code — an employee enters it on their
+  // own copy to ASK to join this location (the business
+  // approves each request before the person sees anything).
+  // link_code is this location's sister-location link code —
+  // another business's manager enters it to ask for a link,
+  // approved here before anything is shared. Both are generated
+  // the first time the Connections view asks for them and stay
+  // stable afterwards; null until then.
+  joinCode: text("join_code"),
+  linkCode: text("link_code"),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -1649,7 +1684,7 @@ export const bitItems = sqliteTable(
 );
 
 // Waste log (Alpha 0.75): one row per waste entry recorded from
-// the Inventory tab — Restaurant-profile businesses only (their
+// the Inventory tab — waste-log-profile businesses only (their
 // needs profile is the only one with a waste log). Logging an
 // entry deducts the quantity from the item's on-hand count; the
 // item's name and unit are snapshotted so the history stays
@@ -1662,7 +1697,21 @@ export const bitWasteLog = sqliteTable("bit_waste_log", {
   unit: text("unit").notNull().default("units"),
   quantity: integer("quantity").notNull(),
   reason: text("reason", {
-    enum: ["Spoilage", "Expired", "Breakage", "Other"],
+    enum: [
+      "Spoilage",
+      "Expired",
+      "Breakage",
+      "Other",
+      // Ice-cream waste reasons (Derek, 2026-12-09): the reasons a
+      // make-in-house ice cream shop actually throws tubs away for —
+      // offered by the waste log on Ice Cream Shop businesses, on
+      // top of the generic four above.
+      "Overproduction",
+      "Past its best",
+      "Melted",
+      "Dropped/damaged",
+      "Freezer failure",
+    ],
   })
     .notNull()
     .default("Spoilage"),
@@ -1676,6 +1725,48 @@ export const bitWasteLog = sqliteTable("bit_waste_log", {
   undone: integer("undone").notNull().default(0),
   // Attribution (audit #5, Primary vs Connected): the role that
   // logged this waste entry; null reads as "primary".
+  actor: text("actor", { enum: ["primary", "connected"] }),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// Production & batch log (Derek, 2026-12-08): one row per batch
+// a make-in-house business records from the Inventory tab —
+// Ice Cream Shop and Bakery needs profiles (their goods are made,
+// not just bought). Logging a batch ADDS its yield to the item's
+// on-hand count (the mirror of the waste log's deduction); the
+// item's name and unit are snapshotted so the history stays
+// readable even if the item is later renamed or removed.
+// madeOn is the day the batch was made ("YYYY-MM-DD", chosen by
+// the user — a batch can be logged after the fact); batchSize,
+// ingredients and notes are the maker's own free-text record of
+// the batch ("12 L", "cream, sugar, cocoa…"). batchCost is what
+// the batch cost to make (dollars, optional — Derek, 2026-12-08);
+// divided by the yield it feeds the Analytics cost-per-unit
+// chart. stockAdded is the amount actually added to on-hand at
+// log time (the profile's count rounding can change it) so undo
+// removes exactly that.
+export const bitProductionLog = sqliteTable("bit_production_log", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  businessId: integer("business_id").notNull().default(1),
+  itemId: integer("item_id"),
+  itemName: text("item_name").notNull(),
+  unit: text("unit").notNull().default("units"),
+  yieldQty: real("yield_qty").notNull(),
+  batchSize: text("batch_size"),
+  ingredients: text("ingredients"),
+  notes: text("notes"),
+  // What the batch cost to make, in dollars; null when the maker
+  // didn't record one. Optional so older entries and quick logs
+  // stay valid — the cost-per-unit chart only reads entries that
+  // carry a cost.
+  batchCost: real("batch_cost"),
+  madeOn: text("made_on").notNull(),
+  stockAdded: real("stock_added"),
+  undone: integer("undone").notNull().default(0),
+  // Attribution (audit #5, Primary vs Connected): the role that
+  // logged this batch; null reads as "primary".
   actor: text("actor", { enum: ["primary", "connected"] }),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
@@ -2061,6 +2152,101 @@ export const bitAnalyticsSummary = sqliteTable(
   ],
 );
 
+// ---- BIT Suppliers (Derek, 2026-12-07) ---------------------------
+// The Suppliers tab's own records, per business. Items already
+// carry a free-text supplier name; these tables let the user
+// keep a proper book on each supplier: a profile (contact,
+// lead time, notes), the orders placed with them (order date,
+// expected and actual delivery dates, status, total), a dated
+// price log per item (so price fluctuations read as a history,
+// never a single overwritten number), and sale scans — dated
+// sale / offer observations recorded against a supplier (sale
+// price vs regular price, validity window). Orders, prices and
+// scans snapshot the supplier's name so the history stays
+// readable even if the profile is later renamed or removed.
+export const bitSuppliers = sqliteTable(
+  "bit_suppliers",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    businessId: integer("business_id").notNull().default(1),
+    name: text("name").notNull(),
+    contactName: text("contact_name"),
+    email: text("email"),
+    phone: text("phone"),
+    website: text("website"),
+    notes: text("notes"),
+    leadTimeDays: integer("lead_time_days"),
+    createdAt: integer("created_at", { mode: "timestamp_ms" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+  (t) => [
+    uniqueIndex("bit_suppliers_business_name_unique").on(
+      t.businessId,
+      t.name,
+    ),
+  ],
+);
+
+export const bitSupplierOrders = sqliteTable("bit_supplier_orders", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  businessId: integer("business_id").notNull().default(1),
+  supplierId: integer("supplier_id"),
+  supplierName: text("supplier_name").notNull(),
+  // Calendar dates as "YYYY-MM-DD" keys, like item expiries.
+  orderDate: text("order_date").notNull(),
+  expectedDate: text("expected_date"),
+  deliveredDate: text("delivered_date"),
+  status: text("status", {
+    enum: ["ordered", "in_transit", "delivered", "cancelled"],
+  })
+    .notNull()
+    .default("ordered"),
+  total: real("total"),
+  notes: text("notes"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+export const bitSupplierPrices = sqliteTable("bit_supplier_prices", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  businessId: integer("business_id").notNull().default(1),
+  supplierId: integer("supplier_id"),
+  supplierName: text("supplier_name").notNull(),
+  itemName: text("item_name").notNull(),
+  price: real("price").notNull(),
+  unit: text("unit").notNull().default("units"),
+  recordedDate: text("recorded_date").notNull(),
+  note: text("note"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+export const bitSupplierSaleScans = sqliteTable(
+  "bit_supplier_sale_scans",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    businessId: integer("business_id").notNull().default(1),
+    supplierId: integer("supplier_id"),
+    supplierName: text("supplier_name").notNull(),
+    itemName: text("item_name"),
+    title: text("title").notNull(),
+    salePrice: real("sale_price"),
+    regularPrice: real("regular_price"),
+    validFrom: text("valid_from"),
+    validTo: text("valid_to"),
+    note: text("note"),
+    createdAt: integer("created_at", { mode: "timestamp_ms" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+);
+
 // Check-off state for recipe-needs rows on the Shopping List,
 // keyed "<mealId>::<ingredientKey>". Same flag pattern as
 // checked_items (the row is kept and flipped, never deleted on
@@ -2251,6 +2437,325 @@ export const clientOps = sqliteTable("client_ops", {
   opId: text("op_id").primaryKey(),
   action: text("action").notNull(),
   responseJson: text("response_json").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// ---- BIT Staff & Scheduling (generic template, Derek, 2026-12-07) ----
+// A generic staffing template for every BIT business — no
+// business-specific roles, areas or rules are baked in: roles and
+// shift areas are free text the business itself uses. Employees
+// carry contact details, an emergency contact, status, hire date,
+// an optional hourly wage (used only for the week's labour-cost
+// estimate), and a weekly availability pattern stored as JSON:
+// { mon: { available, start, end }, … } keyed by weekday
+// ("mon".."sun"); start/end are "HH:MM" or null (no set hours).
+// Certifications and time off are their own rows so expiry /
+// absence warnings can be computed per employee. Shifts are one
+// row per placed shift: a date, start/end "HH:MM" times, a role,
+// an optional area, and the assigned employee — employee_id null
+// means the shift is still open (unfilled). The employee's name
+// is snapshotted on shifts, time off and certifications so the
+// history stays readable if a profile is later renamed/removed.
+// Alpha 0.25 additions (Derek, 2026-12-07): optional per-employee
+// HR caps (max weekly hours / shifts / consecutive days) the
+// schedule's Auto-populate respects alongside availability and
+// time off (vacation days), and a sick call-in safety net on
+// shifts — a called-in flag plus a designated backup per shift.
+export const bitEmployees = sqliteTable("bit_employees", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  businessId: integer("business_id").notNull().default(1),
+  name: text("name").notNull(),
+  // JSON array of role names (free text, e.g. "Counter", "Kitchen").
+  rolesJson: text("roles_json").notNull().default("[]"),
+  phone: text("phone"),
+  email: text("email"),
+  emergencyContactName: text("emergency_contact_name"),
+  emergencyContactPhone: text("emergency_contact_phone"),
+  status: text("status", { enum: ["active", "seasonal", "inactive"] })
+    .notNull()
+    .default("active"),
+  hireDate: text("hire_date"),
+  // Optional dollars-per-hour; only feeds the labour estimate.
+  hourlyWage: real("hourly_wage"),
+  // Optional employer HR caps (Derek, 2026-12-07): the most hours
+  // and shifts this person may be scheduled in one week, and the
+  // most days in a row they may work. Null = no cap set. The
+  // schedule's Auto-populate never assigns past a cap, and the
+  // week view flags anyone scheduled over one.
+  maxWeeklyHours: real("max_weekly_hours"),
+  maxShiftsPerWeek: integer("max_shifts_per_week"),
+  maxConsecutiveDays: integer("max_consecutive_days"),
+  notes: text("notes"),
+  // JSON weekly availability pattern (see header comment).
+  availabilityJson: text("availability_json").notNull().default("{}"),
+  // Employee-side connection (Derek, 2026-12-11 — the approved
+  // scheduling sample built into BIT): how this profile is
+  // linked to a person's own copy of the app. "none" — a plain
+  // profile the business keeps; "invited" — the business sent an
+  // invite and invite_code is waiting to be entered on the
+  // person's copy; "join_requested" — the person asked to join
+  // with the location's join code and the business hasn't
+  // approved yet; "connected" — the person is linked and uses
+  // the bare-bones employee side (Scheduling / Inventory Checks
+  // / My Profile). person_token ties together the rows that are
+  // the SAME person at more than one business (set from the
+  // person's copy when they connect; null for profiles a
+  // business created on its own).
+  connectionStatus: text("connection_status", {
+    enum: ["none", "invited", "join_requested", "connected"],
+  })
+    .notNull()
+    .default("none"),
+  inviteCode: text("invite_code"),
+  personToken: text("person_token"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+export const bitEmployeeCertifications = sqliteTable(
+  "bit_employee_certifications",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    businessId: integer("business_id").notNull().default(1),
+    employeeId: integer("employee_id").notNull(),
+    employeeName: text("employee_name").notNull(),
+    name: text("name").notNull(),
+    issuedDate: text("issued_date"),
+    expiryDate: text("expiry_date"),
+    notes: text("notes"),
+    createdAt: integer("created_at", { mode: "timestamp_ms" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+);
+
+export const bitEmployeeTimeOff = sqliteTable("bit_employee_time_off", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  businessId: integer("business_id").notNull().default(1),
+  employeeId: integer("employee_id").notNull(),
+  employeeName: text("employee_name").notNull(),
+  startDate: text("start_date").notNull(),
+  endDate: text("end_date").notNull(),
+  reason: text("reason"),
+  notes: text("notes"),
+  // Request state (Derek, 2026-12-11): entries the business
+  // records itself are "approved" (in force) — including every
+  // row from before this column existed. An employee's own
+  // request from their side starts "requested" and only takes
+  // effect when the business approves it; "declined" requests
+  // stay on the record so both sides can see the answer.
+  status: text("status", { enum: ["requested", "approved", "declined"] })
+    .notNull()
+    .default("approved"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+export const bitShifts = sqliteTable("bit_shifts", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  businessId: integer("business_id").notNull().default(1),
+  // Null = an open shift nobody is assigned to yet.
+  employeeId: integer("employee_id"),
+  employeeName: text("employee_name"),
+  date: text("date").notNull(),
+  startTime: text("start_time").notNull(),
+  endTime: text("end_time").notNull(),
+  role: text("role").notNull().default(""),
+  area: text("area"),
+  notes: text("notes"),
+  // Sick call-in safety net (Derek, 2026-12-07): calledIn = 1
+  // when the assigned employee has called in for this shift — the
+  // assignment is cleared (employee_id null) and the shift stays
+  // on the schedule flagged as needing cover, with the call-in
+  // note. backupEmployeeId/Name name the designated backup the
+  // Auto-populate picked for this shift (someone available, not
+  // on time off, not already working then, under their HR caps),
+  // so a call-in has a first person to ask.
+  calledIn: integer("called_in").notNull().default(0),
+  calledInNote: text("called_in_note"),
+  backupEmployeeId: integer("backup_employee_id"),
+  backupEmployeeName: text("backup_employee_name"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// ---- Employee connections, availability book & sister
+// locations (Derek, 2026-12-11 — the approved scheduling
+// sample, built into BIT on its existing staff model) --------
+// bit_employee_availability_weeks — the dated availability
+// book: one row per employee per week the employee has
+// actually set, keyed by the week's Monday (YYYY-MM-DD).
+// days_json is an array of 7 day objects (Monday first), each
+// { am, mid, eve } booleans — the parts of the day the person
+// can work. The book runs 8 weeks out (about 2 months); a week
+// with NO row is "not set yet", which the manager side shows
+// as exactly that — never as time off. This sits alongside the
+// older repeating weekly pattern on bit_employees (which the
+// schedule's Auto-populate still reads); the book is what the
+// employee edits on their own side.
+export const bitEmployeeAvailabilityWeeks = sqliteTable(
+  "bit_employee_availability_weeks",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    businessId: integer("business_id").notNull().default(1),
+    employeeId: integer("employee_id").notNull(),
+    weekStart: text("week_start").notNull(),
+    daysJson: text("days_json").notNull().default("[]"),
+    createdAt: integer("created_at", { mode: "timestamp_ms" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+);
+
+// bit_location_links — a sister-location link between two
+// businesses in this app: from_business_id asked (by entering
+// to_business_id's link code), to_business_id approves.
+// status "requested" until approved, then "linked"; declining
+// deletes the row, so a stored row is always a live request or
+// a live link. Linked locations see each other's coverage
+// requests (below) — nothing else is shared.
+export const bitLocationLinks = sqliteTable("bit_location_links", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  fromBusinessId: integer("from_business_id").notNull(),
+  toBusinessId: integer("to_business_id").notNull(),
+  status: text("status", { enum: ["requested", "linked"] })
+    .notNull()
+    .default("requested"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// bit_coverage_requests — one location (from_business_id)
+// asking a linked sister location (to_business_id) to cover a
+// shift. The asked location's manager offers one of their own
+// employees (offered_*), and that employee answers from their
+// own side: status flows open → offered → covered / declined
+// (a declined offer returns the request to the asking location
+// as declined; the asked location can offer someone else only
+// by the asking location re-asking — kept simple, as sampled).
+export const bitCoverageRequests = sqliteTable("bit_coverage_requests", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  fromBusinessId: integer("from_business_id").notNull(),
+  toBusinessId: integer("to_business_id").notNull(),
+  date: text("date").notNull(),
+  startTime: text("start_time").notNull(),
+  endTime: text("end_time").notNull(),
+  role: text("role").notNull().default(""),
+  status: text("status", {
+    enum: ["open", "offered", "covered", "declined"],
+  })
+    .notNull()
+    .default("open"),
+  offeredEmployeeId: integer("offered_employee_id"),
+  offeredEmployeeName: text("offered_employee_name"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// ---- Diagnostics & data health (producer tracker) ----------------
+// bit_diagnostic_events — the in-app activity & error log for the
+// producer view: one row per significant BIT event the server
+// records (counts finished, batches logged / undone, waste logged /
+// undone, manual count changes, health-check runs, bundle exports,
+// failed operations the actions catch). business_id is the business
+// the event belongs to (null for app-wide events). level is
+// "info" | "warn" | "error"; kind is a short machine key
+// (e.g. "round_finished", "production_logged", "health_run",
+// "export", "error"); message is the human line shown in the log;
+// detail_json is an optional JSON object with the event's figures.
+// Rows are never edited — clearing the log deletes them outright
+// (clearBitDiagnosticLog, producer only).
+export const bitDiagnosticEvents = sqliteTable("bit_diagnostic_events", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  businessId: integer("business_id"),
+  level: text("level", { enum: ["info", "warn", "error"] })
+    .notNull()
+    .default("info"),
+  kind: text("kind").notNull(),
+  message: text("message").notNull(),
+  detailJson: text("detail_json"),
+  actor: text("actor", { enum: ["primary", "connected"] }),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// bit_health_runs — one row per data-health sweep run from the
+// Diagnostics view: when it ran, for which business, how many
+// checks passed / warned / failed, and the full results as JSON
+// (array of { id, label, status, summary, issues: string[] }).
+// The Diagnostics view shows the newest run; the export bundle
+// carries it too.
+export const bitHealthRuns = sqliteTable("bit_health_runs", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  businessId: integer("business_id").notNull(),
+  passCount: integer("pass_count").notNull().default(0),
+  warnCount: integer("warn_count").notNull().default(0),
+  failCount: integer("fail_count").notNull().default(0),
+  resultsJson: text("results_json").notNull().default("[]"),
+  actor: text("actor", { enum: ["primary", "connected"] }),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// ---- BIT Help chatbot (v1) ---------------------------------------
+// bit_help_conversations — one row per help-chat conversation: the
+// business it belongs to, the role that asked (Primary / Connected —
+// the bot serves BOTH; only the producer's review of these rows is
+// Primary-only), and whether the user marked it resolved. The
+// producer reads these in the Diagnostics "Help & support" section
+// and in the export bundle: what users ask, what the bot couldn't
+// answer (messages with no matched topic), and what stayed
+// unresolved IS the refinement list.
+// bit_help_messages — one row per message in a conversation, user
+// and bot alike. A bot message carries the topic it matched
+// (matched_topic_id) or null when it was the honest fallback; a user
+// message carries the topic the bot matched it to, so top-asked
+// topics and unresolved questions can be ranked straight from the
+// user rows.
+export const bitHelpConversations = sqliteTable("bit_help_conversations", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  businessId: integer("business_id").notNull(),
+  actor: text("actor", { enum: ["primary", "connected"] }),
+  resolved: integer("resolved").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+export const bitHelpMessages = sqliteTable("bit_help_messages", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  conversationId: integer("conversation_id").notNull(),
+  businessId: integer("business_id").notNull(),
+  role: text("role", { enum: ["user", "bot"] }).notNull(),
+  text: text("text").notNull(),
+  matchedTopicId: text("matched_topic_id"),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),

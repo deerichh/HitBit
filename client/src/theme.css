@@ -70,6 +70,7 @@
   --border: #d6c69e;
   --accent: #14532d;
   --accent-text: #ffffff;
+  --on-accent: #ffffff;
   --accent-soft: #dde9dc;
   --amber: #7a5200;
   --amber-soft: #f3e6c3;
@@ -162,6 +163,7 @@
     --border: #424c42;
     --accent: #8fd0a4;
     --accent-text: #0c2313;
+    --on-accent: #0c2313;
     --accent-soft: #1e3524;
     --amber: #e5bc55;
     --amber-soft: #3a3016;
@@ -221,6 +223,7 @@
    BIT side's root element carries .bit-scope. */
 .bit-scope {
   --accent: #1e4f8a;
+  --on-accent: #ffffff;
   --accent-soft: #dbe7f5;
 
   /* Shift colour coding (Inventory Checks): each platoon
@@ -279,6 +282,7 @@
 .bit-scope[data-theme="night"] {
     --accent: #93bde9;
     --accent-text: #0d2036;
+    --on-accent: #0d2036;
     --accent-soft: #1d3049;
 
     --shift-a-bg: hsl(8 32% 22%);
@@ -340,6 +344,7 @@
   --border: #252b27;
   --accent: #2ec4a6;
   --accent-text: #052e25;
+  --on-accent: #052e25;
   --accent-soft: rgba(46, 196, 166, 0.14);
   --amber: #f5b84f;
   --amber-soft: #2e2410;
@@ -391,6 +396,91 @@
   --cat-6-dot: hsl(190 38% 55%);
 }
 
+/* BIT page backdrop (Derek, 2026-12-07): the BIT ground above
+   (#0a0e0c) only paints inside .bit-scope, but the shell root
+   (.hatch-space-root, styled by the SDK) paints its bottom
+   safe-area strip — and the browser paints the overscroll
+   area past the end of the page — from the :root Day beige,
+   so scrolling to the bottom of a BIT page ended in beige.
+   While BIT is open (App stamps data-side="bit" on <html>),
+   the shell root, the document and the body all take the BIT
+   ground colour, so the dark background covers the full page
+   including the bottom and overscroll areas.
+
+   Bottom lock (Derek, 2026-12-07, second pass): the beige
+   STILL showed at the bottom of pages. The background-color
+   rules below lose to the SDK's own host-theme rules — its
+   `prefers-color-scheme: dark` and [data-hatch-color-scheme]
+   variants carry higher specificity and repaint the shell
+   root with `background: var(--bg, …)`. Every one of those
+   variants reads the SAME --bg token, so the durable fix is
+   to redefine --bg itself on <html> while a side is open:
+   the shell root, its bottom safe-area strip, and the
+   overscroll canvas then all resolve to the open side's
+   ground in every host colour scheme. The side scopes
+   (.hit-rubel / .bit-scope) redeclare --bg for their own
+   subtrees, so nothing inside a side changes. The explicit
+   background-color rules stay as a belt-and-braces paint for
+   the document canvas. */
+html[data-side="bit"] {
+  --bg: #0a0e0c;
+}
+html[data-side="bit"],
+html[data-side="bit"] body {
+  background-color: #0a0e0c;
+}
+html[data-side="bit"] .hatch-space-root[data-hatch-space-root] {
+  background-color: #0a0e0c;
+}
+
+/* HIT page backdrop (Derek, 2026-12-07): the same leak on the
+   household side — HIT's ground lives inside .hit-rubel
+   (#f3f3f0 Day, #101215 Night), but the shell root's bottom
+   safe-area strip and the overscroll area past the end of a
+   HIT page still painted from the :root Day tokens, so the
+   beige showed at the end of every HIT tab too. While HIT is
+   open (data-side="hit"), the shell root, the document and
+   the body all take the HIT ground for HIT's own Day/Night
+   choice (the Night choice is mirrored onto <html> as
+   data-theme="night"), so no tab or page on either side ever
+   ends in beige. */
+html[data-side="hit"] {
+  --bg: #f3f3f0;
+}
+html[data-side="hit"],
+html[data-side="hit"] body {
+  background-color: #f3f3f0;
+}
+html[data-side="hit"] .hatch-space-root[data-hatch-space-root] {
+  background-color: #f3f3f0;
+}
+html[data-side="hit"][data-theme="night"] {
+  --bg: #101215;
+}
+html[data-side="hit"][data-theme="night"],
+html[data-side="hit"][data-theme="night"] body {
+  background-color: #101215;
+}
+html[data-side="hit"][data-theme="night"]
+  .hatch-space-root[data-hatch-space-root] {
+  background-color: #101215;
+}
+
+/* Page bottom lock (Derek, 2026-12-07): the non-chooser app
+   root carries this class so the page always reaches the
+   bottom edge of the screen. The shell root's content box is
+   taller than the visible viewport by exactly its bottom
+   safe-area padding (--hatch-space-bottom-padding, defined
+   on .hatch-space-root and inherited here); min-height:
+   100vh alone left that strip painted by whatever was behind
+   the page. Filling 100dvh PLUS that padding locks the
+   page's own ground to the screen's bottom edge, and the
+   --bg redefinitions above make even the strip itself
+   resolve to the side's ground. */
+.page-bottom-lock {
+  min-height: calc(100dvh + var(--hatch-space-bottom-padding, 0px));
+}
+
 /* SM Rubel HIT skin (Derek, 2026-11-27 — implemented over
    the whole HIT side after he approved the preview in the
    hit-task-dashboard-previews artifact): the "Task Management
@@ -423,6 +513,7 @@
   --border: #e6e6df;
   --accent: #17191c;
   --accent-text: #ffffff;
+  --on-accent: #ffffff;
   --accent-soft: #f0f7d8;
   --amber: #7a5410;
   --amber-soft: #fef3c7;
@@ -485,6 +576,7 @@
     --border: #2c3037;
     --accent: #f2f3f0;
     --accent-text: #17191c;
+    --on-accent: #17191c;
     --accent-soft: #2a3316;
     --amber: #fcd34d;
     --amber-soft: #3a3016;
@@ -1704,4 +1796,12 @@
   .gear-icon, .gear-icon-spin {
     animation: none;
   }
+}
+
+/* BIT swipe tab row (BitApp.tsx): the row scrolls sideways to
+   reach every tab; its scrollbar stays hidden — the edge fades
+   and chevrons on the pill carry the swipe affordance instead.
+   (Firefox is covered by the inline scrollbarWidth style.) */
+.bit-tab-scroll::-webkit-scrollbar {
+  display: none;
 }

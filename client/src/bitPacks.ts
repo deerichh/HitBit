@@ -37,7 +37,7 @@ export const FALLBACK_COLORS = ["#538d66", "#a18449", "#5d7d9d", "#b0614f", "#87
 
 const PACKS = {
   "Ice Cream Shop": {
-    defaultName: "The Daily Scoop",
+    defaultName: "The Scoop Shop",
     zones: ["Scoop Station", "Front Counter", "Freezer Room", "Dry Storage"],
     zoneOptions: ["Scoop Station", "Front Counter", "Freezer Room", "Dry Storage", "Walk-in Fridge", "Back Room", "Patio Stand"],
     freezers: ["Dipping Cabinet", "Freezer Room"],
@@ -147,6 +147,52 @@ const PACKS = {
       ["Shredded mozzarella", "Dairy & Eggs", "Walk-in Fridge", 5, "kg", 6, 12, "Dairyland Direct", "DD-MZ-KG", []],
       ["Takeout containers, large", "Packaging & Takeout", "Front of House", 120, "containers", 150, 400, "PackRight", "PR-TC-LG", []],
       ["Sanitizer, food-contact", "Cleaning", "Kitchen", 1, "bottles", 3, 8, "CleanSource", "CS-SF-01", []]
+    ]
+  },
+  "Independent Restaurant": {
+    defaultName: "The Local Table",
+    zones: ["Kitchen", "Walk-in Fridge", "Dry Store", "Front of House"],
+    zoneOptions: ["Kitchen", "Walk-in Fridge", "Dry Store", "Front of House", "Freezer", "Dish Pit", "Bar", "Cellar"],
+    freezers: ["Freezer"],
+    colors: { "Proteins": "#538d66", "Produce": "#a18449", "Dairy & Eggs": "#b0614f", "Pantry & Dry Goods": "#5d7d9d", "Bar & Beverage": "#876da1", "Packaging & Takeout": "#478a81", "Cleaning": "#478a81" },
+    items: [
+      ["Chicken breast, fresh", "Proteins", "Walk-in Fridge", 5, "kg", 8, 20, "Restaurant Wholesale Co.", "RW-CB-KG", []],
+      ["Ground beef", "Proteins", "Walk-in Fridge", 6, "kg", 8, 20, "Restaurant Wholesale Co.", "RW-GB-KG", []],
+      ["Bacon", "Proteins", "Walk-in Fridge", 3, "kg", 4, 10, "Restaurant Wholesale Co.", "RW-BC-KG", []],
+      ["Fish fillets, fresh", "Proteins", "Walk-in Fridge", 0, "kg", 4, 10, "Harbour Seafood", "HS-FF-KG", []],
+      ["Pork shoulder", "Proteins", "Walk-in Fridge", 4, "kg", 5, 12, "Restaurant Wholesale Co.", "RW-PS-KG", []],
+      ["Roma tomatoes", "Produce", "Walk-in Fridge", 5, "kg", 6, 15, "Valley Produce", "VP-RT-KG", []],
+      ["Yellow onions", "Produce", "Dry Store", 12, "kg", 8, 25, "Valley Produce", "VP-YO-KG", []],
+      ["Russet potatoes", "Produce", "Dry Store", 15, "kg", 10, 30, "Valley Produce", "VP-RP-KG", []],
+      ["Romaine lettuce", "Produce", "Walk-in Fridge", 3, "cases", 3, 8, "Valley Produce", "VP-RL-CS", []],
+      ["Fresh lemons", "Produce", "Walk-in Fridge", 2, "kg", 3, 8, "Valley Produce", "VP-LE-KG", []],
+      ["Garlic", "Produce", "Dry Store", 1, "kg", 2, 5, "Valley Produce", "VP-GA-KG", []],
+      ["Eggs, large", "Dairy & Eggs", "Walk-in Fridge", 4, "flats of 30", 4, 10, "Dairyland Direct", "DD-EG-30", []],
+      ["Butter, unsalted", "Dairy & Eggs", "Walk-in Fridge", 8, "blocks", 8, 20, "Dairyland Direct", "DD-BU-454", []],
+      ["Whole milk 4 L", "Dairy & Eggs", "Walk-in Fridge", 3, "jugs", 4, 10, "Dairyland Direct", "DD-WM-4L", []],
+      ["Shredded mozzarella", "Dairy & Eggs", "Walk-in Fridge", 5, "kg", 6, 12, "Dairyland Direct", "DD-MZ-KG", []],
+      ["Whipping cream", "Dairy & Eggs", "Walk-in Fridge", 4, "1 L cartons", 6, 12, "Dairyland Direct", "DD-WC-1L", []],
+      ["All-purpose flour", "Pantry & Dry Goods", "Dry Store", 2, "10 kg bags", 3, 6, "Restaurant Wholesale Co.", "RW-FL-10", ["Contains gluten"]],
+      ["Long-grain rice", "Pantry & Dry Goods", "Dry Store", 2, "10 kg bags", 3, 6, "Restaurant Wholesale Co.", "RW-RC-10", ["Gluten-free"]],
+      ["Dry pasta", "Pantry & Dry Goods", "Dry Store", 6, "kg", 6, 14, "Restaurant Wholesale Co.", "RW-PA-KG", ["Contains gluten"]],
+      ["Olive oil", "Pantry & Dry Goods", "Kitchen", 3, "3 L jugs", 3, 8, "Restaurant Wholesale Co.", "RW-OO-3L", []],
+      ["Canned tomatoes", "Pantry & Dry Goods", "Dry Store", 10, "cans", 12, 30, "Restaurant Wholesale Co.", "RW-CT-CN", []],
+      ["Granulated sugar", "Pantry & Dry Goods", "Dry Store", 5, "2 kg bags", 4, 10, "Restaurant Wholesale Co.", "RW-SU-02", []],
+      ["Coffee beans", "Pantry & Dry Goods", "Dry Store", 3, "1 kg bags", 4, 10, "Bridgehead Wholesale", "BH-CB-100", []],
+      ["Cola, cans", "Bar & Beverage", "Front of House", 24, "cans", 24, 72, "Beverage Wholesale", "BW-CO-355", []],
+      ["Sparkling water", "Bar & Beverage", "Front of House", 18, "cans", 18, 48, "Beverage Wholesale", "BW-SW-355", []],
+      ["Orange juice 1.89 L", "Bar & Beverage", "Walk-in Fridge", 4, "bottles", 4, 10, "Dairyland Direct", "DD-OJ-189", []],
+      ["House red wine 750 mL", "Bar & Beverage", "Front of House", 6, "bottles", 8, 20, "Wine Merchant", "WM-HR-750", []],
+      ["Takeout containers, large", "Packaging & Takeout", "Front of House", 120, "containers", 150, 400, "PackRight", "PR-TC-LG", []],
+      ["Takeout containers, small", "Packaging & Takeout", "Front of House", 90, "containers", 120, 300, "PackRight", "PR-TC-SM", []],
+      ["Paper bags", "Packaging & Takeout", "Front of House", 140, "bags", 150, 400, "PackRight", "PR-PB-01", []],
+      ["Paper napkins", "Packaging & Takeout", "Front of House", 8, "packs", 6, 20, "PackRight", "PR-NP-05", []],
+      ["Dish soap, commercial", "Cleaning", "Kitchen", 2, "4 L jugs", 2, 6, "CleanSource", "CS-DS-4L", []],
+      ["Sanitizer, food-contact", "Cleaning", "Kitchen", 1, "bottles", 3, 8, "CleanSource", "CS-SF-01", []],
+      ["Degreaser spray", "Cleaning", "Kitchen", 1, "bottles", 2, 5, "CleanSource", "CS-DG-750", []],
+      ["Disposable gloves, food prep", "Cleaning", "Kitchen", 2, "boxes of 100", 3, 8, "CleanSource", "CS-GL-100", []],
+      ["Paper towel rolls", "Cleaning", "Dry Store", 10, "rolls", 10, 30, "CleanSource", "CS-PT-06", []],
+      ["Garbage bags, large", "Cleaning", "Dry Store", 1, "boxes of 100", 2, 5, "CleanSource", "CS-GB-100", []]
     ]
   },
   "Bar / Pub": {
@@ -276,6 +322,7 @@ export const FOOD_AND_BEVERAGE_TYPES: string[] = [
   "Ice Cream Shop",
   "Café / Coffee Shop",
   "Restaurant",
+  "Independent Restaurant",
   "Bar / Pub",
   "Bakery",
   "Food Truck",
@@ -304,6 +351,11 @@ export interface BitNeedsProfile {
   wasteLog: boolean;
   /** Inventory Checks accept counts in tenths (open bottles/kegs). */
   fractionalCounting: boolean;
+  /** A production & batch log in the Inventory tab (Derek,
+      2026-12-08): each batch made is recorded — date, batch size,
+      ingredients, yield — and the yield adds to stock. For
+      businesses that make what they sell. */
+  productionLog: boolean;
   /** The setup review's "Considered for this business type" note. */
   note: string;
 }
@@ -312,44 +364,58 @@ const NO_NEEDS: BitNeedsProfile = {
   expiryTracking: false,
   wasteLog: false,
   fractionalCounting: false,
+  productionLog: false,
   note: "No type-specific needs — standard inventory.",
 };
 
 export const BIT_NEEDS_PROFILES: Record<string, BitNeedsProfile> = {
   "Ice Cream Shop": {
     expiryTracking: true,
-    wasteLog: false,
+    wasteLog: true,
     fractionalCounting: false,
-    note: "Freezers must hold −18°C or colder, so freezer temperature checks are on. Dairy and toppings are perishable, so expiry tracking is on.",
+    productionLog: true,
+    note: "Freezers must hold −18°C or colder, so freezer temperature checks are on. Dairy and toppings are perishable, so expiry tracking is on. Everything is made in house, so a production & batch log is on — each batch is recorded in the Inventory tab and its yield lands on stock. A waste log is on for melted, spoiled or dropped tubs and batches — waste cost is real money in an ice cream shop, so it is tracked, not guessed.",
   },
   Restaurant: {
     expiryTracking: true,
     wasteLog: true,
     fractionalCounting: false,
+    productionLog: false,
     note: "Perishable inventory is tracked by expiry date — use oldest-expiring stock first. A waste log is on for spoilage and expired stock.",
+  },
+  "Independent Restaurant": {
+    expiryTracking: true,
+    wasteLog: true,
+    fractionalCounting: true,
+    productionLog: false,
+    note: "Perishable stock is tracked by expiry date — use oldest-expiring stock first. A waste log is on for spoilage and expired stock, the margin leak a small kitchen feels first. Open bottles and kegs are counted by fill level (tenths) during inventory checks.",
   },
   Bakery: {
     expiryTracking: true,
     wasteLog: false,
     fractionalCounting: false,
-    note: "Baked goods and ingredients keep only a few days, so expiry tracking is on — dates are flagged as they near.",
+    productionLog: true,
+    note: "Baked goods and ingredients keep only a few days, so expiry tracking is on — dates are flagged as they near. The day's bake is made in house, so a production & batch log is on — each batch is recorded in the Inventory tab and its yield lands on stock.",
   },
   "Café / Coffee Shop": {
     expiryTracking: true,
     wasteLog: false,
     fractionalCounting: false,
+    productionLog: false,
     note: "Milk, cream and pastries are short-dated, so expiry tracking is on for the perishables.",
   },
   "Bar / Pub": {
     expiryTracking: false,
     wasteLog: false,
     fractionalCounting: true,
+    productionLog: false,
     note: "Open bottles and kegs are counted by fill level (tenths) during inventory checks.",
   },
   "Food Truck": {
     expiryTracking: true,
     wasteLog: false,
     fractionalCounting: false,
+    productionLog: false,
     note: "Storage is tight and stock is perishable, so expiry tracking is on — check dates as you load each day.",
   },
   "Retail Store": { ...NO_NEEDS },
@@ -361,6 +427,328 @@ export const BIT_NEEDS_PROFILES: Record<string, BitNeedsProfile> = {
 export function bitNeedsProfile(type: string): BitNeedsProfile {
   return BIT_NEEDS_PROFILES[type] ?? NO_NEEDS;
 }
+
+// ---- Curated profile: Ed's Real Scoop (Derek, 2026-12-07) --------
+// A researched customization of the Ice Cream Shop template for
+// one real shop — Ed's Real Scoop, Etobicoke (Mimico), 2370 Lake
+// Shore Blvd W — put together from the shop's own site and local
+// listings (sources below, also shown in the app) so Derek can
+// show the owner a BIT setup modelled on their actual business:
+// every location makes its own small-batch menu in house from
+// 150+ recipes across four families (ice cream, gelato, sorbet,
+// frozen yogurt); the standard flavours below are the ones the
+// shop says are on at all locations all the time; waffle cones
+// are made in house; take-home pints and ice cream cakes are core
+// lines alongside scoops, sundaes, shakes and affogatos. Counts
+// and pars are starting points in the generic pack's style — the
+// shop's real numbers are for the owner to set after a first
+// count. Surfaced in Settings → Business → Business profiles,
+// where applying it creates the business through the same
+// completeBitSetup path the setup wizard uses.
+export interface BitCuratedProfile {
+  businessName: string;
+  businessType: string;
+  location: string;
+  about: string;
+  highlights: string[];
+  /** Working areas, shown on the profile card (display only —
+      categories remain the organizing concept, as everywhere). */
+  areas: string[];
+  /** Opening hours, when the profile carries them: one open
+      time for every day plus a close time per weekday key
+      (mon…sun, "HH:MM" 24-hour). The Staff & Scheduling
+      calendar highlights these hours on this business's days
+      and flags shifts that fall outside them. */
+  operatingHours?: {
+    open: string;
+    closeByDay: Record<string, string>;
+    summary: string;
+  };
+  categories: string[];
+  freezers: string[];
+  colors: Record<string, string>;
+  items: BitPack["items"];
+  sources: { label: string; url: string }[];
+}
+
+export const EDS_REAL_SCOOP_PROFILE: BitCuratedProfile = {
+  businessName: "Ed's Real Scoop",
+  businessType: "Ice Cream Shop",
+  location: "2370 Lake Shore Blvd W, Etobicoke (Mimico)",
+  about:
+    "Independent Toronto ice cream parlour — the Etobicoke shop sits in Mimico on Lake Shore Blvd W, one of four locations (two more in The Beaches, one on Roncesvalles). Each location makes its own small-batch menu in house from 150+ recipes, rotating specialty flavours around a standard list that is always on. Waffle cones are made in house, and take-home pints and ice cream cakes are core lines alongside scoops, sundaes, shakes and affogatos.",
+  highlights: [
+    "Signature scoop: Burnt Marshmallow — first on the standard list.",
+    "Standard flavours, on at every location all the time: Burnt Marshmallow, Tahitian Vanilla Bean, Chocolate, Strawberry, Cookies and Cream, French Mint, Tanzanian Dark Chocolate Gelato, Pistachio Gelato, Mango Sorbet and Lemon Sorbet.",
+    "Four families, all made in house: ice cream (rich cream base), gelato (milk-based), sorbet (dairy-free, water-based) and hard-scoop frozen yogurt.",
+    "Open daily from noon — until 9:30 p.m. Sunday to Thursday, 10 p.m. Friday and Saturday.",
+    "Walk-in counter at the Etobicoke shop — benches outside, no indoor seating.",
+  ],
+  operatingHours: {
+    open: "12:00",
+    closeByDay: {
+      sun: "21:30",
+      mon: "21:30",
+      tue: "21:30",
+      wed: "21:30",
+      thu: "21:30",
+      fri: "22:00",
+      sat: "22:00",
+    },
+    summary:
+      "Open daily from noon — until 9:30 p.m. Sunday to Thursday, 10 p.m. Friday and Saturday.",
+  },
+  areas: ["Dipping Cabinet", "Back Freezer", "Prep & Making Room", "Front Counter", "Dry Storage"],
+  categories: [
+    "Ice Cream — Made In-House",
+    "Gelato & Sorbet — Made In-House",
+    "Ingredients & Bases",
+    "Cones — Made In-House & Bought",
+    "Pints, Cakes & Take-Home",
+    "Drinks & Counter",
+    "Cups, Spoons & Cleaning",
+  ],
+  freezers: ["Dipping Cabinet", "Back Freezer"],
+  colors: {
+    "Ice Cream — Made In-House": "#538d66",
+    "Gelato & Sorbet — Made In-House": "#876da1",
+    "Ingredients & Bases": "#b0614f",
+    "Cones — Made In-House & Bought": "#a18449",
+    "Pints, Cakes & Take-Home": "#5d7d9d",
+    "Drinks & Counter": "#478a81",
+    "Cups, Spoons & Cleaning": "#538d66",
+  },
+  items: [
+    ["Burnt Marshmallow — 11 L tub", "Ice Cream — Made In-House", "Dipping Cabinet", 3, "11 L tubs", 2, 6, "Made in-house", "", ["Signature"]],
+    ["Tahitian Vanilla Bean — 11 L tub", "Ice Cream — Made In-House", "Dipping Cabinet", 3, "11 L tubs", 2, 6, "Made in-house", "", []],
+    ["Chocolate — 11 L tub", "Ice Cream — Made In-House", "Dipping Cabinet", 3, "11 L tubs", 2, 6, "Made in-house", "", []],
+    ["Strawberry — 11 L tub", "Ice Cream — Made In-House", "Dipping Cabinet", 2, "11 L tubs", 2, 6, "Made in-house", "", []],
+    ["Cookies and Cream — 11 L tub", "Ice Cream — Made In-House", "Dipping Cabinet", 3, "11 L tubs", 2, 6, "Made in-house", "", ["Contains gluten"]],
+    ["French Mint — 11 L tub", "Ice Cream — Made In-House", "Dipping Cabinet", 2, "11 L tubs", 2, 6, "Made in-house", "", []],
+    ["Coffee Toffee — 11 L tub", "Ice Cream — Made In-House", "Dipping Cabinet", 2, "11 L tubs", 1, 4, "Made in-house", "", []],
+    ["S'mores — 11 L tub", "Ice Cream — Made In-House", "Dipping Cabinet", 1, "11 L tubs", 1, 4, "Made in-house", "", []],
+    ["Rum Raisin — 11 L tub", "Ice Cream — Made In-House", "Dipping Cabinet", 1, "11 L tubs", 1, 4, "Made in-house", "", []],
+    ["Sweet Cream — 11 L tub", "Ice Cream — Made In-House", "Dipping Cabinet", 2, "11 L tubs", 1, 4, "Made in-house", "", []],
+    ["Tanzanian Dark Chocolate Gelato — 11 L tub", "Gelato & Sorbet — Made In-House", "Dipping Cabinet", 2, "11 L tubs", 2, 5, "Made in-house", "", []],
+    ["Pistachio Gelato — 11 L tub", "Gelato & Sorbet — Made In-House", "Dipping Cabinet", 2, "11 L tubs", 2, 5, "Made in-house", "", ["Contains nuts"]],
+    ["Bacio Gelato — 11 L tub", "Gelato & Sorbet — Made In-House", "Dipping Cabinet", 1, "11 L tubs", 1, 4, "Made in-house", "", ["Contains nuts"]],
+    ["Mango Sorbet — 11 L tub", "Gelato & Sorbet — Made In-House", "Dipping Cabinet", 2, "11 L tubs", 2, 5, "Made in-house", "", ["Dairy-free"]],
+    ["Lemon Sorbet — 11 L tub", "Gelato & Sorbet — Made In-House", "Dipping Cabinet", 2, "11 L tubs", 2, 5, "Made in-house", "", ["Dairy-free"]],
+    ["Raspberry Sorbet — 11 L tub", "Gelato & Sorbet — Made In-House", "Dipping Cabinet", 1, "11 L tubs", 1, 4, "Made in-house", "", ["Dairy-free"]],
+    ["Ontario whole milk 4 L", "Ingredients & Bases", "Prep & Making Room", 4, "jugs", 8, 16, "Dairyland Direct", "DD-WM-4L", []],
+    ["Ontario whipping cream, 35%", "Ingredients & Bases", "Prep & Making Room", 8, "1 L cartons", 12, 24, "Dairyland Direct", "DD-WC-1L", []],
+    ["Tahitian vanilla beans", "Ingredients & Bases", "Prep & Making Room", 1, "packs", 2, 4, "Scoop Wholesale Co.", "SW-TV-PK", []],
+    ["Dutch cocoa powder", "Ingredients & Bases", "Dry Storage", 3, "kg", 3, 8, "Scoop Wholesale Co.", "SW-DC-KG", []],
+    ["Tanzanian dark chocolate, 73%", "Ingredients & Bases", "Dry Storage", 2, "kg", 2, 6, "Scoop Wholesale Co.", "SW-TD-KG", []],
+    ["Sicilian pistachio paste", "Ingredients & Bases", "Dry Storage", 1, "kg", 2, 4, "Scoop Wholesale Co.", "SW-PP-KG", ["Contains nuts"]],
+    ["Fresh strawberries", "Ingredients & Bases", "Prep & Making Room", 3, "kg", 4, 10, "Valley Produce", "VP-SB-KG", []],
+    ["Marshmallows", "Ingredients & Bases", "Dry Storage", 2, "kg", 2, 6, "Scoop Wholesale Co.", "SW-MM-KG", []],
+    ["Oreo cookie pieces", "Ingredients & Bases", "Dry Storage", 3, "kg", 3, 8, "Scoop Wholesale Co.", "SW-OC-KG", ["Contains gluten"]],
+    ["Granulated sugar", "Ingredients & Bases", "Dry Storage", 4, "2 kg bags", 4, 10, "Dairyland Direct", "DD-SU-02", []],
+    ["Waffle cones, house-made", "Cones — Made In-House & Bought", "Front Counter", 40, "cones", 60, 160, "Made in-house", "", []],
+    ["Waffle cone batter, house batch", "Cones — Made In-House & Bought", "Prep & Making Room", 1, "batches", 2, 4, "Made in-house", "", []],
+    ["Sugar cones", "Cones — Made In-House & Bought", "Front Counter", 2, "cases of 200", 2, 5, "Cone & Wafer Supply", "CW-SC-200", []],
+    ["Cake cones", "Cones — Made In-House & Bought", "Front Counter", 3, "cases of 240", 2, 5, "Cone & Wafer Supply", "CW-CC-240", ["Contains gluten"]],
+    ["Pint containers, 500 mL + lids", "Pints, Cakes & Take-Home", "Front Counter", 80, "containers", 100, 300, "PackRight", "PR-PT-500", []],
+    ["Ice cream cake boxes", "Pints, Cakes & Take-Home", "Front Counter", 12, "boxes", 15, 40, "PackRight", "PR-CB-01", []],
+    ["Cake boards", "Pints, Cakes & Take-Home", "Front Counter", 18, "boards", 20, 50, "PackRight", "PR-CBD-01", []],
+    ["Espresso beans (affogato & shakes)", "Drinks & Counter", "Front Counter", 2, "1 kg bags", 2, 5, "Bridgehead Wholesale", "BH-EB-100", []],
+    ["Hot chocolate mix", "Drinks & Counter", "Front Counter", 2, "kg", 2, 5, "Scoop Wholesale Co.", "SW-HC-KG", []],
+    ["Coca-Cola cans, 355 mL", "Drinks & Counter", "Front Counter", 18, "cans", 24, 48, "Beverage Wholesale", "BW-CO-355", []],
+    ["Canada Dry ginger ale cans, 355 mL", "Drinks & Counter", "Front Counter", 12, "cans", 24, 48, "Beverage Wholesale", "BW-GA-355", []],
+    ["Diet Coca-Cola cans, 355 mL", "Drinks & Counter", "Front Counter", 8, "cans", 12, 36, "Beverage Wholesale", "BW-DC-355", []],
+    ["Small cups, 4 oz", "Cups, Spoons & Cleaning", "Front Counter", 300, "cups", 250, 800, "PackRight", "PR-SC-04", []],
+    ["Large cups, 8 oz", "Cups, Spoons & Cleaning", "Front Counter", 160, "cups", 250, 800, "PackRight", "PR-LC-08", []],
+    ["Tasting spoons", "Cups, Spoons & Cleaning", "Front Counter", 800, "spoons", 500, 2000, "PackRight", "PR-TS-01", []],
+    ["Sundae spoons", "Cups, Spoons & Cleaning", "Front Counter", 350, "spoons", 300, 1000, "PackRight", "PR-SS-01", []],
+    ["Paper napkins", "Cups, Spoons & Cleaning", "Front Counter", 8, "packs", 6, 20, "PackRight", "PR-NP-05", []],
+    ["Sanitizer spray", "Cups, Spoons & Cleaning", "Front Counter", 2, "bottles", 3, 8, "Costco Business Centre", "CBC-SS-750", []],
+    ["Disposable gloves, food prep", "Cups, Spoons & Cleaning", "Front Counter", 1, "boxes of 100", 3, 8, "Costco Business Centre", "CBC-GL-100", []],
+    ["Paper towel rolls", "Cups, Spoons & Cleaning", "Dry Storage", 10, "rolls", 10, 30, "Costco Business Centre", "CBC-PT-06", []]
+  ],
+  sources: [
+    { label: "Ed's Real Scoop — Our Flavours (official site)", url: "https://www.edsrealscoop.com/ourflavours" },
+    { label: "Very Toronto — Ed's Real Scoop, 2370 Lake Shore Blvd W", url: "https://www.verytoronto.com/places/ed-s-real-scoop-2370-lake-shore-blvd-w" },
+    { label: "Wanderlog — Ed's Real Scoop, Toronto", url: "https://wanderlog.com/place/details/2370509/eds-real-scoop" },
+  ],
+};
+
+// ---- Sample: Barrel House Korchma (Derek, 2026-12-07) ------------
+// A sample Independent Restaurant business modelled on a real
+// family-owned Ukrainian restaurant at 2385 Lake Shore Blvd W —
+// right beside Ed's Real Scoop — drafted in
+// ~/workspace/hitbit/Business-Templates.md ("Sample businesses:
+// two Mimico restaurants") and checked against its public
+// listings (sources below). The starter items are EXAMPLES drawn
+// from its public menu (borscht with smoked pork, varenyky, salo,
+// chicken Kyiv, nalysnyky, pelmeni, house-smoked meats, homemade
+// liqueurs) — sample data only: no real stock counts, and the
+// pars are starting points in the generic pack's style.
+export const BARREL_HOUSE_PROFILE: BitCuratedProfile = {
+  businessName: "Barrel House Korchma",
+  businessType: "Independent Restaurant",
+  location: "2385 Lake Shore Blvd W, Etobicoke",
+  about:
+    "Family-owned Ukrainian restaurant on Lake Shore Blvd W in Mimico — right beside Ed's Real Scoop. Founded by Mykhaylo and Nadiya Barylko in honour of their Ukrainian heritage, it is known for house-smoked meats and homemade liqueurs, with live music on weekend nights and takeout alongside the dining room. Open Tuesday to Sunday (closed Mondays): Tue–Thu noon–10 p.m., Fri noon–midnight, Sat 11 a.m.–midnight, Sun 11 a.m.–10 p.m.",
+  highlights: [
+    "Menu anchors: borscht with smoked pork, varenyky (homemade pierogies), pelmeni, salo, chicken Kyiv, nalysnyky, potato pancakes and shashlik.",
+    "Smoking is a batch production process — like Ed's ice-cream making, it runs on a prep rhythm, not just shelf counts.",
+    "Hybrid counting: pars for dry goods, dairy and packaging; weight for house-smoked meats and in-use produce; tenths for homemade liqueur bottles.",
+    "Sample business: the starter items are examples drawn from the public menu — no real stock counts; theirs to set after a first count.",
+  ],
+  areas: ["Kitchen", "Smoke/prep area", "Bar", "Dry store", "Walk-in fridge", "Freezer", "Front of house"],
+  categories: ["Proteins", "Produce", "Dairy & Eggs", "Pantry & Dry Goods", "Bar & Beverage", "Packaging & Takeout", "Cleaning"],
+  freezers: ["Freezer"],
+  colors: {
+    "Proteins": "#538d66",
+    "Produce": "#a18449",
+    "Dairy & Eggs": "#b0614f",
+    "Pantry & Dry Goods": "#5d7d9d",
+    "Bar & Beverage": "#876da1",
+    "Packaging & Takeout": "#478a81",
+    "Cleaning": "#538d66",
+  },
+  items: [
+    ["Smoked pork (for borscht)", "Proteins", "Smoke/prep area", 3, "kg", 4, 10, "Made in-house", "", []],
+    ["House-smoked sausage (kovbasa)", "Proteins", "Smoke/prep area", 4, "kg", 5, 12, "Made in-house", "", []],
+    ["Salo (cured pork fat)", "Proteins", "Smoke/prep area", 1, "kg", 2, 5, "Made in-house", "", []],
+    ["Pork shoulder (for smoking)", "Proteins", "Walk-in fridge", 6, "kg", 8, 18, "Restaurant Wholesale Co.", "RW-PS-KG", []],
+    ["Chicken breast (chicken Kyiv)", "Proteins", "Walk-in fridge", 5, "kg", 6, 14, "Restaurant Wholesale Co.", "RW-CB-KG", []],
+    ["Ground pork (fillings)", "Proteins", "Walk-in fridge", 4, "kg", 5, 12, "Restaurant Wholesale Co.", "RW-GP-KG", []],
+    ["Beets", "Produce", "Walk-in fridge", 8, "kg", 8, 20, "Valley Produce", "VP-BT-KG", []],
+    ["Green cabbage", "Produce", "Walk-in fridge", 6, "kg", 6, 14, "Valley Produce", "VP-CB-KG", []],
+    ["Potatoes", "Produce", "Dry store", 15, "kg", 12, 30, "Valley Produce", "VP-PT-KG", []],
+    ["Yellow onions", "Produce", "Dry store", 10, "kg", 8, 20, "Valley Produce", "VP-YO-KG", []],
+    ["Carrots", "Produce", "Walk-in fridge", 4, "kg", 4, 10, "Valley Produce", "VP-CA-KG", []],
+    ["Fresh dill", "Produce", "Walk-in fridge", 6, "bunches", 6, 14, "Valley Produce", "VP-DL-BN", []],
+    ["Sour cream", "Dairy & Eggs", "Walk-in fridge", 6, "1 L tubs", 8, 18, "Dairyland Direct", "DD-SC-1L", []],
+    ["Butter, unsalted", "Dairy & Eggs", "Walk-in fridge", 8, "blocks", 8, 20, "Dairyland Direct", "DD-BU-454", []],
+    ["Eggs, large", "Dairy & Eggs", "Walk-in fridge", 4, "flats of 30", 4, 10, "Dairyland Direct", "DD-EG-30", []],
+    ["Farmer's cheese (nalysnyky & varenyky)", "Dairy & Eggs", "Walk-in fridge", 3, "kg", 4, 9, "Dairyland Direct", "DD-FC-KG", []],
+    ["All-purpose flour (dough)", "Pantry & Dry Goods", "Dry store", 3, "10 kg bags", 3, 7, "Restaurant Wholesale Co.", "RW-FL-10", ["Contains gluten"]],
+    ["Buckwheat groats", "Pantry & Dry Goods", "Dry store", 4, "kg", 4, 10, "Restaurant Wholesale Co.", "RW-BW-KG", []],
+    ["Long-grain rice", "Pantry & Dry Goods", "Dry store", 5, "kg", 5, 12, "Restaurant Wholesale Co.", "RW-RC-KG", ["Gluten-free"]],
+    ["Dried mushrooms", "Pantry & Dry Goods", "Dry store", 2, "packs", 2, 5, "Restaurant Wholesale Co.", "RW-DM-PK", []],
+    ["Spice jars (bay, allspice, peppercorn)", "Pantry & Dry Goods", "Dry store", 5, "jars", 4, 10, "Restaurant Wholesale Co.", "RW-SP-JR", []],
+    ["Sunflower oil", "Pantry & Dry Goods", "Kitchen", 3, "3 L jugs", 3, 7, "Restaurant Wholesale Co.", "RW-SO-3L", []],
+    ["Homemade liqueur, fruit — 750 mL", "Bar & Beverage", "Bar", 3, "bottles", 3, 8, "Made in-house", "", []],
+    ["Homemade liqueur, honey — 750 mL", "Bar & Beverage", "Bar", 2, "bottles", 3, 8, "Made in-house", "", []],
+    ["House vodka 1.14 L", "Bar & Beverage", "Bar", 3, "bottles", 4, 10, "Liquor Wholesale", "LW-VO-114", []],
+    ["Draught lager — keg", "Bar & Beverage", "Bar", 1, "kegs", 2, 4, "Brewery Direct", "BD-LG-KG", ["Contains gluten"]],
+    ["House red wine 750 mL", "Bar & Beverage", "Bar", 6, "bottles", 8, 20, "Wine Merchant", "WM-HR-750", []],
+    ["House white wine 750 mL", "Bar & Beverage", "Bar", 6, "bottles", 8, 20, "Wine Merchant", "WM-HW-750", []],
+    ["Takeout containers, large", "Packaging & Takeout", "Front of house", 90, "containers", 120, 300, "PackRight", "PR-TC-LG", []],
+    ["Paper bags", "Packaging & Takeout", "Front of house", 120, "bags", 150, 350, "PackRight", "PR-PB-01", []],
+    ["Paper napkins", "Packaging & Takeout", "Front of house", 8, "packs", 6, 20, "PackRight", "PR-NP-05", []],
+    ["Dish soap, commercial", "Cleaning", "Kitchen", 2, "4 L jugs", 2, 6, "CleanSource", "CS-DS-4L", []],
+    ["Sanitizer, food-contact", "Cleaning", "Kitchen", 1, "bottles", 3, 8, "CleanSource", "CS-SF-01", []],
+    ["Degreaser spray", "Cleaning", "Kitchen", 1, "bottles", 2, 5, "CleanSource", "CS-DG-750", []],
+    ["Paper towel rolls", "Cleaning", "Dry store", 10, "rolls", 10, 30, "CleanSource", "CS-PT-06", []]
+  ],
+  sources: [
+    { label: "OpenTable — Barrel House Korchma, Toronto", url: "https://www.opentable.ca/restaurant/profile/1233013?ref=16423" },
+    { label: "Uber Eats — Barrel House Korchma (Toronto) menu", url: "https://www.ubereats.com/ca/store/barrel-house-korchma-toronto/tXsc3whvREC04A-sWilJkw" },
+    { label: "TasteToronto — the family behind Barrel House Korchma", url: "https://www.tastetoronto.com/stories/a-family-is-making-their-mark-in-toronto-by-opening-a-restaurant-in-honour-of-their-ukrainian-heritage" },
+  ],
+};
+
+// ---- Sample: Kitchen On Sixth (Derek, 2026-12-07) ---------------
+// A sample Independent Restaurant business modelled on a real
+// independent casual restaurant at 2976 Lake Shore Blvd W,
+// drafted in Business-Templates.md and checked against its
+// public menu (sources below). Open Wednesday to Sunday only —
+// the closed Monday/Tuesday shapes the weekly order cycle, and
+// fresh ordering is need-based, tied to the weekly specials
+// (Thursday oysters, Sunday roast). The starter items are
+// EXAMPLES drawn from the public 96-item menu and full bar —
+// sample data only: no real stock counts.
+export const KITCHEN_ON_SIXTH_PROFILE: BitCuratedProfile = {
+  businessName: "Kitchen On Sixth",
+  businessType: "Independent Restaurant",
+  location: "2976 Lake Shore Blvd W, Etobicoke",
+  about:
+    "Independent casual restaurant on Lake Shore Blvd W in Etobicoke with a 96-item menu — brunch, lunch, entrées and handhelds — and a full bar. Open Wednesday to Sunday only (Wed–Fri 11 a.m.–9 p.m., Sat–Sun 9 a.m.–9 p.m.; closed Monday and Tuesday), which shapes the whole weekly order cycle.",
+  highlights: [
+    "Weekly specials rhythm: Wednesday burger + beer, Thursday buck-a-shuck oysters from 4 p.m. until they run out, Friday fish & chips, Sunday British roast (limited plates).",
+    "Full bar: cocktails (espresso martini, Caesars, mimosas), draught (Guinness, GLB, Thornbury), tall cans, and red and white wine lists.",
+    "Hybrid counting: pars for closed and dry stock; weight for in-use items; tenths for open bottles and kegs; fresh ordering is need-based, tied to the specials (oysters for Thursday, roast quantities for Sunday).",
+    "Sample business: the starter items are examples drawn from the public menu — no real stock counts; theirs to set after a first count.",
+  ],
+  areas: ["Kitchen", "Bar", "Dry store", "Walk-in fridge", "Freezer", "Front of house", "Dish pit"],
+  categories: ["Proteins", "Produce", "Dairy & Eggs", "Pantry & Dry Goods", "Bar & Beverage", "Packaging & Takeout", "Cleaning"],
+  freezers: ["Freezer"],
+  colors: {
+    "Proteins": "#538d66",
+    "Produce": "#a18449",
+    "Dairy & Eggs": "#b0614f",
+    "Pantry & Dry Goods": "#5d7d9d",
+    "Bar & Beverage": "#876da1",
+    "Packaging & Takeout": "#478a81",
+    "Cleaning": "#538d66",
+  },
+  items: [
+    ["British bangers", "Proteins", "Walk-in fridge", 5, "kg", 6, 14, "Restaurant Wholesale Co.", "RW-BG-KG", []],
+    ["Peameal bacon", "Proteins", "Walk-in fridge", 4, "kg", 5, 12, "Restaurant Wholesale Co.", "RW-PM-KG", []],
+    ["Ground beef (burgers & meatloaf)", "Proteins", "Walk-in fridge", 6, "kg", 8, 18, "Restaurant Wholesale Co.", "RW-GB-KG", []],
+    ["Chicken breast", "Proteins", "Walk-in fridge", 5, "kg", 6, 14, "Restaurant Wholesale Co.", "RW-CB-KG", []],
+    ["Haddock fillets (fish & chips)", "Proteins", "Walk-in fridge", 4, "kg", 6, 14, "Harbour Seafood", "HS-HD-KG", []],
+    ["Fresh oysters (Thursday special)", "Proteins", "Walk-in fridge", 6, "dozen", 4, 12, "Harbour Seafood", "HS-OY-DZ", ["Weekly special"]],
+    ["Roast beef joint (Sunday roast)", "Proteins", "Walk-in fridge", 2, "kg", 3, 8, "Restaurant Wholesale Co.", "RW-RB-KG", ["Weekly special"]],
+    ["Mahi-mahi fillets", "Proteins", "Walk-in fridge", 0, "kg", 3, 8, "Harbour Seafood", "HS-MM-KG", []],
+    ["Russet potatoes (house-cut fries)", "Produce", "Dry store", 18, "kg", 15, 35, "Valley Produce", "VP-RP-KG", []],
+    ["Romaine lettuce", "Produce", "Walk-in fridge", 3, "cases", 3, 8, "Valley Produce", "VP-RL-CS", []],
+    ["Roma tomatoes", "Produce", "Walk-in fridge", 5, "kg", 6, 14, "Valley Produce", "VP-RT-KG", []],
+    ["Yellow onions", "Produce", "Dry store", 10, "kg", 8, 20, "Valley Produce", "VP-YO-KG", []],
+    ["Fresh lemons", "Produce", "Walk-in fridge", 2, "kg", 3, 8, "Valley Produce", "VP-LE-KG", []],
+    ["Mushrooms", "Produce", "Walk-in fridge", 3, "kg", 4, 9, "Valley Produce", "VP-MU-KG", []],
+    ["Eggs, large", "Dairy & Eggs", "Walk-in fridge", 5, "flats of 30", 5, 12, "Dairyland Direct", "DD-EG-30", []],
+    ["Butter, unsalted", "Dairy & Eggs", "Walk-in fridge", 8, "blocks", 8, 20, "Dairyland Direct", "DD-BU-454", []],
+    ["Whole milk 4 L", "Dairy & Eggs", "Walk-in fridge", 3, "jugs", 4, 10, "Dairyland Direct", "DD-WM-4L", []],
+    ["Sliced cheddar", "Dairy & Eggs", "Walk-in fridge", 3, "kg", 4, 9, "Dairyland Direct", "DD-CH-KG", []],
+    ["Whipping cream", "Dairy & Eggs", "Walk-in fridge", 4, "1 L cartons", 6, 12, "Dairyland Direct", "DD-WC-1L", []],
+    ["All-purpose flour", "Pantry & Dry Goods", "Dry store", 2, "10 kg bags", 3, 6, "Restaurant Wholesale Co.", "RW-FL-10", ["Contains gluten"]],
+    ["Fish batter mix", "Pantry & Dry Goods", "Dry store", 4, "kg", 5, 12, "Restaurant Wholesale Co.", "RW-FB-KG", ["Contains gluten"]],
+    ["Coffee beans", "Pantry & Dry Goods", "Dry store", 3, "1 kg bags", 4, 10, "Bridgehead Wholesale", "BH-CB-100", []],
+    ["Granulated sugar", "Pantry & Dry Goods", "Dry store", 5, "2 kg bags", 4, 10, "Restaurant Wholesale Co.", "RW-SU-02", []],
+    ["Breakfast tea", "Pantry & Dry Goods", "Dry store", 2, "boxes", 2, 5, "Bridgehead Wholesale", "BH-TE-BX", []],
+    ["Guinness — keg", "Bar & Beverage", "Bar", 1, "kegs", 2, 4, "Brewery Direct", "BD-GU-KG", ["Contains gluten"]],
+    ["Craft lager (GLB) — keg", "Bar & Beverage", "Bar", 1, "kegs", 2, 4, "Brewery Direct", "BD-GLB-KG", ["Contains gluten"]],
+    ["Thornbury cider — keg", "Bar & Beverage", "Bar", 1, "kegs", 1, 3, "Brewery Direct", "BD-TH-KG", []],
+    ["House vodka 1.14 L", "Bar & Beverage", "Bar", 3, "bottles", 4, 10, "Liquor Wholesale", "LW-VO-114", []],
+    ["Coffee liqueur (espresso martini)", "Bar & Beverage", "Bar", 2, "750 mL bottles", 2, 5, "Liquor Wholesale", "LW-CL-750", []],
+    ["Tomato clam juice (Caesars)", "Bar & Beverage", "Bar", 8, "bottles", 10, 24, "Beverage Wholesale", "BW-TC-1L", []],
+    ["Prosecco (mimosas)", "Bar & Beverage", "Bar", 5, "bottles", 6, 14, "Wine Merchant", "WM-PR-750", []],
+    ["House red wine 750 mL", "Bar & Beverage", "Bar", 6, "bottles", 8, 20, "Wine Merchant", "WM-HR-750", []],
+    ["House white wine 750 mL", "Bar & Beverage", "Bar", 6, "bottles", 8, 20, "Wine Merchant", "WM-HW-750", []],
+    ["Takeout containers, large", "Packaging & Takeout", "Front of house", 100, "containers", 130, 350, "PackRight", "PR-TC-LG", []],
+    ["Paper bags", "Packaging & Takeout", "Front of house", 120, "bags", 150, 350, "PackRight", "PR-PB-01", []],
+    ["Paper napkins", "Packaging & Takeout", "Front of house", 8, "packs", 6, 20, "PackRight", "PR-NP-05", []],
+    ["Dish soap, commercial", "Cleaning", "Dish pit", 2, "4 L jugs", 2, 6, "CleanSource", "CS-DS-4L", []],
+    ["Dishwasher detergent, commercial", "Cleaning", "Dish pit", 1, "4 L jugs", 2, 5, "CleanSource", "CS-DW-4L", []],
+    ["Sanitizer, food-contact", "Cleaning", "Kitchen", 1, "bottles", 3, 8, "CleanSource", "CS-SF-01", []],
+    ["Degreaser spray", "Cleaning", "Kitchen", 1, "bottles", 2, 5, "CleanSource", "CS-DG-750", []],
+    ["Paper towel rolls", "Cleaning", "Dry store", 10, "rolls", 10, 30, "CleanSource", "CS-PT-06", []]
+  ],
+  sources: [
+    { label: "Kitchen On Sixth — full menu (96 items)", url: "https://kitchen-on-sixth.selbymenu.com/menu" },
+    { label: "SkipTheDishes — Kitchen on Sixth, 2976 Lake Shore Blvd W", url: "https://www.skipthedishes.com/kitchen-on-sixth-lakeshore" },
+  ],
+};
+
+/** Every curated profile offered on the Business profiles tab.
+    EMPTY in the bare app (Derek, 2026-12-11): the profiles that
+    used to be offered here — Ed's Real Scoop and the two Mimico
+    restaurant samples (Barrel House Korchma, Kitchen On Sixth) —
+    are specific to Derek's own copy and his pitching work, so a
+    fresh install no longer offers them as one-tap businesses.
+    A new owner sets up their OWN business through the setup
+    questionnaire and the generic templates. The profile
+    constants stay in this file because Derek's existing Ed's
+    Real Scoop business is recognised by name (isEdsRealScoop)
+    for its Analytics tab and production snapshot — that
+    recognition keeps working for the business already stored
+    in his copy; it creates nothing in a fresh install. */
+export const BIT_CURATED_PROFILES: BitCuratedProfile[] = [];
 
 export interface ManifestLine {
   name: string;
