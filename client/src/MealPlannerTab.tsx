@@ -58,9 +58,9 @@ import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { buildEatenEntries } from "./UsageFlow";
 import {
-  calendarFlagsForDay,
-  flagReasonWord,
-  type DayCalendarFlags,
+calendarFlagsForDay,
+flagReasonWord,
+type DayCalendarFlags,
 } from "./calendarConflicts";
 import { RecipeSwipeOverlay } from "./RecipeSwipe";
 import { SourceDropdown } from "./SourceDropdown";

@@ -8,11 +8,11 @@ useState,
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type ApiResponse } from "./api";
 import {
-  enqueueOutbox,
-  hitOutboxFold,
-  mintOpId,
-  outboxPendingCount,
-  useOutbox,
+enqueueOutbox,
+hitOutboxFold,
+mintOpId,
+outboxPendingCount,
+useOutbox,
 } from "./offlineOutbox";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
@@ -37,8 +37,8 @@ VoiceMicButton,
 VoiceSearchStatus,
 } from "./VoiceSearch";
 import {
-  devicePermissionDeniedMessage,
-  devicePermissionState,
+devicePermissionDeniedMessage,
+devicePermissionState,
 } from "./devicePermissions";
 import {
 bestVoiceMatch,
@@ -54,8 +54,8 @@ useTapAwayDismiss,
 } from "./popupHooks";
 import { fmtDateDMY, todayKeyInZone } from "./dateFormat";
 import {
-  clearStocktakeRequest,
-  useStocktakeRequested,
+clearStocktakeRequest,
+useStocktakeRequested,
 } from "./stocktakeRequest";
 import { FitItemName } from "./FitItemName";
 import { AnimatedDropdown } from "./AnimatedDropdown";
@@ -1250,7 +1250,16 @@ function AddItemForm({
   });
 
   return (
+    // noValidate (Derek, 2026-12-11): the form's own `valid`
+    // check below is the only gate on adding — the browser's
+    // native validation must never block it. It did: the barcode
+    // box carried the lookup schema's `required` (via the FIELDS
+    // spread), so a name-only add silently failed on the empty
+    // barcode field — a barcode read as REQUIRED to add an item.
+    // A barcode is an opportunity for specificity (it can fill in
+    // the product name and SKU), never a requirement.
     <form
+      noValidate
       className="mt-2 rounded-2xl px-4 py-4"
       style={{
         backgroundColor: "var(--surface)",
@@ -1285,9 +1294,23 @@ function AddItemForm({
         className="mt-3 rounded-xl px-3 py-3"
         style={{ backgroundColor: "var(--surface-alt)" }}
       >
-        <p className={fieldLabelClass}>Scan a barcode</p>
+        <p className={fieldLabelClass}>
+          Scan a barcode <span className="normal-case">(optional)</span>
+        </p>
+        <p className="mt-1 text-xs text-[var(--dim)]">
+          A scan or lookup can fill in the product name and SKU
+          for you — or skip it and just type the item&rsquo;s
+          details below. A barcode is never required to add an
+          item.
+        </p>
         <div className="mt-2 flex flex-wrap gap-2">
           <input
+            // The spread stamps this box `required` (the lookup
+            // schema's code is a required, min-4 field) — inert
+            // here because the form is noValidate (see the form
+            // above): the box is a lookup convenience, and an
+            // empty one must never block adding the item by
+            // hand. The Look up button keeps its own guard.
             {...FIELDS.lookupBarcode.code}
             type="text"
             inputMode="numeric"
