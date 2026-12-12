@@ -491,6 +491,69 @@
       "when": 1795899131969,
       "tag": "0070_out_of_stock_scans",
       "breakpoints": true
+    },
+    {
+      "idx": 70,
+      "version": "6",
+      "when": 1796698098388,
+      "tag": "0071_bit_suppliers_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 71,
+      "version": "6",
+      "when": 1796699987063,
+      "tag": "0072_bit_staff_scheduling_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 72,
+      "version": "6",
+      "when": 1796700240277,
+      "tag": "0073_bit_business_sample_intake_column",
+      "breakpoints": true
+    },
+    {
+      "idx": 73,
+      "version": "6",
+      "when": 1796701718232,
+      "tag": "0074_bit_staff_hr_caps_call_ins_and_backups",
+      "breakpoints": true
+    },
+    {
+      "idx": 74,
+      "version": "6",
+      "when": 1796752755852,
+      "tag": "0075_bit_production_log",
+      "breakpoints": true
+    },
+    {
+      "idx": 75,
+      "version": "6",
+      "when": 1796774152103,
+      "tag": "0076_bit_production_log_batch_cost",
+      "breakpoints": true
+    },
+    {
+      "idx": 76,
+      "version": "6",
+      "when": 1796850278297,
+      "tag": "0077_bit_diagnostics_and_health_tracker",
+      "breakpoints": true
+    },
+    {
+      "idx": 77,
+      "version": "6",
+      "when": 1796921326307,
+      "tag": "0078_bit_help_chatbot_conversations",
+      "breakpoints": true
+    },
+    {
+      "idx": 78,
+      "version": "6",
+      "when": 1797025006602,
+      "tag": "0079_bit_employee_connections_availability_book_and_sister_locations",
+      "breakpoints": true
     }
   ]
 }

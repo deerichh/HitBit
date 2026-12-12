@@ -1,25 +1,25 @@
 import type { CSSProperties } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
-  CartesianGrid,
-  Line,
-  LineChart,
-  ResponsiveContainer,
-  XAxis,
-  YAxis,
+CartesianGrid,
+Line,
+LineChart,
+ResponsiveContainer,
+XAxis,
+YAxis,
 } from "recharts";
 import { api } from "./api";
 import { RingWheel } from "./RingWheel";
 import {
-  InfoButton,
-  InfoListButton,
-  InfoListRow,
-  InfoText,
+InfoButton,
+InfoListButton,
+InfoListRow,
+InfoText,
 } from "./InfoButton";
 import { appTimeZone, todayKeyInZone } from "./dateFormat";
 import {
-  requestShoppingSection,
-  type ShoppingSectionTarget,
+requestShoppingSection,
+type ShoppingSectionTarget,
 } from "./shoppingNav";
 
 function money(cents: number): string {

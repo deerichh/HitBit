@@ -12,9 +12,9 @@
 
 import { useEffect, useState } from "react";
 import {
-  dismissFailedOutbox,
-  flushOutbox,
-  useOutbox,
+dismissFailedOutbox,
+flushOutbox,
+useOutbox,
 } from "./offlineOutbox";
 
 export function OfflineSyncBar() {

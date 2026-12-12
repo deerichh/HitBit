@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  devicePermissionDeniedMessage,
-  useDevicePermissionRef,
+devicePermissionDeniedMessage,
+useDevicePermissionRef,
 } from "./devicePermissions";
 
 /**

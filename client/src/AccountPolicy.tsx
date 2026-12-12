@@ -140,6 +140,11 @@ const POLICY_ROWS: { type: PolicyType; label: string; blurb: string }[] = [
     blurb: "BIT waste entries and the stock they deducted.",
   },
   {
+    type: "productionLog",
+    label: "Production & batch log",
+    blurb: "BIT batch entries and the yield they added to stock.",
+  },
+  {
     type: "manifestImports",
     label: "Manifest imports",
     blurb: "BIT manifest imports and the items / counts they set.",

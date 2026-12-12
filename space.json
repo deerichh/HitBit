@@ -2,7 +2,7 @@
   "entry": "client/dist/index.html",
   "managedCronJobs": [],
   "name": "HitBit Alpha 0.25",
-  "platformVersion": 31,
+  "platformVersion": 33,
   "runtime": "typescript",
   "slug": "hitbit"
 }

@@ -1,8 +1,8 @@
 import type { ReactNode } from "react";
 import {
-  INFO_BUTTON_STYLE,
-  useHoldInfo,
-  useListInfo,
+INFO_BUTTON_STYLE,
+useHoldInfo,
+useListInfo,
 } from "./popupHooks";
 
 /**
