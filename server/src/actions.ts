@@ -23,9 +23,17 @@ import shoppingListExportJson from "./migration/shopping-list.json";
 import mealPlannerExportJson from "./migration/meal-planner.json";
 import bitTfsExportJson from "./migration/bit-tfs-station-226.json";
 import tfsCombinedManifestJson from "./migration/tfs-226-manifest-combined.json";
-import bitScoopExportJson from "./migration/bit-daily-scoop.json";
-import bitAnalyticsExportJson from "./migration/bit-scoop-analytics.json";
 import accountSettingsExportJson from "./migration/account-settings.json";
+import {
+  BIT_HELP_CATEGORIES,
+  BIT_HELP_FALLBACK,
+  bitHelpCatalog,
+  bitHelpRelatedSuggestions,
+  bitHelpSuggestions,
+  bitHelpTopicForId,
+  matchBitHelpQuestion,
+  type BitHelpContext,
+} from "./bitHelpKb";
 import { PDFDocument, rgb } from "pdf-lib";
 import { REQ_FORM_TEMPLATE_BASE64 } from "./reqFormTemplate";
 
@@ -1353,6 +1361,7 @@ const UNDO_POLICY_TYPES = [
   "receiptScans",
   "bitCountChanges",
   "wasteLog",
+  "productionLog",
   "manifestImports",
   "requisitionCheckOffs",
   "alertDismissals",
@@ -1367,6 +1376,7 @@ const undoPolicyShape = z.object({
   receiptScans: z.enum(["permanent", "reversible"]),
   bitCountChanges: z.enum(["permanent", "reversible"]),
   wasteLog: z.enum(["permanent", "reversible"]),
+  productionLog: z.enum(["permanent", "reversible"]),
   manifestImports: z.enum(["permanent", "reversible"]),
   requisitionCheckOffs: z.enum(["permanent", "reversible"]),
   alertDismissals: z.enum(["permanent", "reversible"]),
@@ -1382,6 +1392,7 @@ function defaultUndoPolicy(): UndoPolicy {
     receiptScans: "reversible",
     bitCountChanges: "reversible",
     wasteLog: "reversible",
+    productionLog: "reversible",
     manifestImports: "reversible",
     requisitionCheckOffs: "reversible",
     alertDismissals: "reversible",
@@ -1497,6 +1508,526 @@ const undoMetaShape = z.object({
   permanent: z.boolean(),
   canUndo: z.boolean(),
 });
+
+// ---- Employee-side identity & connection codes (Derek,
+// 2026-12-11 — the approved scheduling sample built into BIT) --
+// A Connected copy of the app is an employee's copy: the
+// account_settings row names the bit_employees row and business
+// it is linked as (bit_employee_id / bit_business_id), plus the
+// person's stable token (bit_person_token) stamped on every
+// employee row that person connects with, so their rows at
+// sister locations read as one person's connections. Codes are
+// short and human: a location's join / link codes are
+// <NAME INITIALS>-<4 digits>; an employee invite code is
+// <4 digits>-<INITIALS>, as sampled.
+
+type BitIdentity = {
+  employeeId: number | null;
+  businessId: number | null;
+  personToken: string | null;
+};
+
+async function loadBitIdentity(ctx: Ctx): Promise<BitIdentity> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.accountSettings);
+  const row = rows[0];
+  if (!row) return { employeeId: null, businessId: null, personToken: null };
+  return {
+    employeeId: row.bitEmployeeId ?? null,
+    businessId: row.bitBusinessId ?? null,
+    personToken: row.bitPersonToken ?? null,
+  };
+}
+
+/** Writes this copy's employee identity (and, when asked, its
+    acting role) onto the single account_settings row, creating
+    the row when this copy has never saved settings. */
+async function saveBitIdentity(
+  ctx: Ctx,
+  patch: Partial<BitIdentity> & { role?: ActorRole },
+): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const existing = await db.select().from(schema.accountSettings);
+  const set: Record<string, unknown> = {};
+  if (patch.employeeId !== undefined) set.bitEmployeeId = patch.employeeId;
+  if (patch.businessId !== undefined) set.bitBusinessId = patch.businessId;
+  if (patch.personToken !== undefined)
+    set.bitPersonToken = patch.personToken;
+  if (patch.role !== undefined) set.actingRole = patch.role;
+  if (existing.length > 0) {
+    if (Object.keys(set).length > 0) {
+      await db
+        .update(schema.accountSettings)
+        .set(set)
+        .where(eq(schema.accountSettings.id, 1));
+    }
+  } else {
+    await db.insert(schema.accountSettings).values({
+      id: 1,
+      actingRole: patch.role ?? "primary",
+      policyJson: "{}",
+      bitEmployeeId: patch.employeeId ?? null,
+      bitBusinessId: patch.businessId ?? null,
+      bitPersonToken: patch.personToken ?? null,
+    });
+  }
+}
+
+/** Up-to-4-letter code prefix from a name's initials ("Ed's
+    Real Scoop" → "ERS"); falls back to "BIT". */
+function bitCodePrefix(name: string): string {
+  const letters = name
+    .split(/\s+/)
+    .map((w) => w.replace(/[^A-Za-z]/g, ""))
+    .filter((w) => w.length > 0)
+    .map((w) => w.charAt(0).toUpperCase())
+    .join("")
+    .slice(0, 4);
+  return letters || "BIT";
+}
+
+function bitCodeDigits(): string {
+  return String(Math.floor(1000 + Math.random() * 9000));
+}
+
+/** A person's initials for an invite code ("Priya Nair" →
+    "PN"). */
+function bitInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "??";
+  const first = parts[0]?.charAt(0) ?? "?";
+  const last =
+    parts.length > 1 ? (parts[parts.length - 1]?.charAt(0) ?? "") : "";
+  return (first + last).toUpperCase();
+}
+
+/** The business's join + link codes, generated and saved on
+    first ask so they stay stable afterwards. */
+async function ensureBitBusinessCodes(
+  ctx: Ctx,
+  biz: { id: number; name: string; joinCode: string | null; linkCode: string | null },
+): Promise<{ joinCode: string; linkCode: string }> {
+  const db = ctx.db<typeof schema>();
+  let { joinCode, linkCode } = biz;
+  if (joinCode && linkCode) return { joinCode, linkCode };
+  const all = await db
+    .select({
+      joinCode: schema.bitBusiness.joinCode,
+      linkCode: schema.bitBusiness.linkCode,
+    })
+    .from(schema.bitBusiness);
+  const used = new Set<string>();
+  for (const r of all) {
+    if (r.joinCode) used.add(r.joinCode.toUpperCase());
+    if (r.linkCode) used.add(r.linkCode.toUpperCase());
+  }
+  const prefix = bitCodePrefix(biz.name);
+  const fresh = (): string => {
+    let code = `${prefix}-${bitCodeDigits()}`;
+    while (used.has(code)) code = `${prefix}-${bitCodeDigits()}`;
+    used.add(code);
+    return code;
+  };
+  if (!joinCode) joinCode = fresh();
+  if (!linkCode) linkCode = fresh();
+  await db
+    .update(schema.bitBusiness)
+    .set({ joinCode, linkCode, updatedAt: new Date() })
+    .where(eq(schema.bitBusiness.id, biz.id));
+  return { joinCode, linkCode };
+}
+
+/** Parses a stored availability-book week (days_json) into 7
+    { am, mid, eve } days, Monday first; anything malformed
+    reads as an unset week (null). */
+function parseAvailDays(
+  raw: string,
+): { am: boolean; mid: boolean; eve: boolean }[] | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length !== 7) return null;
+    return parsed.map((d) => {
+      const o =
+        d != null && typeof d === "object"
+          ? (d as Record<string, unknown>)
+          : {};
+      return { am: o.am === true, mid: o.mid === true, eve: o.eve === true };
+    });
+  } catch {
+    return null;
+  }
+}
+
+// ---- Diagnostics & data health (producer tracker) -----------------
+// The producer's behind-the-scenes view: an activity & error log
+// (bit_diagnostic_events), on-demand data-health sweeps over the
+// BIT tables (bit_health_runs), and a complete self-contained
+// export bundle. The bundle is the channel to the producer when a
+// business runs its own copy built from the producer's repo: it is
+// the business's FULL dataset as plain JSON — readable outside the
+// app, with no rebuild and no running server needed to inspect it.
+
+const DIAG_APP_VERSION = "HitBit Alpha 0.25";
+
+type DiagLevel = "info" | "warn" | "error";
+
+/** Record one diagnostic event. Never throws: a failed log write
+    must not break the action that was being logged. */
+async function logBitDiagnostic(
+  ctx: Ctx,
+  entry: {
+    businessId: number | null;
+    level?: DiagLevel;
+    kind: string;
+    message: string;
+    detail?: Record<string, unknown> | null;
+  },
+): Promise<void> {
+  try {
+    const db = ctx.db<typeof schema>();
+    const { role } = await loadAccountSettings(ctx);
+    await db.insert(schema.bitDiagnosticEvents).values({
+      businessId: entry.businessId,
+      level: entry.level ?? "info",
+      kind: entry.kind.slice(0, 60),
+      message: entry.message.slice(0, 500),
+      detailJson: entry.detail ? JSON.stringify(entry.detail) : null,
+      actor: role,
+    });
+  } catch {
+    // Diagnostics never break the app.
+  }
+}
+
+type HealthCheckResult = {
+  id: string;
+  label: string;
+  status: "pass" | "warn" | "fail";
+  summary: string;
+  issues: string[];
+};
+
+function healthResult(
+  id: string,
+  label: string,
+  issues: string[],
+  failAt: number,
+  warnSummary: string,
+  passSummary: string,
+): HealthCheckResult {
+  if (issues.length === 0)
+    return { id, label, status: "pass", summary: passSummary, issues: [] };
+  return {
+    id,
+    label,
+    status: issues.length >= failAt ? "fail" : "warn",
+    summary: warnSummary.replace("{n}", String(issues.length)),
+    issues: issues.slice(0, 50),
+  };
+}
+
+const DIAG_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+function diagValidDateKey(v: string | null | undefined): boolean {
+  if (!v || !DIAG_DATE_RE.test(v)) return false;
+  const d = new Date(`${v}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v;
+}
+
+/** The full data-health sweep for one business: every check reads
+    the live BIT tables and reports clean or lists the offending
+    rows (names / ids, capped at 50 per check). Pure read — running
+    it changes nothing except the caller's stored run record. */
+async function computeBitHealthChecks(
+  ctx: Ctx,
+  businessId: number,
+): Promise<HealthCheckResult[]> {
+  const db = ctx.db<typeof schema>();
+  const B = businessId;
+  const [
+    items, rounds, snapshots, stockEvents, production, waste,
+    requisitions, reqLines, suppliersOrders, posTxns, posRuns,
+  ] = await Promise.all([
+    db.select().from(schema.bitItems).where(eq(schema.bitItems.businessId, B)),
+    db.select().from(schema.bitRounds).where(eq(schema.bitRounds.businessId, B)),
+    db.select().from(schema.bitItemSnapshots).where(eq(schema.bitItemSnapshots.businessId, B)),
+    db.select().from(schema.bitStockEvents).where(eq(schema.bitStockEvents.businessId, B)),
+    db.select().from(schema.bitProductionLog).where(eq(schema.bitProductionLog.businessId, B)),
+    db.select().from(schema.bitWasteLog).where(eq(schema.bitWasteLog.businessId, B)),
+    db.select().from(schema.bitRequisitions).where(eq(schema.bitRequisitions.businessId, B)),
+    db.select().from(schema.bitRequisitionLines).where(eq(schema.bitRequisitionLines.businessId, B)),
+    db.select().from(schema.bitSupplierOrders).where(eq(schema.bitSupplierOrders.businessId, B)),
+    db.select().from(schema.bitPosTransactions).where(eq(schema.bitPosTransactions.businessId, B)),
+    db.select().from(schema.bitPosSyncRuns).where(eq(schema.bitPosSyncRuns.businessId, B)),
+  ]);
+  const itemIds = new Set(items.map((i) => i.id));
+  const itemById = new Map(items.map((i) => [i.id, i]));
+  const roundIds = new Set(rounds.map((r) => r.id));
+  const reqIds = new Set(requisitions.map((r) => r.id));
+  const results: HealthCheckResult[] = [];
+
+  results.push(healthResult("negative_stock", "No negative stock counts",
+    items.filter((i) => i.onHand < 0).map((i) => `${i.name}: on hand ${i.onHand}`),
+    1, "{n} item(s) below zero", "Every item's on-hand count is zero or above."));
+
+  results.push(healthResult("impossible_values", "Counts and settings within sane bounds",
+    items.flatMap((i) => {
+      const out: string[] = [];
+      if (i.onHand > 100000) out.push(`${i.name}: on hand ${i.onHand} is implausibly large`);
+      if (i.par < 0) out.push(`${i.name}: par ${i.par} is negative`);
+      if (i.neededQty < 0) out.push(`${i.name}: needed qty ${i.neededQty} is negative`);
+      if (i.packSize <= 0) out.push(`${i.name}: pack size ${i.packSize} is not positive`);
+      return out;
+    }),
+    1, "{n} impossible value(s) found", "Pars, pack sizes, needed quantities and counts are all in range."));
+
+  {
+    const seen = new Map<string, number>();
+    const dupes: string[] = [];
+    for (const i of items) {
+      const k = i.name.trim().toLowerCase();
+      seen.set(k, (seen.get(k) ?? 0) + 1);
+    }
+    for (const [k, n] of seen) if (n > 1) dupes.push(`"${k}" appears ${n} times`);
+    results.push(healthResult("duplicate_items", "No duplicate item names",
+      dupes, 1, "{n} duplicated name(s)", "Item names are unique for this business."));
+  }
+
+  results.push(healthResult("orphaned_production", "Production log points at real items",
+    production.filter((p) => p.itemId != null && !itemIds.has(p.itemId))
+      .map((p) => `Batch #${p.id} (${p.itemName}, ${p.madeOn}) — item ${p.itemId} no longer exists`),
+    1, "{n} orphaned batch(es)", "Every production batch links to a tracked item."));
+
+  results.push(healthResult("orphaned_waste", "Waste log points at real items",
+    waste.filter((w) => w.itemId != null && !itemIds.has(w.itemId))
+      .map((w) => `Waste #${w.id} (${w.itemName}) — item ${w.itemId} no longer exists`),
+    1, "{n} orphaned waste entr(ies)", "Every waste entry links to a tracked item."));
+
+  results.push(healthResult("orphaned_stock_events", "Stock events point at real items",
+    stockEvents.filter((e) => e.itemId != null && !itemIds.has(e.itemId))
+      .map((e) => `Event #${e.id} (${e.itemName}, ${e.delta > 0 ? "+" : ""}${e.delta}) — item ${e.itemId} no longer exists`),
+    1, "{n} orphaned stock event(s)", "Every stock event links to a tracked item."));
+
+  results.push(healthResult("snapshot_rounds", "Count snapshots belong to real checks",
+    snapshots.filter((s) => !roundIds.has(s.roundId))
+      .map((s) => `Snapshot #${s.id} (${s.itemName}) — check #${s.roundId} no longer exists`),
+    1, "{n} orphaned snapshot(s)", "Every count snapshot belongs to a finished check on file."));
+
+  {
+    const issues: string[] = [];
+    for (const l of reqLines) {
+      if (!reqIds.has(l.requisitionId)) issues.push(`Line #${l.id} (${l.name}) — requisition #${l.requisitionId} no longer exists`);
+      if (l.qtyOrdered <= 0) issues.push(`Line #${l.id} (${l.name}) — ordered quantity ${l.qtyOrdered} is not positive`);
+      if (l.status === "received" && (l.qtyReceived == null || l.qtyReceived < 0))
+        issues.push(`Line #${l.id} (${l.name}) — marked received with quantity ${l.qtyReceived ?? "missing"}`);
+    }
+    for (const r of requisitions) {
+      const lines = reqLines.filter((l) => l.requisitionId === r.id);
+      if (lines.length === 0) issues.push(`Requisition ${r.reqNo} has no lines`);
+    }
+    results.push(healthResult("requisition_integrity", "Requisitions reconcile with their lines",
+      issues, 1, "{n} requisition problem(s)", "Every requisition has lines, and every line belongs to a requisition with a positive quantity."));
+  }
+
+  results.push(healthResult("round_integrity", "Finished checks are internally consistent",
+    rounds.flatMap((r) => {
+      const out: string[] = [];
+      if (r.total < 0 || r.counted < 0) out.push(`Check #${r.id} — negative counted/total (${r.counted}/${r.total})`);
+      if (r.counted > r.total) out.push(`Check #${r.id} — counted ${r.counted} of ${r.total}: more counted than exist in scope`);
+      return out;
+    }),
+    1, "{n} inconsistent check(s)", "Every finished check counted no more items than were in its scope."));
+
+  results.push(healthResult("production_values", "Production batches have sane yields and costs",
+    production.flatMap((p) => {
+      const out: string[] = [];
+      if (p.undone !== 1) {
+        if (p.yieldQty <= 0) out.push(`Batch #${p.id} (${p.itemName}) — yield ${p.yieldQty} is not positive`);
+        if (p.batchCost != null && p.batchCost < 0) out.push(`Batch #${p.id} (${p.itemName}) — batch cost $${p.batchCost} is negative`);
+        if (p.stockAdded != null && Math.abs(p.stockAdded - p.yieldQty) > 0.001)
+          out.push(`Batch #${p.id} (${p.itemName}) — yield ${p.yieldQty} but ${p.stockAdded} was added to stock (profile rounding or an edit in between)`);
+      }
+      return out;
+    }),
+    5, "{n} batch(es) to look at", "Every live batch has a positive yield, a non-negative cost, and its yield matches what was added to stock."));
+
+  results.push(healthResult("waste_values", "Waste entries have sane quantities",
+    waste.flatMap((w) => {
+      const out: string[] = [];
+      if (w.quantity <= 0) out.push(`Waste #${w.id} (${w.itemName}) — quantity ${w.quantity} is not positive`);
+      if (w.stockDeducted != null && (w.stockDeducted < 0 || w.stockDeducted > w.quantity + 0.001))
+        out.push(`Waste #${w.id} (${w.itemName}) — deducted ${w.stockDeducted} against a logged quantity of ${w.quantity}`);
+      return out;
+    }),
+    1, "{n} waste entr(ies) to look at", "Every waste entry's deduction matches its logged quantity."));
+
+  {
+    const countedIds = new Set(snapshots.map((s) => s.itemId).filter((x) => x != null));
+    const never = items.filter((i) => i.onList === 1 && !countedIds.has(i.id));
+    results.push(healthResult("never_counted", "Active items have been counted at least once",
+      never.map((i) => `${i.name} — on the active list, never in a finished check`),
+      9999, "{n} active item(s) have never been counted in a finished check",
+      "Every active-list item has appeared in a finished check."));
+  }
+
+  results.push(healthResult("supplier_orders", "Supplier orders are consistent",
+    suppliersOrders.flatMap((o) => {
+      const out: string[] = [];
+      if (o.total != null && o.total < 0) out.push(`Order #${o.id} (${o.supplierName}) — total $${o.total} is negative`);
+      if (o.deliveredDate && o.deliveredDate < o.orderDate) out.push(`Order #${o.id} (${o.supplierName}) — delivered ${o.deliveredDate} before it was ordered ${o.orderDate}`);
+      if (!diagValidDateKey(o.orderDate)) out.push(`Order #${o.id} (${o.supplierName}) — order date "${o.orderDate}" is not a valid date`);
+      return out;
+    }),
+    1, "{n} supplier order problem(s)", "Supplier order dates and totals are consistent."));
+
+  {
+    const issues: string[] = [];
+    for (const t of posTxns) {
+      if (t.matched === 1 && t.itemId != null && !itemIds.has(t.itemId))
+        issues.push(`POS sale #${t.id} (${t.itemName ?? t.posRef}) — item ${t.itemId} no longer exists`);
+    }
+    const unmatched = posTxns.filter((t) => t.matched === 0 && t.resolved === 0 && t.undone === 0);
+    for (const t of unmatched) issues.push(`POS sale #${t.id} (${t.posRef}) — still unmatched and unresolved`);
+    const failedRuns = posRuns.filter((r) => r.status === "error");
+    for (const r of failedRuns.slice(0, 10)) issues.push(`POS sync ${r.dayKey ?? ""} (${r.provider}) failed: ${r.error ?? "unknown error"}`);
+    results.push(healthResult("pos_integrity", "POS sales and syncs are accounted for",
+      issues, 5, "{n} POS item(s) to look at", "No unmatched POS sales, orphaned POS items, or failed sync runs."));
+    void itemById;
+  }
+
+  results.push(healthResult("expiry_dates", "Expiry dates are valid",
+    items.filter((i) => i.expiryDate != null && !diagValidDateKey(i.expiryDate))
+      .map((i) => `${i.name} — expiry "${i.expiryDate}" is not a valid YYYY-MM-DD date`),
+    1, "{n} invalid expiry date(s)", "Every tracked expiry date is a valid date."));
+
+  return results;
+}
+
+const diagEventShape = z.object({
+  id: z.number(),
+  businessId: z.number().nullable(),
+  level: z.enum(["info", "warn", "error"]),
+  kind: z.string(),
+  message: z.string(),
+  detail: z.record(z.string(), z.unknown()).nullable(),
+  actor: z.enum(["primary", "connected"]),
+  createdAt: z.string(),
+});
+
+const healthCheckShape = z.object({
+  id: z.string(),
+  label: z.string(),
+  status: z.enum(["pass", "warn", "fail"]),
+  summary: z.string(),
+  issues: z.array(z.string()),
+});
+
+const healthRunShape = z.object({
+  id: z.number(),
+  businessId: z.number(),
+  passCount: z.number(),
+  warnCount: z.number(),
+  failCount: z.number(),
+  results: z.array(healthCheckShape),
+  createdAt: z.string(),
+});
+
+function diagParseDetail(json: string | null): Record<string, unknown> | null {
+  if (!json) return null;
+  try {
+    const v: unknown = JSON.parse(json);
+    return v && typeof v === "object" && !Array.isArray(v)
+      ? (v as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The help bot's view of a business: which curated topics apply
+    and how their answers should read. Built from the business row
+    + its needs profile + the acting role, server-side, so the
+    client never has to know the rules. */
+async function bitHelpContextFor(
+  ctx: Ctx,
+  biz: { id: number; name: string; businessType: string; usesRequisition: number; freezersJson: string },
+): Promise<BitHelpContext> {
+  const { role } = await loadAccountSettings(ctx);
+  const profile = bitNeedsProfileFor(biz.businessType);
+  return {
+    businessName: biz.name,
+    businessType: biz.businessType,
+    hasWasteLog: profile.wasteLog,
+    hasProductionLog: profile.productionLog,
+    hasExpiryTracking: profile.expiryTracking,
+    usesRequisition: biz.usesRequisition === 1,
+    isProducer: role === "primary",
+    hasFreezers: bitParseStringArray(biz.freezersJson).length > 0,
+  };
+}
+
+type BitHelpStats = {
+  conversationCount: number;
+  unresolvedCount: number;
+  unmatchedCount: number;
+  topTopics: { topicId: string; count: number }[];
+  unresolvedQuestions: string[];
+};
+
+/** Help-conversation stats for one business, ranked from the
+    stored user messages: how many conversations, how many are
+    still unresolved, how many questions the bot couldn't match,
+    the most-asked topics, and the unmatched questions themselves
+    (the producer's refinement list). */
+async function loadBitHelpStats(
+  ctx: Ctx,
+  businessId: number,
+): Promise<BitHelpStats> {
+  const db = ctx.db<typeof schema>();
+  const [convs, userMsgs] = await Promise.all([
+    db.select().from(schema.bitHelpConversations)
+      .where(eq(schema.bitHelpConversations.businessId, businessId)),
+    db.select().from(schema.bitHelpMessages)
+      .where(and(
+        eq(schema.bitHelpMessages.businessId, businessId),
+        eq(schema.bitHelpMessages.role, "user"),
+      )),
+  ]);
+  const counts = new Map<string, number>();
+  const unresolvedQuestions: string[] = [];
+  let unmatchedCount = 0;
+  for (const m of userMsgs) {
+    if (m.matchedTopicId) {
+      counts.set(m.matchedTopicId, (counts.get(m.matchedTopicId) ?? 0) + 1);
+    } else {
+      unmatchedCount++;
+      if (unresolvedQuestions.length < 50) unresolvedQuestions.push(m.text);
+    }
+  }
+  return {
+    conversationCount: convs.length,
+    unresolvedCount: convs.filter((c) => c.resolved === 0).length,
+    unmatchedCount,
+    topTopics: [...counts.entries()]
+      .map(([topicId, count]) => ({ topicId, count }))
+      .sort((a, b) => b.count - a.count),
+    unresolvedQuestions,
+  };
+}
+
+function diagParseResults(json: string): HealthCheckResult[] {
+  try {
+    const v: unknown = JSON.parse(json);
+    if (!Array.isArray(v)) return [];
+    return v.filter(
+      (r): r is HealthCheckResult =>
+        !!r && typeof r === "object" &&
+        typeof (r as HealthCheckResult).id === "string" &&
+        Array.isArray((r as HealthCheckResult).issues),
+    );
+  } catch {
+    return [];
+  }
+}
 
 /**
  * The undo performers (Beta 0.15): each undoable action type's
@@ -2154,6 +2685,73 @@ async function performUndoBitWaste(
   return { ok: true, error: null, onHand };
 }
 
+async function performUndoBitProduction(
+  ctx: Ctx,
+  id: number,
+): Promise<{
+  ok: boolean;
+  error: string | null;
+  onHand: number | null;
+}> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.bitProductionLog)
+    .where(eq(schema.bitProductionLog.id, id));
+  const row = rows[0];
+  if (!row) {
+    return {
+      ok: false,
+      error: "That batch entry no longer exists.",
+      onHand: null,
+    };
+  }
+  if (row.undone === 1) {
+    return {
+      ok: false,
+      error: "That batch entry is already undone.",
+      onHand: null,
+    };
+  }
+  const productionGate = undoGate(
+    await loadAccountSettings(ctx),
+    "productionLog",
+    row.actor,
+  );
+  if (productionGate) {
+    return { ok: false, error: productionGate, onHand: null };
+  }
+  const statements: BatchItem<"sqlite">[] = [
+    db
+      .update(schema.bitProductionLog)
+      .set({ undone: 1 })
+      .where(eq(schema.bitProductionLog.id, row.id)),
+  ];
+  let onHand: number | null = null;
+  if (row.itemId != null) {
+    const itemRows = await db
+      .select()
+      .from(schema.bitItems)
+      .where(eq(schema.bitItems.id, row.itemId));
+    const item = itemRows[0];
+    if (item) {
+      // Take back exactly what logging added, never below zero —
+      // some of the batch may already have been sold or scooped.
+      onHand = Math.max(0, item.onHand - (row.stockAdded ?? row.yieldQty));
+      statements.push(
+        db
+          .update(schema.bitItems)
+          .set({ onHand })
+          .where(eq(schema.bitItems.id, item.id)),
+      );
+    }
+  }
+  const [first, ...rest] = statements;
+  if (first) await db.batch([first, ...rest]);
+  ctx.invalidateQueries();
+  return { ok: true, error: null, onHand };
+}
+
 async function performUndoBitManifestImport(
   ctx: Ctx,
   id: number,
@@ -2592,6 +3190,22 @@ async function findLastUndoableAction(
       `Waste log entry for ${waste.itemName}`,
       async (c) => {
         const res = await performUndoBitWaste(c, waste.id);
+        return { ok: res.ok, error: res.error };
+      });
+  }
+
+  // BIT production & batch log entries.
+  const production = latest(
+    (await db.select().from(schema.bitProductionLog)).filter(
+      (r) => r.undone === 0,
+    ),
+    (r) => r.createdAt,
+  );
+  if (production) {
+    add("productionLog", production.actor, production.createdAt,
+      `Batch of ${production.itemName}`,
+      async (c) => {
+        const res = await performUndoBitProduction(c, production.id);
         return { ok: res.ok, error: res.error };
       });
   }
@@ -6362,6 +6976,7 @@ const BIT_FOOD_AND_BEVERAGE_TYPES = new Set([
   "Ice Cream Shop",
   "Café / Coffee Shop",
   "Restaurant",
+  "Independent Restaurant",
   "Bar / Pub",
   "Bakery",
   "Food Truck",
@@ -6377,7 +6992,11 @@ function isBitFoodAndBeverageType(type: string): boolean {
 // on the inventory features that type uniquely needs — expiry
 // tracking for perishable-heavy types (Ice Cream Shop, Restaurant,
 // Bakery, Café / Coffee Shop, Food Truck), a waste log for
-// Restaurants (buffet / all-you-can-eat spoilage), and fractional
+// Restaurants (buffet / all-you-can-eat spoilage) and for Ice Cream
+// Shops (melted / spoiled tubs and batches are a headline cost
+// there — waste cost is one of the figures the Ed's pilot reports
+// on; enabled 2026-12-09 after the pilot pre-flight found an ice
+// cream shop could not record a single waste entry), and fractional
 // (tenths) counting for Bars / Pubs (open bottles and kegs counted
 // by fill level). The profile is keyed off the business's STORED
 // type, so it applies to every business created from a
@@ -6392,38 +7011,61 @@ interface BitNeedsProfile {
   expiryTracking: boolean;
   wasteLog: boolean;
   fractionalCounting: boolean;
+  // Production & batch log (Derek, 2026-12-08): businesses that
+  // MAKE what they sell (ice cream made in house, baked goods)
+  // record each batch in the Inventory tab — date made, batch
+  // size, ingredients used, yield — and the yield lands on the
+  // item's on-hand count.
+  productionLog: boolean;
 }
 
 const BIT_NEEDS_PROFILES: Record<string, BitNeedsProfile> = {
   "Ice Cream Shop": {
     expiryTracking: true,
-    wasteLog: false,
+    wasteLog: true,
     fractionalCounting: false,
+    productionLog: true,
   },
   Restaurant: {
     expiryTracking: true,
     wasteLog: true,
     fractionalCounting: false,
+    productionLog: false,
+  },
+  // Independent Restaurant (added 2026-12-07): the generic small
+  // independent restaurant template — same perishables story as
+  // Restaurant, plus fractional (tenths) counting: the hybrid
+  // model Derek specified for this segment counts open bottles
+  // and kegs by fill level.
+  "Independent Restaurant": {
+    expiryTracking: true,
+    wasteLog: true,
+    fractionalCounting: true,
+    productionLog: false,
   },
   Bakery: {
     expiryTracking: true,
     wasteLog: false,
     fractionalCounting: false,
+    productionLog: true,
   },
   "Café / Coffee Shop": {
     expiryTracking: true,
     wasteLog: false,
     fractionalCounting: false,
+    productionLog: false,
   },
   "Bar / Pub": {
     expiryTracking: false,
     wasteLog: false,
     fractionalCounting: true,
+    productionLog: false,
   },
   "Food Truck": {
     expiryTracking: true,
     wasteLog: false,
     fractionalCounting: false,
+    productionLog: false,
   },
 };
 
@@ -6431,6 +7073,7 @@ const BIT_NO_NEEDS: BitNeedsProfile = {
   expiryTracking: false,
   wasteLog: false,
   fractionalCounting: false,
+  productionLog: false,
 };
 
 function bitNeedsProfileFor(type: string): BitNeedsProfile {
@@ -6445,6 +7088,41 @@ function bitRoundCount(profile: BitNeedsProfile, value: number): number {
   return profile.fractionalCounting
     ? Math.round(value * 10) / 10
     : Math.round(value);
+}
+
+// ---- Supplier profiles seeded from item supplier names -----------
+// Items carry a free-text supplier name, but the Suppliers book
+// (profiles with contact name / email / lead time) is what the
+// order email's greeting reads and what the pilot pre-flight
+// checks. Businesses set up from a starter pack or a curated
+// profile named their suppliers on items long before any profile
+// existed, so the order email had nobody behind those names
+// (pilot pre-flight finding, 2026-12-09). Setup now seeds a
+// profile for every distinct external supplier its items name,
+// and seedBitSupplierProfilesFromItems backfills existing
+// businesses the same way. "Made in-house" is production, not a
+// supplier — it never gets a profile. Seeded profiles carry the
+// supplier's name only, plus a note saying the contact details
+// are placeholders to replace: no contact name or email is ever
+// invented.
+const BIT_SEEDED_SUPPLIER_NOTE =
+  "Seeded from this business's items — add the supplier's real contact name and email here so order emails can greet them by name.";
+
+function bitExternalSupplierNames(
+  rows: { supplier: string | null }[],
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const r of rows) {
+    const name = r.supplier?.trim();
+    if (!name) continue;
+    if (name.toLowerCase() === "made in-house") continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(name);
+  }
+  return out;
 }
 
 const bitItemShape = z.object({
@@ -6505,16 +7183,58 @@ const bitManifestFileShape = z.object({
   driveError: z.string().nullable(),
 });
 
+// Waste reasons (Alpha 0.75 + ice-cream reasons, Derek 2026-12-09):
+// the generic four every waste-log business can pick, plus the
+// ice-cream-specific reasons the waste log offers on Ice Cream Shop
+// businesses. One shared list so the stored history, the log action
+// and the diagnostics bundle all accept exactly the same values.
+const BIT_WASTE_REASONS = [
+  "Spoilage",
+  "Expired",
+  "Breakage",
+  "Other",
+  "Overproduction",
+  "Past its best",
+  "Melted",
+  "Dropped/damaged",
+  "Freezer failure",
+] as const;
+
 const bitWasteLogShape = z.object({
   id: z.number(),
   itemId: z.number().nullable(),
   itemName: z.string(),
   unit: z.string(),
   quantity: z.number(),
-  reason: z.enum(["Spoilage", "Expired", "Breakage", "Other"]),
+  reason: z.enum(BIT_WASTE_REASONS),
   createdAt: z.string(),
   // Undo coverage (audit #5): true once undoBitWaste has
   // restored the entry's stock and retired the entry.
+  undone: z.boolean(),
+  // Attribution + policy (audit #5, Primary vs Connected).
+  ...undoMetaShape.shape,
+});
+
+const bitProductionLogShape = z.object({
+  id: z.number(),
+  itemId: z.number().nullable(),
+  itemName: z.string(),
+  unit: z.string(),
+  // The batch's yield — the amount logging it added to on-hand.
+  yieldQty: z.number(),
+  // The maker's own record of the batch: its size ("12 L"), the
+  // ingredients used and any notes; all optional free text.
+  batchSize: z.string().nullable(),
+  ingredients: z.string().nullable(),
+  notes: z.string().nullable(),
+  // What the batch cost to make, in dollars (Derek, 2026-12-08);
+  // null when the maker didn't record one.
+  batchCost: z.number().nullable(),
+  // The day the batch was made ("YYYY-MM-DD").
+  madeOn: z.string(),
+  createdAt: z.string(),
+  // Undo coverage (audit #5): true once undoBitProduction has
+  // taken the entry's yield back off stock and retired it.
   undone: z.boolean(),
   // Attribution + policy (audit #5, Primary vs Connected).
   ...undoMetaShape.shape,
@@ -7656,6 +8376,32 @@ function bitParseShiftRotation(
   if (!json) return null;
   try {
     const parsed = bitShiftRotationShape.safeParse(JSON.parse(json));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+// Quick-intake sample answers (Derek, 2026-12-07): the shape
+// createBitSampleBusiness stores on the business (see
+// bit_business.sample_intake_json) and getBitState returns as
+// the business's sampleIntake.
+const bitSampleIntakeShape = z.object({
+  orderModel: z.enum(["pars", "count_needed"]),
+  countFrequency: z.string(),
+  orderFrequency: z.string(),
+  staffCount: z.string().nullable(),
+  staffRoles: z.array(z.string()),
+  createdAt: z.string(),
+});
+type BitSampleIntake = z.infer<typeof bitSampleIntakeShape>;
+
+function bitParseSampleIntake(
+  json: string | null | undefined,
+): BitSampleIntake | null {
+  if (!json) return null;
+  try {
+    const parsed = bitSampleIntakeShape.safeParse(JSON.parse(json));
     return parsed.success ? parsed.data : null;
   } catch {
     return null;
@@ -9169,75 +9915,6 @@ async function resolveBitBusiness(
   return rows[0];
 }
 
-const DAILY_SCOOP_CATEGORIES = [
-  "Ice Cream Tubs & Flavours",
-  "Cones & Wafers",
-  "Toppings & Sauces",
-  "Dairy & Ingredients",
-  "Cups, Spoons & Packaging",
-  "Cleaning & Sanitation",
-  "Scoop Station",
-  "Front Counter",
-  "Freezer Room",
-  "Dry Storage",
-];
-
-const DAILY_SCOOP_COLORS: Record<string, string> = {
-  "Ice Cream Tubs & Flavours": "#538d66",
-  "Cones & Wafers": "#a18449",
-  "Toppings & Sauces": "#5d7d9d",
-  "Dairy & Ingredients": "#b0614f",
-  "Cups, Spoons & Packaging": "#876da1",
-  "Cleaning & Sanitation": "#478a81",
-};
-
-// [name, category, onHand, unit, par, supplier, sku, tags]
-const DAILY_SCOOP_ITEMS: [
-  string,
-  string,
-  number,
-  string,
-  number,
-  string,
-  string,
-  string[],
-][] = [
-  ["Vanilla Bean — 11 L tub", "Ice Cream Tubs & Flavours", 4, "11 L tubs", 3, "Scoop Wholesale Co.", "SW-VB-11", ["Gluten-free"]],
-  ["Chocolate Fudge — 11 L tub", "Ice Cream Tubs & Flavours", 3, "11 L tubs", 3, "Scoop Wholesale Co.", "SW-CF-11", ["Gluten-free"]],
-  ["Strawberry — 11 L tub", "Ice Cream Tubs & Flavours", 2, "11 L tubs", 3, "Scoop Wholesale Co.", "SW-ST-11", ["Gluten-free"]],
-  ["Mint Chocolate Chip — 11 L tub", "Ice Cream Tubs & Flavours", 5, "11 L tubs", 3, "Scoop Wholesale Co.", "SW-MC-11", []],
-  ["Pistachio — 11 L tub", "Ice Cream Tubs & Flavours", 1, "11 L tubs", 2, "Scoop Wholesale Co.", "SW-PI-11", ["Contains nuts"]],
-  ["Peanut Butter Swirl — 11 L tub", "Ice Cream Tubs & Flavours", 2, "11 L tubs", 2, "Scoop Wholesale Co.", "SW-PB-11", ["Contains nuts"]],
-  ["Cookies & Cream — 11 L tub", "Ice Cream Tubs & Flavours", 4, "11 L tubs", 3, "Scoop Wholesale Co.", "SW-CC-11", ["Contains gluten"]],
-  ["Mango Sorbet — 11 L tub", "Ice Cream Tubs & Flavours", 3, "11 L tubs", 2, "Scoop Wholesale Co.", "SW-MS-11", ["Dairy-free", "Gluten-free"]],
-  ["Salted Caramel — 11 L tub", "Ice Cream Tubs & Flavours", 2, "11 L tubs", 2, "Scoop Wholesale Co.", "SW-SC-11", ["Seasonal"]],
-  ["Pumpkin Spice — 11 L tub", "Ice Cream Tubs & Flavours", 1, "11 L tubs", 2, "Scoop Wholesale Co.", "SW-PS-11", ["Seasonal"]],
-  ["Sugar cones", "Cones & Wafers", 2, "cases of 200", 3, "Cone & Wafer Supply", "CW-SC-200", []],
-  ["Waffle cones, large", "Cones & Wafers", 3, "cases of 120", 3, "Cone & Wafer Supply", "CW-WC-120", ["Contains gluten"]],
-  ["Cake cones", "Cones & Wafers", 5, "cases of 240", 3, "Cone & Wafer Supply", "CW-CC-240", ["Contains gluten"]],
-  ["Waffle bowls", "Cones & Wafers", 1, "cases of 60", 2, "Cone & Wafer Supply", "CW-WB-60", ["Contains gluten"]],
-  ["Hot fudge sauce", "Toppings & Sauces", 4, "3 L jugs", 3, "Scoop Wholesale Co.", "SW-HF-3L", []],
-  ["Caramel sauce", "Toppings & Sauces", 2, "3 L jugs", 3, "Scoop Wholesale Co.", "SW-CS-3L", []],
-  ["Rainbow sprinkles", "Toppings & Sauces", 3, "kg", 2, "Scoop Wholesale Co.", "SW-RS-KG", ["Gluten-free"]],
-  ["Crushed peanuts", "Toppings & Sauces", 1, "kg", 2, "Scoop Wholesale Co.", "SW-CP-KG", ["Contains nuts"]],
-  ["Chocolate chips", "Toppings & Sauces", 4, "kg", 3, "Scoop Wholesale Co.", "SW-CH-KG", []],
-  ["Maraschino cherries", "Toppings & Sauces", 2, "jars", 2, "Scoop Wholesale Co.", "SW-MC-JR", []],
-  ["Whipping cream", "Dairy & Ingredients", 3, "1 L cartons", 6, "Dairyland Direct", "DD-WC-1L", []],
-  ["Whole milk 4 L", "Dairy & Ingredients", 3, "jugs", 6, "Dairyland Direct", "DD-WM-4L", []],
-  ["Sweetened condensed milk", "Dairy & Ingredients", 6, "cans", 4, "Dairyland Direct", "DD-CM-CN", []],
-  ["Small cups, 4 oz", "Cups, Spoons & Packaging", 340, "cups", 250, "PackRight", "PR-SC-04", []],
-  ["Large cups, 8 oz", "Cups, Spoons & Packaging", 180, "cups", 250, "PackRight", "PR-LC-08", []],
-  ["Tasting spoons", "Cups, Spoons & Packaging", 900, "spoons", 500, "PackRight", "PR-TS-01", []],
-  ["Sundae spoons", "Cups, Spoons & Packaging", 420, "spoons", 300, "PackRight", "PR-SS-01", []],
-  ["Pint take-home tubs + lids", "Cups, Spoons & Packaging", 64, "tubs", 50, "PackRight", "PR-PT-16", []],
-  ["Paper napkins", "Cups, Spoons & Packaging", 9, "packs", 6, "PackRight", "PR-NP-05", []],
-  ["Sanitizer spray", "Cleaning & Sanitation", 2, "bottles", 3, "Costco Business Centre", "CBC-SS-750", []],
-  ["Food-safe surface wipes", "Cleaning & Sanitation", 3, "canisters", 3, "Costco Business Centre", "CBC-FW-01", []],
-  ["Dish soap, commercial", "Cleaning & Sanitation", 2, "4 L jugs", 2, "Costco Business Centre", "CBC-DS-4L", []],
-  ["Disposable gloves, food prep", "Cleaning & Sanitation", 1, "boxes of 100", 3, "Costco Business Centre", "CBC-GL-100", []],
-  ["Paper towel rolls", "Cleaning & Sanitation", 13, "rolls", 10, "Costco Business Centre", "CBC-PT-06", []],
-];
-
 // ---- BIT Sim 01 (Alpha 0.76) ---------------------------------------
 // The 12-month ice-cream-shop simulation the user commissioned
 // (Dec 2025 – Nov 2026, recorded as "BIT Sim 01"). seedBitSim01
@@ -10606,7 +11283,9 @@ function bitRowToItem(r: BitItemRow): z.infer<typeof bitItemShape> {
 // ---- Beta 0.01 migration pack (handover import) -------------------
 // The live data exports taken from Derek's personal Muse copy on
 // Nov 16, 2026 (the migration pack's data/ folder), bundled as JSON.
-// importMigrationPack loads them into an empty app exactly once;
+// importMigrationPack loads the HOUSEHOLD exports into an empty
+// app exactly once; it creates no BIT business (Derek, 2026-12-11
+// — TFS and Ed's are specific to his own copy, not the bare app).
 // getMigrationVerification reports the brief §3 counts from the
 // stored rows. The shapes below are the exporting actions' response
 // shapes (getHitList / getList / getPlanner / getBitState /
@@ -10692,31 +11371,6 @@ interface MigrationBitExport {
     tags: string[];
   }[];
 }
-interface MigrationAnalyticsExport {
-  label: string | null;
-  periodLabel: string | null;
-  lostRevenue: number;
-  lostUnits: number;
-  stockoutEvents: number;
-  tubWaste: { name: string; tubs: number }[];
-  itemCosts: Record<string, number>;
-  months: {
-    monthKey: string;
-    label: string;
-    daysOpen: number;
-    transactions: number;
-    unitsSold: number;
-    revenue: number;
-    cogs: number;
-    wasteCost: number;
-    grossProfit: number;
-    netProfit: number;
-    ordersPlaced: number;
-    stockoutEvents: number;
-    endingInventoryValue: number;
-  }[];
-  menu: { name: string; units: number; revenue: number }[];
-}
 interface MigrationAccountExport {
   role: "primary" | "connected";
   policy: Record<string, string>;
@@ -10728,9 +11382,6 @@ const shoppingListExport =
 const mealPlannerExport =
   mealPlannerExportJson as unknown as MigrationPlannerExport;
 const bitTfsExport = bitTfsExportJson as unknown as MigrationBitExport;
-const bitScoopExport = bitScoopExportJson as unknown as MigrationBitExport;
-const bitAnalyticsExport =
-  bitAnalyticsExportJson as unknown as MigrationAnalyticsExport;
 const accountSettingsExport =
   accountSettingsExportJson as unknown as MigrationAccountExport;
 // The combined TFS Req1–4 manifest (Beta 0.23): the file the user
@@ -16463,7 +17114,7 @@ export const Actions = {
 
   getAccountSettings: defineAction({
     description:
-      "Returns the Primary vs Connected account settings (Beta 0.01 batch, audit #5): the role THIS copy of the app is acting as ('primary' — the Primary user — or 'connected' — a Connected account; Primary until changed) and the full undo policy — for each undoable action type (purchases, stockAdjustments, eaten, receiptScans, bitCountChanges, wasteLog, manifestImports, requisitionCheckOffs, alertDismissals, posSyncs) whether its actions are 'permanent' (no Undo is offered) or 'reversible' (the Undo works). Every type defaults to 'reversible'. It also returns timeZone: the app's one clock (Derek, 2026-11-22) — the IANA time zone every timestamp, 'today', and day/month boundary in the app is computed and displayed in, on both sides; default America/Toronto (Eastern). And the Recipe Generator preferences (Derek, 2026-11-25): foodRestriction ('none' | 'dairy-free' | 'vegetarian' | 'vegan') and allergies (free text, comma-separated) — both optional, both honoured by serveReserveRecipe against each recipe's ingredient list.",
+      "Returns the Primary vs Connected account settings (Beta 0.01 batch, audit #5): the role THIS copy of the app is acting as ('primary' — the Primary user — or 'connected' — a Connected account; Primary until changed) and the full undo policy — for each undoable action type (purchases, stockAdjustments, eaten, receiptScans, bitCountChanges, wasteLog, productionLog, manifestImports, requisitionCheckOffs, alertDismissals, posSyncs) whether its actions are 'permanent' (no Undo is offered) or 'reversible' (the Undo works). Every type defaults to 'reversible'. It also returns timeZone: the app's one clock (Derek, 2026-11-22) — the IANA time zone every timestamp, 'today', and day/month boundary in the app is computed and displayed in, on both sides; default America/Toronto (Eastern). And the Recipe Generator preferences (Derek, 2026-11-25): foodRestriction ('none' | 'dairy-free' | 'vegetarian' | 'vegan') and allergies (free text, comma-separated) — both optional, both honoured by serveReserveRecipe against each recipe's ingredient list.",
     request: z.object({}),
     response: z.object({
       role: z.enum(["primary", "connected"]),
@@ -16622,6 +17273,7 @@ export const Actions = {
         "receiptScans",
         "bitCountChanges",
         "wasteLog",
+        "productionLog",
         "manifestImports",
         "requisitionCheckOffs",
         "alertDismissals",
@@ -24376,7 +25028,7 @@ export const Actions = {
 
   getBitState: defineAction({
     description:
-      "Reads the whole BIT (Business Inventory Tracker) side in one call: the business profile from the setup wizard (null until setup is completed) with its categories (the only organizing concept — for a business set up under the earlier category-or-zone choice, its existing groups are presented as its categories and each item's category is its group) and its saved POS connection (null until one is connected from the Inventory tab), the business's active-list items (items) and its manifest-only items (manifestItems) — each with its on-hand (book) count, par, unit, pack size, supplier, SKU, category and tags — plus the saved manifest files (manifestFiles) kept in the app's file storage, the recent finished rounds with their variance / below-par / freezer summaries, and the manifest photo scans awaiting or holding a reader proposal. The business also carries its business-type needs profile (Alpha 0.75 — expiry tracking / waste log / fractional counting, keyed off the stored type), each item its optional expiry date, and, for waste-log (Restaurant) businesses, the waste history. For a requisition business (usesRequisition — TFS station 226) it also returns the current outstanding requisition with its check-off lines, the closed requisition history, the not-received lines carried onto the next build as resubmissions, and the catalogue draft extras on the requisition being built. The business also carries the requisition approver (District Chief) name, the recorded-at stamps for the Duty Officer and approver names (audit #15), and the Duty Officer names remembered for the business (every name recorded, offered as a dropdown in the D.O. name fields), each requisition its snapshotted prepared-by / approved-by names and dates, and each item its own last-counted stamp from the finished-check snapshots (audit #16; null when never counted). (The Quartermaster catalogue entries themselves are tracked inventory items since Alpha 0.72 and come back in the items list under their own category.)",
+      "Reads the whole BIT (Business Inventory Tracker) side in one call: the business profile from the setup wizard (null until setup is completed) with its categories (the only organizing concept — for a business set up under the earlier category-or-zone choice, its existing groups are presented as its categories and each item's category is its group) and its saved POS connection (null until one is connected from the Inventory tab), the business's active-list items (items) and its manifest-only items (manifestItems) — each with its on-hand (book) count, par, unit, pack size, supplier, SKU, category and tags — plus the saved manifest files (manifestFiles) kept in the app's file storage, the recent finished rounds with their variance / below-par / freezer summaries, and the manifest photo scans awaiting or holding a reader proposal. The business also carries its business-type needs profile (Alpha 0.75 — expiry tracking / waste log / fractional counting, keyed off the stored type), each item its optional expiry date, and, for waste-log businesses (Restaurant, Independent Restaurant, Ice Cream Shop profiles), the waste history. For a requisition business (usesRequisition — TFS station 226) it also returns the current outstanding requisition with its check-off lines, the closed requisition history, the not-received lines carried onto the next build as resubmissions, and the catalogue draft extras on the requisition being built. The business also carries the requisition approver (District Chief) name, the recorded-at stamps for the Duty Officer and approver names (audit #15), and the Duty Officer names remembered for the business (every name recorded, offered as a dropdown in the D.O. name fields), each requisition its snapshotted prepared-by / approved-by names and dates, and each item its own last-counted stamp from the finished-check snapshots (audit #16; null when never counted). (The Quartermaster catalogue entries themselves are tracked inventory items since Alpha 0.72 and come back in the items list under their own category.)",
     request: z.object({ businessId: bitBusinessIdRequest }),
     response: z.object({
       businesses: z.array(
@@ -24388,6 +25040,10 @@ export const Actions = {
           // Settings hall picker labels a requisition business as
           // a fire hall and the others by their type.
           usesRequisition: z.boolean(),
+          // Quick-intake sample flag (Derek, 2026-12-07): true
+          // for a business created by the prospect intake, so
+          // the Business page can label it as a sample.
+          isSample: z.boolean(),
         }),
       ),
       business: z
@@ -24420,6 +25076,13 @@ export const Actions = {
           // Team size saved by the setup wizard's team-size step
           // (Alpha 0.90); null for businesses set up before it.
           teamSize: z.string().nullable(),
+          // Quick-intake sample answers (Derek, 2026-12-07):
+          // non-null only for a business created by the prospect
+          // intake (createBitSampleBusiness) — the order model,
+          // count / order rhythm, rough staff count and roles
+          // the prospect gave, and when the sample was made. The
+          // BIT view labels the business as a sample from this.
+          sampleIntake: bitSampleIntakeShape.nullable(),
           // Shift rotation (Derek, 2026-11-19): the anchor date
           // and the repeating pattern of shifts from it, as
           // entered in the setup questionnaire or edited in the
@@ -24450,11 +25113,13 @@ export const Actions = {
             expiryTracking: z.boolean(),
             wasteLog: z.boolean(),
             fractionalCounting: z.boolean(),
+            productionLog: z.boolean(),
           }),
           // Analytics tab gate (Alpha 0.76): true only when the
           // business has a stored analytics dataset (monthly rows
-          // in bit_analytics_months) — today only The Daily Scoop
-          // (the BIT Sim 01 dataset). TFS has none.
+          // in bit_analytics_months). No business currently has
+          // one — The Daily Scoop and its BIT Sim 01 dataset
+          // were removed at the user's direction (2026-12-08).
           hasAnalytics: z.boolean(),
           // The saved POS connection (null = none connected).
           pos: z
@@ -24555,8 +25220,14 @@ export const Actions = {
       catalogue: z.array(bitCatalogueShape),
       // Waste history (Alpha 0.75): newest first, populated only
       // for businesses whose needs profile includes the waste log
-      // (Restaurant); empty for every other business.
+      // (Restaurant, Independent Restaurant, Ice Cream Shop);
+      // empty for every other business.
       wasteLog: z.array(bitWasteLogShape),
+      // Production & batch history (Derek, 2026-12-08): newest
+      // first, populated only for businesses whose needs profile
+      // includes the production log (Ice Cream Shop, Bakery);
+      // empty for every other business.
+      productionLog: z.array(bitProductionLogShape),
       // Undo coverage (audit #5): recent Inventory-tab count
       // changes (manual_count stock events, newest first) with
       // their undone state, and recent manifest imports with the
@@ -24697,6 +25368,18 @@ export const Actions = {
               .orderBy(desc(schema.bitWasteLog.id))
               .limit(50)
           : [];
+      // Production & batch history: read only for production-log
+      // businesses (Ice Cream Shop, Bakery profiles); everyone
+      // else reads empty.
+      const productionRows =
+        biz && needsProfile.productionLog
+          ? await db
+              .select()
+              .from(schema.bitProductionLog)
+              .where(eq(schema.bitProductionLog.businessId, biz.id))
+              .orderBy(desc(schema.bitProductionLog.id))
+              .limit(50)
+          : [];
       // Undo coverage (audit #5): the Inventory tab's recent
       // count changes — manual ("manual_count") and confirmed
       // voice updates ("voice_count") alike — and the
@@ -24803,6 +25486,7 @@ export const Actions = {
               ? b.customType
               : b.businessType,
           usesRequisition: b.usesRequisition === 1,
+          isSample: b.sampleIntakeJson != null,
         })),
         business: biz
           ? {
@@ -24831,6 +25515,7 @@ export const Actions = {
               dutyOfficerRecordedAt:
                 biz.dutyOfficerRecordedAt?.toISOString() ?? null,
               teamSize: biz.teamSize,
+              sampleIntake: bitParseSampleIntake(biz.sampleIntakeJson),
               shiftRotation: bitParseShiftRotation(
                 biz.shiftRotationJson,
               ),
@@ -24948,6 +25633,21 @@ export const Actions = {
           undone: w.undone === 1,
           ...undoMeta(settings, "wasteLog", w.actor, w.undone === 1),
         })),
+        productionLog: productionRows.map((p) => ({
+          id: p.id,
+          itemId: p.itemId,
+          itemName: p.itemName,
+          unit: p.unit,
+          yieldQty: p.yieldQty,
+          batchSize: p.batchSize,
+          ingredients: p.ingredients,
+          notes: p.notes,
+          batchCost: p.batchCost,
+          madeOn: p.madeOn,
+          createdAt: p.createdAt.toISOString(),
+          undone: p.undone === 1,
+          ...undoMeta(settings, "productionLog", p.actor, p.undone === 1),
+        })),
         stockEvents: stockEventRows.map((e) => ({
           id: e.id,
           itemId: e.itemId,
@@ -25022,7 +25722,7 @@ export const Actions = {
 
   seedDailyScoopBusiness: defineAction({
     description:
-      "Seeds the sample ice-cream business 'The Daily Scoop' as an additional BIT business (Alpha 0.69): the Ice Cream Shop starter pack from the BIT demo — 34 items with their categories, par levels, suppliers, SKUs and tags, its categories and freezers — with NO POS connection. Idempotent: when a business named 'The Daily Scoop' already exists it changes nothing and reports created: false. It never touches any other business's rows.",
+      "RETIRED (Derek, 2026-12-08): The Daily Scoop business was removed from BIT at the user's direction and this action no longer creates it — it always reports created: false. Removal itself is removeDailyScoopBusiness. No other business is touched.",
     request: z.object({}),
     response: z.object({
       ok: z.literal(true),
@@ -25038,74 +25738,21 @@ export const Actions = {
       businessId: number | null;
       itemCount: number;
     }> => {
-      const db = ctx.db<typeof schema>();
-      const existing = await db
-        .select()
-        .from(schema.bitBusiness)
-        .orderBy(asc(schema.bitBusiness.id));
-      const already = existing.find(
-        (b) => b.name.trim().toLowerCase() === "the daily scoop",
-      );
-      if (already) {
-        const count = await db
-          .select()
-          .from(schema.bitItems)
-          .where(eq(schema.bitItems.businessId, already.id));
-        return {
-          ok: true as const,
-          created: false,
-          businessId: already.id,
-          itemCount: count.length,
-        };
-      }
-      const inserted = await db
-        .insert(schema.bitBusiness)
-        .values({
-          businessType: "Ice Cream Shop",
-          customType: null,
-          name: "The Daily Scoop",
-          zonesJson: JSON.stringify(DAILY_SCOOP_CATEGORIES),
-          organizeBy: "category",
-          categoriesJson: JSON.stringify(DAILY_SCOOP_CATEGORIES),
-          freezersJson: JSON.stringify(["Dipping Cabinet", "Freezer Room"]),
-          colorsJson: JSON.stringify(DAILY_SCOOP_COLORS),
-          updatedAt: new Date(),
-        })
-        .returning({ id: schema.bitBusiness.id });
-      const biz = inserted[0];
-      if (!biz) throw new Error("seedDailyScoopBusiness: no business row");
-      const statements: BatchItem<"sqlite">[] = DAILY_SCOOP_ITEMS.map(
-        (t, i) =>
-          db.insert(schema.bitItems).values({
-            businessId: biz.id,
-            name: t[0],
-            category: t[1],
-            zone: t[1],
-            onHand: t[2],
-            unit: t[3],
-            par: t[4],
-            packSize: 1,
-            supplier: t[5],
-            sku: t[6],
-            tagsJson: JSON.stringify(t[7]),
-            sortOrder: i,
-          }),
-      );
-      const [first, ...rest] = statements;
-      if (first) await db.batch([first, ...rest]);
-      ctx.invalidateQueries();
+      // Retired (Derek, 2026-12-08): The Daily Scoop was removed
+      // from BIT for good — never recreate it.
+      void ctx;
       return {
         ok: true as const,
-        created: true,
-        businessId: biz.id,
-        itemCount: DAILY_SCOOP_ITEMS.length,
+        created: false,
+        businessId: null,
+        itemCount: 0,
       };
     },
   }),
 
   getBitAnalytics: defineAction({
     description:
-      "Reads one BIT business's analytics dataset (Alpha 0.76): the stored monthly results (days open, transactions, units sold, revenue, COGS, waste cost, gross and net profit, orders placed, stockout events, ending inventory value), the annual menu results, and the dataset summary (label, period, stockout lost revenue/units, notable waste breakdown, per-item unit costs). available is false when the business has no dataset — the Analytics tab exists only for businesses that do (today: The Daily Scoop, from the BIT Sim 01 simulation).",
+      "Reads one BIT business's analytics dataset (Alpha 0.76): the stored monthly results (days open, transactions, units sold, revenue, COGS, waste cost, gross and net profit, orders placed, stockout events, ending inventory value), the annual menu results, and the dataset summary (label, period, stockout lost revenue/units, notable waste breakdown, per-item unit costs). available is false when the business has no dataset on file. (The BIT Sim 01 dataset's business, The Daily Scoop, was removed at the user's direction on 2026-12-08; Ed's Real Scoop's Analytics tab shows its live state plus a client-side simulated sample toggle.)",
     request: z.object({ businessId: bitBusinessIdRequest }),
     response: z.object({
       available: z.boolean(),
@@ -25409,6 +26056,112 @@ export const Actions = {
         businessId: scoop.id,
         itemCount: SIM01_ITEMS.length,
         monthCount: SIM01_MONTHS.length,
+      };
+    },
+  }),
+
+  removeDailyScoopBusiness: defineAction({
+    description:
+      "Removes The Daily Scoop business from BIT entirely (Derek, 2026-12-08): deletes the business row and every row keyed to it across all BIT tables — items, rounds and count snapshots, stock events, waste and production logs, requisitions and their lines, the BIT Sim 01 analytics dataset (months, menu, summary), POS transactions / sync runs / mappings, manifest files / imports / scans and its Drive connection, suppliers and their orders / prices / sale scans, employees, certifications, time off and shifts. Idempotent: when no business named 'The Daily Scoop' exists it changes nothing and reports removed: false. No other business (TFS, Ed's Real Scoop, any other) is touched.",
+    request: z.object({}),
+    response: z.object({
+      ok: z.literal(true),
+      removed: z.boolean(),
+      businessId: z.number().nullable(),
+      deletedRows: z.number(),
+    }),
+    handler: async (
+      ctx,
+    ): Promise<{
+      ok: true;
+      removed: boolean;
+      businessId: number | null;
+      deletedRows: number;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const all = await db
+        .select()
+        .from(schema.bitBusiness)
+        .orderBy(asc(schema.bitBusiness.id));
+      const scoop = all.find(
+        (b) => b.name.trim().toLowerCase() === "the daily scoop",
+      );
+      if (!scoop) {
+        return {
+          ok: true as const,
+          removed: false,
+          businessId: null,
+          deletedRows: 0,
+        };
+      }
+      const bid = scoop.id;
+      // The business's uploaded SOG document bytes, if any, go
+      // with it (best-effort — the row deletes stand regardless).
+      if (scoop.sogBlobKey) {
+        try {
+          await ctx.blobs.delete(scoop.sogBlobKey);
+        } catch {
+          // Blob already gone — nothing to clean up.
+        }
+      }
+      // Every BIT table keyed by business_id. All of the
+      // business's child rows (requisition lines, employee
+      // certifications and time off included) carry the
+      // business_id themselves, so deleting by it is complete.
+      const tables = [
+        schema.bitRequisitionLines,
+        schema.bitRequisitions,
+        schema.bitCatalogue,
+        schema.bitRequisitionDraftExtras,
+        schema.bitItems,
+        schema.bitWasteLog,
+        schema.bitProductionLog,
+        schema.bitItemSnapshots,
+        schema.bitRounds,
+        schema.bitStockEvents,
+        schema.bitManifestImports,
+        schema.bitManifestFiles,
+        schema.bitDriveConnections,
+        schema.bitManifestScans,
+        schema.bitPosTransactions,
+        schema.bitPosSyncRuns,
+        schema.bitPosMappings,
+        schema.bitAnalyticsMonths,
+        schema.bitAnalyticsMenu,
+        schema.bitAnalyticsSummary,
+        schema.bitSupplierOrders,
+        schema.bitSupplierPrices,
+        schema.bitSupplierSaleScans,
+        schema.bitSuppliers,
+        schema.bitEmployeeCertifications,
+        schema.bitEmployeeTimeOff,
+        schema.bitEmployeeAvailabilityWeeks,
+        schema.bitShifts,
+        schema.bitEmployees,
+      ] as const;
+      let deletedRows = 0;
+      const statements: BatchItem<"sqlite">[] = [];
+      for (const t of tables) {
+        const rows = await db
+          .select({ id: t.id })
+          .from(t)
+          .where(eq(t.businessId, bid));
+        deletedRows += rows.length;
+        if (rows.length > 0) {
+          statements.push(db.delete(t).where(eq(t.businessId, bid)));
+        }
+      }
+      statements.push(
+        db.delete(schema.bitBusiness).where(eq(schema.bitBusiness.id, bid)),
+      );
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        removed: true,
+        businessId: bid,
+        deletedRows,
       };
     },
   }),
@@ -28023,7 +28776,7 @@ export const Actions = {
 
   completeBitSetup: defineAction({
     description:
-      "Finishes the BIT Business setup wizard by creating a BRAND-NEW business: stores the new business's profile (type, custom type for 'Other', name, the chosen categories — the only organizing concept — freezers, category colours) and seeds its inventory with the supplied starter-pack items already merged with any manifest lines confirmed in the wizard. Only the categories the user actually picked are stored, and only items in those categories are seeded — a completed setup stores exactly the picked set, nothing more. Setup is add-only (Alpha 0.88): it ALWAYS inserts a new business and returns its id; it never updates, replaces, or deletes an existing business's profile or inventory, and it never touches any household (HIT) data.",
+      "Finishes the BIT Business setup wizard by creating a BRAND-NEW business: stores the new business's profile (type, custom type for 'Other', name, the chosen categories — the only organizing concept — freezers, category colours) and seeds its inventory with the supplied starter-pack items already merged with any manifest lines confirmed in the wizard. Only the categories the user actually picked are stored, and only items in those categories are seeded — a completed setup stores exactly the picked set, nothing more. It also seeds a supplier profile (name only, with a note to add the real contact details) for every distinct external supplier the seeded items name — 'Made in-house' excluded — so the Suppliers book and the order email have the business's suppliers on file from day one. Setup is add-only (Alpha 0.88): it ALWAYS inserts a new business and returns its id; it never updates, replaces, or deletes an existing business's profile or inventory, and it never touches any household (HIT) data.",
     request: z.object({
       businessType: z.string().min(1).max(80),
       customType: z.string().max(120).nullable(),
@@ -28147,12 +28900,209 @@ export const Actions = {
           }),
         );
       });
+      // Supplier profiles for the suppliers the seeded items
+      // name (see the helper above): one name-only profile per
+      // distinct external supplier, so the Suppliers book is
+      // never empty behind a stocked inventory.
+      for (const supplierName of bitExternalSupplierNames(items)) {
+        statements.push(
+          db.insert(schema.bitSuppliers).values({
+            businessId,
+            name: supplierName,
+            notes: BIT_SEEDED_SUPPLIER_NOTE,
+          }),
+        );
+      }
       if (statements.length > 0) {
         const [first, ...rest] = statements;
         if (first) await db.batch([first, ...rest]);
       }
       ctx.invalidateQueries();
       return { ok: true as const, businessId, itemCount: items.length };
+    },
+  }),
+
+  createBitSampleBusiness: defineAction({
+    description:
+      "Creates a SAMPLE BIT business from the quick prospect intake (Derek, 2026-12-07 — the short set of questions on the Business page's Business profiles tab, built so a prospect can be shown their own setup in a couple of minutes). One call creates the whole sample alongside the existing businesses (add-only, like completeBitSetup — nothing existing is touched): the business profile (name, type, the areas they keep stock in — stored as the zone list and stamped on the seeded items — the stock categories they picked, category colours assigned from a fixed palette, freezer checks for any freezer area a food business named), the rough staff count as its team size, and the intake answers recorded on the business as its sampleIntake (order model — set pars or count what's needed — count and order frequency, staff count and roles) so the sample is always labelled as one. Their essential items are seeded on the active list at zero on-hand, tagged Essential (counts and pars are the business's to set at their first real count — none are invented). Their main suppliers become supplier profiles on the sample's Suppliers book, and each staff role they named becomes one clearly-labelled sample employee profile ('<Role> (sample)') on the Staff & Scheduling tab, ready to be renamed to the real person. Returns the new business id and what was created.",
+    request: z.object({
+      name: z.string().trim().min(1).max(120),
+      businessType: z.string().min(1).max(80),
+      customType: z.string().trim().max(120).nullable().default(null),
+      categories: z.array(z.string().trim().min(1).max(120)).min(1).max(24),
+      zones: z.array(z.string().trim().min(1).max(80)).max(16).default([]),
+      orderModel: z.enum(["pars", "count_needed"]),
+      suppliers: z
+        .array(z.string().trim().min(1).max(120))
+        .max(12)
+        .default([]),
+      countFrequency: z.string().trim().min(1).max(60),
+      orderFrequency: z.string().trim().min(1).max(60),
+      staffCount: z.string().trim().max(60).nullable().default(null),
+      staffRoles: z
+        .array(z.string().trim().min(1).max(60))
+        .max(12)
+        .default([]),
+      essentials: z
+        .array(
+          z.object({
+            name: z.string().trim().min(1).max(200),
+            category: z.string().trim().min(1).max(120),
+          }),
+        )
+        .max(30)
+        .default([]),
+    }),
+    response: z.object({
+      ok: z.literal(true),
+      businessId: z.number(),
+      itemCount: z.number(),
+      supplierCount: z.number(),
+      roleCount: z.number(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: true;
+      businessId: number;
+      itemCount: number;
+      supplierCount: number;
+      roleCount: number;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const dedupe = (list: string[]): string[] => {
+        const seen = new Set<string>();
+        const out: string[] = [];
+        for (const v of list) {
+          const t = v.trim();
+          if (t && !seen.has(t.toLowerCase())) {
+            seen.add(t.toLowerCase());
+            out.push(t);
+          }
+        }
+        return out;
+      };
+      const categories = dedupe(args.categories);
+      const zones = dedupe(args.zones);
+      const suppliers = dedupe(args.suppliers);
+      const roles = dedupe(args.staffRoles);
+      const categorySet = new Set(
+        categories.map((c) => c.toLowerCase()),
+      );
+      const seenItems = new Set<string>();
+      const essentials = args.essentials.filter((it) => {
+        const key = it.name.trim().toLowerCase();
+        if (!key || seenItems.has(key)) return false;
+        seenItems.add(key);
+        return true;
+      });
+      const palette = [
+        "#538d66",
+        "#a18449",
+        "#5d7d9d",
+        "#b0614f",
+        "#876da1",
+        "#478a81",
+        "#7d9d5d",
+        "#9d5d7d",
+      ];
+      const colors: Record<string, string> = {};
+      categories.forEach((c, i) => {
+        colors[c] = palette[i % palette.length] ?? "#538d66";
+      });
+      // Freezer checks: a food business that named a freezer
+      // among its areas gets those areas as its freezer list —
+      // the same rule the wizard applies, from their own answer.
+      const freezers = isBitFoodAndBeverageType(args.businessType)
+        ? zones.filter((z) => /freezer/i.test(z))
+        : [];
+      const intake: BitSampleIntake = {
+        orderModel: args.orderModel,
+        countFrequency: args.countFrequency,
+        orderFrequency: args.orderFrequency,
+        staffCount: args.staffCount?.trim() ? args.staffCount.trim() : null,
+        staffRoles: roles,
+        createdAt: new Date().toISOString(),
+      };
+      const insertedBiz = await db
+        .insert(schema.bitBusiness)
+        .values({
+          businessType: args.businessType,
+          customType:
+            args.businessType === "Other"
+              ? args.customType?.trim()
+                ? args.customType.trim()
+                : null
+              : null,
+          name: args.name.trim(),
+          teamSize: intake.staffCount,
+          zonesJson: JSON.stringify(zones.length > 0 ? zones : categories),
+          organizeBy: "category" as const,
+          categoriesJson: JSON.stringify(categories),
+          freezersJson: JSON.stringify(freezers),
+          colorsJson: JSON.stringify(colors),
+          sampleIntakeJson: JSON.stringify(intake),
+          updatedAt: new Date(),
+        })
+        .returning({ id: schema.bitBusiness.id });
+      const row = insertedBiz[0];
+      if (!row)
+        throw new Error("createBitSampleBusiness: no business row");
+      const businessId = row.id;
+      const firstZone = zones[0] ?? categories[0] ?? "Main Area";
+      const statements: BatchItem<"sqlite">[] = [];
+      essentials.forEach((it, i) => {
+        const category = categorySet.has(it.category.trim().toLowerCase())
+          ? it.category.trim()
+          : (categories[0] ?? "General");
+        statements.push(
+          db.insert(schema.bitItems).values({
+            businessId,
+            name: it.name.trim(),
+            category,
+            zone: firstZone,
+            onHand: 0,
+            unit: "units",
+            par: 0,
+            packSize: 1,
+            supplier: null,
+            sku: null,
+            tagsJson: JSON.stringify(["Essential"]),
+            onList: 1,
+            sortOrder: i,
+          }),
+        );
+      });
+      for (const name of suppliers) {
+        statements.push(
+          db.insert(schema.bitSuppliers).values({ businessId, name }),
+        );
+      }
+      for (const role of roles) {
+        statements.push(
+          db.insert(schema.bitEmployees).values({
+            businessId,
+            name: `${role} (sample)`,
+            rolesJson: JSON.stringify([role]),
+            notes:
+              "Sample profile from the quick intake — rename it to the real person and add their contact details and availability.",
+            availabilityJson: "{}",
+          }),
+        );
+      }
+      if (statements.length > 0) {
+        const [first, ...rest] = statements;
+        if (first) await db.batch([first, ...rest]);
+      }
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        businessId,
+        itemCount: essentials.length,
+        supplierCount: suppliers.length,
+        roleCount: roles.length,
+      };
     },
   }),
 
@@ -28322,6 +29272,14 @@ export const Actions = {
           });
         }
       }
+      if (item && newOnHand !== item.onHand) {
+        await logBitDiagnostic(ctx, {
+          businessId: item.businessId,
+          kind: args.viaVoice ? "count_changed_voice" : "count_changed",
+          message: `Count changed: ${item.name} ${item.onHand} → ${newOnHand} ${item.unit}.`,
+          detail: { itemId: item.id, from: item.onHand, to: newOnHand },
+        });
+      }
       ctx.invalidateQueries();
       return { ok: true as const };
         }),
@@ -28479,12 +29437,12 @@ export const Actions = {
 
   logBitWaste: defineAction({
     description:
-      "Records one waste entry for a Restaurant-profile business (Alpha 0.75 waste log): the quantity is deducted from the item's on-hand count (never below zero) and the entry — item, quantity, reason (Spoilage / Expired / Breakage / Other) — is kept in the business's waste history. Businesses without the waste-log profile are refused and nothing is saved or deducted.",
+      "Records one waste entry for a waste-log-profile business (Alpha 0.75 waste log — Restaurant, Independent Restaurant and Ice Cream Shop profiles): the quantity is deducted from the item's on-hand count (never below zero) and the entry — item, quantity, reason (Spoilage / Expired / Breakage / Other, plus the ice-cream reasons Overproduction / Past its best / Melted / Dropped/damaged / Freezer failure that the waste log offers on Ice Cream Shop businesses) — is kept in the business's waste history. Businesses without the waste-log profile are refused and nothing is saved or deducted.",
     request: z.object({
       businessId: bitBusinessIdRequest,
       itemId: z.number().int().positive(),
       quantity: z.number().int().min(1).max(100000),
-      reason: z.enum(["Spoilage", "Expired", "Breakage", "Other"]),
+      reason: z.enum(BIT_WASTE_REASONS),
     }),
     response: z.object({
       ok: z.boolean(),
@@ -28551,6 +29509,12 @@ export const Actions = {
         // Undo restores exactly this.
         stockDeducted: item.onHand - onHand,
       });
+      await logBitDiagnostic(ctx, {
+        businessId: biz.id,
+        kind: "waste_logged",
+        message: `Waste logged: ${item.name} −${args.quantity} ${item.unit} (${args.reason}).`,
+        detail: { itemId: item.id, quantity: args.quantity, reason: args.reason },
+      });
       ctx.invalidateQueries();
       return { ok: true, error: null, onHand };
     },
@@ -28566,6 +29530,142 @@ export const Actions = {
       onHand: z.number().nullable(),
     }),
     handler: async (ctx, args) => await performUndoBitWaste(ctx, args.id),
+  }),
+
+  logBitProduction: defineAction({
+    description:
+      "Records one production batch for a make-in-house business (production & batch log, Derek 2026-12-08 — Ice Cream Shop and Bakery needs profiles): the batch's yield is ADDED to the item's on-hand count (rounded the way the business counts) and the entry — item, date made, yield, batch size, ingredients used, notes, and the optional batch cost (what the batch cost to make, in dollars; Derek, 2026-12-08) — is kept in the business's batch history in the Inventory tab. Businesses without the production-log profile are refused and nothing is saved or added.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      itemId: z.number().int().positive(),
+      // The day the batch was made ("YYYY-MM-DD") — chosen by
+      // the user, so a batch can be logged after the fact.
+      madeOn: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
+      yieldQty: z.number().min(0.01).max(100000),
+      batchSize: z.string().trim().max(120).nullable().optional(),
+      ingredients: z.string().trim().max(2000).nullable().optional(),
+      notes: z.string().trim().max(500).nullable().optional(),
+      // What the batch cost to make, in dollars (Derek,
+      // 2026-12-08) — optional; feeds the Analytics
+      // cost-per-unit chart (batch cost ÷ yield).
+      batchCost: z.number().min(0).max(1000000).nullable().optional(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+      onHand: z.number().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: boolean;
+      error: string | null;
+      onHand: number | null;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) {
+        return {
+          ok: false,
+          error: "Set up the business before logging a batch.",
+          onHand: null,
+        };
+      }
+      const profile = bitNeedsProfileFor(biz.businessType);
+      if (!profile.productionLog) {
+        return {
+          ok: false,
+          error: "This business doesn't have a production log.",
+          onHand: null,
+        };
+      }
+      // Reject impossible dates (e.g. 2026-02-31) the regex lets
+      // through: parse and compare the round-trip.
+      const parsed = new Date(`${args.madeOn}T00:00:00`);
+      if (
+        Number.isNaN(parsed.getTime()) ||
+        parsed.toISOString().slice(0, 10) !== args.madeOn
+      ) {
+        return {
+          ok: false,
+          error: "That isn't a real calendar date.",
+          onHand: null,
+        };
+      }
+      const itemRows = await db
+        .select()
+        .from(schema.bitItems)
+        .where(
+          and(
+            eq(schema.bitItems.id, args.itemId),
+            eq(schema.bitItems.businessId, biz.id),
+          ),
+        );
+      const item = itemRows[0];
+      if (!item) {
+        return {
+          ok: false,
+          error: "That item isn't in this business's inventory.",
+          onHand: null,
+        };
+      }
+      const added = bitRoundCount(profile, args.yieldQty);
+      if (!(added > 0)) {
+        return {
+          ok: false,
+          error: "Enter a yield above zero.",
+          onHand: null,
+        };
+      }
+      const onHand = item.onHand + added;
+      await db
+        .update(schema.bitItems)
+        .set({ onHand })
+        .where(eq(schema.bitItems.id, item.id));
+      const { role } = await loadAccountSettings(ctx);
+      await db.insert(schema.bitProductionLog).values({
+        businessId: biz.id,
+        itemId: item.id,
+        itemName: item.name,
+        unit: item.unit,
+        yieldQty: added,
+        batchSize: args.batchSize?.trim() ? args.batchSize.trim() : null,
+        ingredients: args.ingredients?.trim()
+          ? args.ingredients.trim()
+          : null,
+        notes: args.notes?.trim() ? args.notes.trim() : null,
+        batchCost: args.batchCost ?? null,
+        madeOn: args.madeOn,
+        actor: role,
+        // The amount actually added (the profile's rounding can
+        // change it) — the entry's Undo removes exactly this.
+        stockAdded: added,
+      });
+      await logBitDiagnostic(ctx, {
+        businessId: biz.id,
+        kind: "production_logged",
+        message: `Batch logged: ${item.name} +${added} ${item.unit} (made ${args.madeOn})${args.batchCost != null ? `, batch cost $${args.batchCost}` : ""}.`,
+        detail: { itemId: item.id, yieldQty: added, batchCost: args.batchCost ?? null },
+      });
+      ctx.invalidateQueries();
+      return { ok: true, error: null, onHand };
+    },
+  }),
+
+  undoBitProduction: defineAction({
+    description:
+      "Undoes one BIT production & batch log entry: takes back exactly the yield the entry added to the item's on-hand count (never below zero — some of the batch may already have been sold) and marks the entry undone — it stays in the batch history, marked Undone. An already-undone entry reports an error and changes nothing; if the item itself is gone, the entry is still marked undone and no stock is removed.",
+    request: z.object({ id: z.number().int().positive() }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+      onHand: z.number().nullable(),
+    }),
+    handler: async (ctx, args) =>
+      await performUndoBitProduction(ctx, args.id),
   }),
 
   renameBitCategory: defineAction({
@@ -29124,6 +30224,12 @@ export const Actions = {
           const [nFirst, ...nRest] = needStatements;
           if (nFirst) await db.batch([nFirst, ...nRest]);
         }
+        await logBitDiagnostic(ctx, {
+          businessId: scopeBiz.id,
+          kind: "round_finished",
+          message: `Check finished by ${args.counterName.trim()} — ${neededItems.length} item(s) flagged as needed for the order.`,
+          detail: { roundId: needRound.id, needed: neededItems.length, total: needTotal },
+        });
         ctx.invalidateQueries();
         return {
           ok: true as const,
@@ -29272,6 +30378,12 @@ export const Actions = {
       for (const ci of countedItems) {
         ci.snapshotId = snapshotIdByItem.get(ci.itemId) ?? 0;
       }
+      await logBitDiagnostic(ctx, {
+        businessId: scopeBiz?.id ?? 1,
+        kind: "round_finished",
+        message: `Check finished by ${args.counterName.trim()} — ${counted} of ${scope.length} counted, ${variances.length} variance(s).`,
+        detail: { roundId: round.id, counted, total: scope.length, variances: variances.length },
+      });
       ctx.invalidateQueries();
       return {
         ok: true as const,
@@ -29510,7 +30622,7 @@ export const Actions = {
 
   getBitTrends: defineAction({
     description:
-      "Reads the BIT Trends view data for one business (Alpha 0.79): the per-item count history collected by finishBitRound (bit_item_snapshots — one row per counted item per finished check, starting with the first check finished after Alpha 0.79; nothing is backfilled) plus the dated stock events logged outside checks (bit_stock_events). Per item it returns its checks over time (book, counted, par at the time), total usage between checks (previous count + stock-in events − current count, summed over consecutive check pairs), how many checks varied from book, how many checks landed at or below par, and a par suggestion (the largest single between-checks usage, rounded up — a suggestion only, never applied). hasHistory is false until the first check is finished, and the client shows an honest empty state. Alpha 0.82: each check entry also carries its recorded variance reason and recount flag, and the repeated-variances list carries each item's recorded reasons with counts. Alpha 0.84: each item also carries a days-of-cover forecast when it honestly can have one — at least two counts on different days (UTC calendar days between the first and last count) and positive total usage over that span: avgDailyUsage = usageTotal ÷ span days, daysOfCover = the item's current on-hand ÷ avgDailyUsage, runOutDate = today (UTC) + days of cover rounded to whole days, as a YYYY-MM-DD key. Items with zero or negative recorded usage, or whose current on-hand is unknown (item since removed), get forecast null — never an infinite cover. notEnoughHistory counts the items whose counts span fewer than two different days, so the client can say so in one quiet line.",
+      "Reads the BIT Trends view data for one business (Alpha 0.79): the per-item count history collected by finishBitRound (bit_item_snapshots — one row per counted item per finished check, starting with the first check finished after Alpha 0.79; nothing is backfilled) plus the dated stock events logged outside checks (bit_stock_events). Per item it returns its checks over time (book, counted, par at the time), total usage between checks (previous count + stock-in events − current count, summed over consecutive check pairs), how many checks varied from book, how many checks landed at or below par, and a par suggestion (the largest single between-checks usage, rounded up — a suggestion only, never applied). hasHistory is false until the first check is finished, and the client shows an honest empty state. Alpha 0.82: each check entry also carries its recorded variance reason and recount flag, and the repeated-variances list carries each item's recorded reasons with counts. Alpha 0.84: each item also carries a days-of-cover forecast when it honestly can have one — at least two counts on different days (UTC calendar days between the first and last count) and positive total usage over that span: avgDailyUsage = usageTotal ÷ span days, daysOfCover = the item's current on-hand ÷ avgDailyUsage, runOutDate = today (UTC) + days of cover rounded to whole days, as a YYYY-MM-DD key. Items with zero or negative recorded usage, or whose current on-hand is unknown (item since removed), get forecast null — never an infinite cover. notEnoughHistory counts the items whose counts span fewer than two different days, so the client can say so in one quiet line. Production wiring (Derek, 2026-12-08): a batch's yield is stock-in for its item exactly like a stock event (it lands on on-hand when the batch is logged), so usage between checks for a produced item counts the batches logged in the window — otherwise what was scooped reads low by exactly what was made, and its forecast cover reads high. The response also carries a production block: the business's batch log (undone entries excluded) as Monday-start (UTC) weekly production (by the day each batch was made), the produced items' usage between checks attributed to the week of each pair's later check (that week's scooped; null until such a check exists), and per produced item its batches, total yield, last day made, current on-hand, total scooped between checks (null until it has two checks), days-of-cover forecast (null when it cannot honestly be forecast) and cost per unit of yield (the batch costs recorded in the log ÷ the yield of the batches that carried one; null until a batch records a cost — Derek, 2026-12-08) — the feed the Analytics manager charts draw from.",
     request: z.object({
       businessId: bitBusinessIdRequest,
     }),
@@ -29556,6 +30668,46 @@ export const Actions = {
       // (Alpha 0.84) — counted so the client can note them in one
       // quiet line instead of per-item noise.
       notEnoughHistory: z.number(),
+      // Production wiring (Derek, 2026-12-08): the business's
+      // production & batch log joined to the check history
+      // above — the feed the Analytics manager charts draw
+      // from. Weeks are Monday-start (UTC) buckets of the day
+      // each batch was made; a week's scooped is the usage
+      // between checks of the produced items whose later check
+      // fell in that week (null until such a check exists).
+      production: z.object({
+        hasEntries: z.boolean(),
+        totalBatches: z.number(),
+        totalYield: z.number(),
+        weeks: z.array(
+          z.object({
+            weekStart: z.string(),
+            produced: z.number(),
+            batches: z.number(),
+            scooped: z.number().nullable(),
+          }),
+        ),
+        flavours: z.array(
+          z.object({
+            itemId: z.number().nullable(),
+            name: z.string(),
+            unit: z.string(),
+            batches: z.number(),
+            producedTotal: z.number(),
+            lastMadeOn: z.string(),
+            onHand: z.number().nullable(),
+            scoopedTotal: z.number().nullable(),
+            daysOfCover: z.number().nullable(),
+            // Cost per unit of yield (Derek, 2026-12-08): the
+            // total batch cost recorded for this flavour ÷ the
+            // total yield of the batches that carried a cost —
+            // the feed the Cost per tub chart draws. Null until
+            // at least one of the flavour's batches records a
+            // batch cost.
+            costPerUnit: z.number().nullable(),
+          }),
+        ),
+      }),
       repeatVariances: z.array(
         z.object({
           name: z.string(),
@@ -29582,9 +30734,17 @@ export const Actions = {
           repeatVariances: [],
           mostBelowPar: [],
           notEnoughHistory: 0,
+          production: {
+            hasEntries: false,
+            totalBatches: 0,
+            totalYield: 0,
+            weeks: [],
+            flavours: [],
+          },
         };
       }
-      const [snapshotRows, eventRows, itemRows] = await Promise.all([
+      const [snapshotRows, eventRows, itemRows, productionRows] =
+        await Promise.all([
         db
           .select()
           .from(schema.bitItemSnapshots)
@@ -29605,6 +30765,14 @@ export const Actions = {
           .select()
           .from(schema.bitItems)
           .where(eq(schema.bitItems.businessId, biz.id)),
+        db
+          .select()
+          .from(schema.bitProductionLog)
+          .where(eq(schema.bitProductionLog.businessId, biz.id))
+          .orderBy(
+            asc(schema.bitProductionLog.madeOn),
+            asc(schema.bitProductionLog.id),
+          ),
       ]);
       const currentParById = new Map(itemRows.map((r) => [r.id, r.par]));
       const onHandById = new Map(itemRows.map((r) => [r.id, r.onHand]));
@@ -29635,6 +30803,47 @@ export const Actions = {
         if (list) list.push(e);
         else eventsByItemId.set(e.itemId, [e]);
       }
+      // Production & batch log (wiring, Derek 2026-12-08): an
+      // undone batch had its yield taken back off stock, so it
+      // plays no part here either. A batch's yield is stock-in
+      // for its item exactly like a stock event — it lands on
+      // the item when the batch is logged (its createdAt),
+      // whatever day the batch was made (its madeOn).
+      const liveProduction = productionRows.filter((r) => r.undone === 0);
+      const productionByItemId = new Map<number, typeof liveProduction>();
+      const productionByItemName = new Map<string, typeof liveProduction>();
+      for (const p of liveProduction) {
+        if (p.itemId != null) {
+          const list = productionByItemId.get(p.itemId);
+          if (list) list.push(p);
+          else productionByItemId.set(p.itemId, [p]);
+        } else {
+          const list = productionByItemName.get(p.itemName);
+          if (list) list.push(p);
+          else productionByItemName.set(p.itemName, [p]);
+        }
+      }
+      const productionItemKeys = new Set<string>(
+        liveProduction.map((p) =>
+          p.itemId != null ? `id:${p.itemId}` : `name:${p.itemName}`,
+        ),
+      );
+      // Monday-start (UTC) week bucket key for a date.
+      const weekStartOf = (d: Date): string => {
+        const dayMs = Date.UTC(
+          d.getUTCFullYear(),
+          d.getUTCMonth(),
+          d.getUTCDate(),
+        );
+        const dow = new Date(dayMs).getUTCDay();
+        return new Date(dayMs - ((dow + 6) % 7) * 86_400_000)
+          .toISOString()
+          .slice(0, 10);
+      };
+      // Scooped per week for produced items, accumulated by the
+      // interval loop below: a check pair's usage is attributed
+      // to the week of its later check.
+      const scoopedByWeek = new Map<string, number>();
       const items = [...snapsByKey.values()].map((snaps) => {
         const first = snaps[0];
         const itemId = first?.itemId ?? null;
@@ -29671,6 +30880,18 @@ export const Actions = {
         // count. Stock events are matched by timestamp window.
         const itemEvents =
           itemId != null ? (eventsByItemId.get(itemId) ?? []) : [];
+        // Batches logged between two checks are stock-in too:
+        // the yield was added to on-hand when the batch was
+        // logged, so usage between the checks must count it or
+        // a produced item's usage (what was scooped) reads low
+        // by exactly what was made in the window.
+        const itemProduction =
+          itemId != null
+            ? (productionByItemId.get(itemId) ?? [])
+            : (productionByItemName.get(first?.itemName ?? "") ?? []);
+        const isProduced = productionItemKeys.has(
+          itemId != null ? `id:${itemId}` : `name:${first?.itemName ?? ""}`,
+        );
         let usageTotal = 0;
         let maxUsage: number | null = null;
         let intervals = 0;
@@ -29686,10 +30907,20 @@ export const Actions = {
               return t > from && t <= to;
             })
             .reduce((sum, e) => sum + e.delta, 0);
-          const usage = prev.counted + stockIn - next.counted;
+          const producedIn = itemProduction
+            .filter((p) => {
+              const t = p.createdAt.getTime();
+              return t > from && t <= to;
+            })
+            .reduce((sum, p) => sum + p.yieldQty, 0);
+          const usage = prev.counted + stockIn + producedIn - next.counted;
           usageTotal += usage;
           maxUsage = maxUsage == null ? usage : Math.max(maxUsage, usage);
           intervals += 1;
+          if (isProduced) {
+            const wk = weekStartOf(next.createdAt);
+            scoopedByWeek.set(wk, (scoopedByWeek.get(wk) ?? 0) + usage);
+          }
         }
         // Days-of-cover forecast (Alpha 0.84). Honest gates: the
         // counts must span at least two different days (UTC
@@ -29774,13 +31005,3873 @@ export const Actions = {
       const notEnoughHistory = items.filter(
         (i) => !i.enoughHistory,
       ).length;
+      // The production block the manager charts draw from:
+      // weekly production from the log's made-on days, joined
+      // with each produced item's check usage and forecast
+      // computed above.
+      const trendsByKey = new Map(
+        items.map((i) => [
+          i.itemId != null ? `id:${i.itemId}` : `name:${i.name}`,
+          i,
+        ]),
+      );
+      const flavourGroups = new Map<
+        string,
+        {
+          itemId: number | null;
+          name: string;
+          unit: string;
+          batches: number;
+          producedTotal: number;
+          lastMadeOn: string;
+          // Batch-cost totals (Derek, 2026-12-08): summed only
+          // over the batches that recorded a cost, with the
+          // yield of those same batches, so costPerUnit divides
+          // like by like.
+          costTotal: number;
+          costedYield: number;
+        }
+      >();
+      const producedByWeek = new Map<
+        string,
+        { produced: number; batches: number }
+      >();
+      for (const p of liveProduction) {
+        const key =
+          p.itemId != null ? `id:${p.itemId}` : `name:${p.itemName}`;
+        const g = flavourGroups.get(key);
+        if (g) {
+          g.batches += 1;
+          g.producedTotal += p.yieldQty;
+          g.name = p.itemName;
+          g.unit = p.unit;
+          if (p.madeOn > g.lastMadeOn) g.lastMadeOn = p.madeOn;
+          if (p.batchCost != null) {
+            g.costTotal += p.batchCost;
+            g.costedYield += p.yieldQty;
+          }
+        } else {
+          flavourGroups.set(key, {
+            itemId: p.itemId,
+            name: p.itemName,
+            unit: p.unit,
+            batches: 1,
+            producedTotal: p.yieldQty,
+            lastMadeOn: p.madeOn,
+            costTotal: p.batchCost ?? 0,
+            costedYield: p.batchCost != null ? p.yieldQty : 0,
+          });
+        }
+        const [py = 0, pm = 1, pd = 1] = p.madeOn.split("-").map(Number);
+        const wk = weekStartOf(new Date(Date.UTC(py, pm - 1, pd)));
+        const w = producedByWeek.get(wk);
+        if (w) {
+          w.produced += p.yieldQty;
+          w.batches += 1;
+        } else {
+          producedByWeek.set(wk, { produced: p.yieldQty, batches: 1 });
+        }
+      }
+      const productionFlavours = [...flavourGroups.values()]
+        .map((g) => {
+          const t = trendsByKey.get(
+            g.itemId != null ? `id:${g.itemId}` : `name:${g.name}`,
+          );
+          return {
+            itemId: g.itemId,
+            name: g.name,
+            unit: g.unit,
+            batches: g.batches,
+            producedTotal: g.producedTotal,
+            lastMadeOn: g.lastMadeOn,
+            onHand:
+              g.itemId != null ? (onHandById.get(g.itemId) ?? null) : null,
+            scoopedTotal: t && t.intervals > 0 ? t.usageTotal : null,
+            daysOfCover: t?.forecast ? t.forecast.daysOfCover : null,
+            costPerUnit:
+              g.costedYield > 0 ? g.costTotal / g.costedYield : null,
+          };
+        })
+        .sort((a, b) => b.producedTotal - a.producedTotal);
+      const weekKeys = new Set<string>([
+        ...producedByWeek.keys(),
+        ...scoopedByWeek.keys(),
+      ]);
+      const productionWeeks = [...weekKeys]
+        .sort()
+        .slice(-52)
+        .map((wk) => ({
+          weekStart: wk,
+          produced: producedByWeek.get(wk)?.produced ?? 0,
+          batches: producedByWeek.get(wk)?.batches ?? 0,
+          scooped: scoopedByWeek.has(wk)
+            ? (scoopedByWeek.get(wk) ?? 0)
+            : null,
+        }));
+      const production = {
+        hasEntries: liveProduction.length > 0,
+        totalBatches: liveProduction.length,
+        totalYield: liveProduction.reduce((s, p) => s + p.yieldQty, 0),
+        weeks: productionWeeks,
+        flavours: productionFlavours,
+      };
       return {
         hasHistory: snapshotRows.length > 0,
         items: items.map(({ enoughHistory: _enoughHistory, ...rest }) => rest),
         repeatVariances,
         mostBelowPar,
         notEnoughHistory,
+        production,
       };
+    },
+  }),
+
+  getBitSuppliers: defineAction({
+    description:
+      "Reads the BIT Suppliers tab for one business (Derek, 2026-12-07): the stored supplier profiles (contact, lead time, notes), every supplier order on record (order date, expected and actual delivery dates, status, total), the dated per-item price log (the price-fluctuation history), and the recorded sale scans (sale vs regular price with a validity window). It also returns the supplier names already named on the business's inventory items that have no profile yet, so the tab can offer them as one-tap adds. Nothing is invented: a business with no supplier records gets empty lists and an honest empty state.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+    }),
+    response: z.object({
+      suppliers: z.array(
+        z.object({
+          id: z.number(),
+          name: z.string(),
+          contactName: z.string().nullable(),
+          email: z.string().nullable(),
+          phone: z.string().nullable(),
+          website: z.string().nullable(),
+          notes: z.string().nullable(),
+          leadTimeDays: z.number().nullable(),
+        }),
+      ),
+      orders: z.array(
+        z.object({
+          id: z.number(),
+          supplierId: z.number().nullable(),
+          supplierName: z.string(),
+          orderDate: z.string(),
+          expectedDate: z.string().nullable(),
+          deliveredDate: z.string().nullable(),
+          status: z.enum([
+            "ordered",
+            "in_transit",
+            "delivered",
+            "cancelled",
+          ]),
+          total: z.number().nullable(),
+          notes: z.string().nullable(),
+        }),
+      ),
+      prices: z.array(
+        z.object({
+          id: z.number(),
+          supplierId: z.number().nullable(),
+          supplierName: z.string(),
+          itemName: z.string(),
+          price: z.number(),
+          unit: z.string(),
+          recordedDate: z.string(),
+          note: z.string().nullable(),
+        }),
+      ),
+      saleScans: z.array(
+        z.object({
+          id: z.number(),
+          supplierId: z.number().nullable(),
+          supplierName: z.string(),
+          itemName: z.string().nullable(),
+          title: z.string(),
+          salePrice: z.number().nullable(),
+          regularPrice: z.number().nullable(),
+          validFrom: z.string().nullable(),
+          validTo: z.string().nullable(),
+          note: z.string().nullable(),
+        }),
+      ),
+      suggestedNames: z.array(z.string()),
+    }),
+    handler: async (ctx, args) => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      const empty = {
+        suppliers: [],
+        orders: [],
+        prices: [],
+        saleScans: [],
+        suggestedNames: [],
+      };
+      if (!biz) return empty;
+      const [supplierRows, orderRows, priceRows, scanRows, itemRows] =
+        await Promise.all([
+          db
+            .select()
+            .from(schema.bitSuppliers)
+            .where(eq(schema.bitSuppliers.businessId, biz.id))
+            .orderBy(asc(schema.bitSuppliers.name)),
+          db
+            .select()
+            .from(schema.bitSupplierOrders)
+            .where(eq(schema.bitSupplierOrders.businessId, biz.id))
+            .orderBy(
+              desc(schema.bitSupplierOrders.orderDate),
+              desc(schema.bitSupplierOrders.id),
+            ),
+          db
+            .select()
+            .from(schema.bitSupplierPrices)
+            .where(eq(schema.bitSupplierPrices.businessId, biz.id))
+            .orderBy(
+              desc(schema.bitSupplierPrices.recordedDate),
+              desc(schema.bitSupplierPrices.id),
+            ),
+          db
+            .select()
+            .from(schema.bitSupplierSaleScans)
+            .where(eq(schema.bitSupplierSaleScans.businessId, biz.id))
+            .orderBy(desc(schema.bitSupplierSaleScans.id)),
+          db
+            .select()
+            .from(schema.bitItems)
+            .where(eq(schema.bitItems.businessId, biz.id)),
+        ]);
+      const known = new Set(
+        supplierRows.map((s) => s.name.trim().toLowerCase()),
+      );
+      const suggested = new Set<string>();
+      for (const it of itemRows) {
+        const name = it.supplier?.trim();
+        if (!name) continue;
+        // "Made in-house" is production, not a supplier — never
+        // suggested as a profile to add.
+        if (name.toLowerCase() === "made in-house") continue;
+        if (!known.has(name.toLowerCase())) suggested.add(name);
+      }
+      return {
+        suppliers: supplierRows.map((s) => ({
+          id: s.id,
+          name: s.name,
+          contactName: s.contactName,
+          email: s.email,
+          phone: s.phone,
+          website: s.website,
+          notes: s.notes,
+          leadTimeDays: s.leadTimeDays,
+        })),
+        orders: orderRows.map((o) => ({
+          id: o.id,
+          supplierId: o.supplierId,
+          supplierName: o.supplierName,
+          orderDate: o.orderDate,
+          expectedDate: o.expectedDate,
+          deliveredDate: o.deliveredDate,
+          status: o.status,
+          total: o.total,
+          notes: o.notes,
+        })),
+        prices: priceRows.map((p) => ({
+          id: p.id,
+          supplierId: p.supplierId,
+          supplierName: p.supplierName,
+          itemName: p.itemName,
+          price: p.price,
+          unit: p.unit,
+          recordedDate: p.recordedDate,
+          note: p.note,
+        })),
+        saleScans: scanRows.map((s) => ({
+          id: s.id,
+          supplierId: s.supplierId,
+          supplierName: s.supplierName,
+          itemName: s.itemName,
+          title: s.title,
+          salePrice: s.salePrice,
+          regularPrice: s.regularPrice,
+          validFrom: s.validFrom,
+          validTo: s.validTo,
+          note: s.note,
+        })),
+        suggestedNames: [...suggested].sort((a, b) =>
+          a.localeCompare(b),
+        ),
+      };
+    },
+  }),
+
+  saveBitSupplier: defineAction({
+    description:
+      "Creates or edits one BIT supplier profile (the Suppliers tab): name (unique per business, case-insensitively — renaming onto another supplier is refused), contact name, email, phone, website, typical lead time in days, and notes. Pass id null to create. Renaming a supplier also renames it on the business's inventory items and on its order / price / sale-scan records, so the whole book stays under the one name.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      id: z.number().int().positive().nullable(),
+      name: z.string().trim().min(1).max(120),
+      contactName: z.string().trim().max(120).nullable().default(null),
+      email: z.string().trim().max(200).nullable().default(null),
+      phone: z.string().trim().max(60).nullable().default(null),
+      website: z.string().trim().max(300).nullable().default(null),
+      notes: z.string().trim().max(1000).nullable().default(null),
+      leadTimeDays: z
+        .number()
+        .int()
+        .min(0)
+        .max(365)
+        .nullable()
+        .default(null),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      id: z.number().nullable(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; id: number | null; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) {
+        return {
+          ok: false,
+          id: null,
+          error: "Set up the business before adding suppliers.",
+        };
+      }
+      const name = args.name.trim();
+      const existing = await db
+        .select()
+        .from(schema.bitSuppliers)
+        .where(eq(schema.bitSuppliers.businessId, biz.id));
+      const clash = existing.some(
+        (s) =>
+          s.id !== args.id &&
+          s.name.trim().toLowerCase() === name.toLowerCase(),
+      );
+      if (clash) {
+        return {
+          ok: false,
+          id: null,
+          error: `A supplier named “${name}” is already on file.`,
+        };
+      }
+      const clean = (v: string | null | undefined) =>
+        v?.trim() ? v.trim() : null;
+      const values = {
+        name,
+        contactName: clean(args.contactName),
+        email: clean(args.email),
+        phone: clean(args.phone),
+        website: clean(args.website),
+        notes: clean(args.notes),
+        leadTimeDays: args.leadTimeDays,
+      };
+      if (args.id == null) {
+        const inserted = await db
+          .insert(schema.bitSuppliers)
+          .values({ businessId: biz.id, ...values })
+          .returning({ id: schema.bitSuppliers.id });
+        const row = inserted[0];
+        if (!row) throw new Error("saveBitSupplier: insert returned no rows");
+        ctx.invalidateQueries();
+        return { ok: true, id: row.id, error: null };
+      }
+      const current = existing.find((s) => s.id === args.id);
+      if (!current) {
+        return { ok: false, id: null, error: "That supplier isn't on file." };
+      }
+      const statements: BatchItem<"sqlite">[] = [
+        db
+          .update(schema.bitSuppliers)
+          .set({ ...values, updatedAt: new Date() })
+          .where(eq(schema.bitSuppliers.id, current.id)),
+      ];
+      // A rename carries through everything filed under the old
+      // name, so items, orders, prices and scans stay together.
+      if (current.name !== name) {
+        statements.push(
+          db
+            .update(schema.bitItems)
+            .set({ supplier: name })
+            .where(
+              and(
+                eq(schema.bitItems.businessId, biz.id),
+                eq(schema.bitItems.supplier, current.name),
+              ),
+            ),
+          db
+            .update(schema.bitSupplierOrders)
+            .set({ supplierName: name })
+            .where(
+              and(
+                eq(schema.bitSupplierOrders.businessId, biz.id),
+                eq(schema.bitSupplierOrders.supplierId, current.id),
+              ),
+            ),
+          db
+            .update(schema.bitSupplierPrices)
+            .set({ supplierName: name })
+            .where(
+              and(
+                eq(schema.bitSupplierPrices.businessId, biz.id),
+                eq(schema.bitSupplierPrices.supplierId, current.id),
+              ),
+            ),
+          db
+            .update(schema.bitSupplierSaleScans)
+            .set({ supplierName: name })
+            .where(
+              and(
+                eq(schema.bitSupplierSaleScans.businessId, biz.id),
+                eq(schema.bitSupplierSaleScans.supplierId, current.id),
+              ),
+            ),
+        );
+      }
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      ctx.invalidateQueries();
+      return { ok: true, id: current.id, error: null };
+    },
+  }),
+
+  deleteBitSupplier: defineAction({
+    description:
+      "Removes one BIT supplier profile (the Suppliers tab). The supplier's orders, price history and sale scans stay on record under the name they were filed with — only the profile goes. Inventory items keep the supplier name they carry.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      id: z.number().int().positive(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) return { ok: false, error: "That supplier isn't on file." };
+      await db
+        .delete(schema.bitSuppliers)
+        .where(
+          and(
+            eq(schema.bitSuppliers.id, args.id),
+            eq(schema.bitSuppliers.businessId, biz.id),
+          ),
+        );
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
+  saveBitSupplierOrder: defineAction({
+    description:
+      "Creates or edits one BIT supplier order (the Suppliers tab): the supplier, the order date, the expected delivery date, the actual delivery date once it lands, the status (ordered / in transit / delivered / cancelled), the order total and notes. Dates are YYYY-MM-DD calendar dates and must be real dates. Pass id null to create.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      id: z.number().int().positive().nullable(),
+      supplierId: z.number().int().positive().nullable().default(null),
+      supplierName: z.string().trim().min(1).max(120),
+      orderDate: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
+      expectedDate: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD")
+        .nullable()
+        .default(null),
+      deliveredDate: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD")
+        .nullable()
+        .default(null),
+      status: z.enum(["ordered", "in_transit", "delivered", "cancelled"]),
+      total: z.number().min(0).max(10000000).nullable().default(null),
+      notes: z.string().trim().max(1000).nullable().default(null),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      id: z.number().nullable(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; id: number | null; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) {
+        return { ok: false, id: null, error: "That business isn't set up." };
+      }
+      const realDate = (d: string) => {
+        const parsed = new Date(`${d}T00:00:00Z`);
+        return (
+          !Number.isNaN(parsed.getTime()) &&
+          parsed.toISOString().slice(0, 10) === d
+        );
+      };
+      for (const d of [args.orderDate, args.expectedDate, args.deliveredDate]) {
+        if (d != null && !realDate(d)) {
+          return { ok: false, id: null, error: "That isn't a real calendar date." };
+        }
+      }
+      const values = {
+        supplierId: args.supplierId,
+        supplierName: args.supplierName.trim(),
+        orderDate: args.orderDate,
+        expectedDate: args.expectedDate,
+        deliveredDate: args.deliveredDate,
+        status: args.status,
+        total: args.total,
+        notes: args.notes?.trim() ? args.notes.trim() : null,
+      };
+      if (args.id == null) {
+        const inserted = await db
+          .insert(schema.bitSupplierOrders)
+          .values({ businessId: biz.id, ...values })
+          .returning({ id: schema.bitSupplierOrders.id });
+        const row = inserted[0];
+        if (!row) throw new Error("saveBitSupplierOrder: insert returned no rows");
+        ctx.invalidateQueries();
+        return { ok: true, id: row.id, error: null };
+      }
+      await db
+        .update(schema.bitSupplierOrders)
+        .set(values)
+        .where(
+          and(
+            eq(schema.bitSupplierOrders.id, args.id),
+            eq(schema.bitSupplierOrders.businessId, biz.id),
+          ),
+        );
+      ctx.invalidateQueries();
+      return { ok: true, id: args.id, error: null };
+    },
+  }),
+
+  deleteBitSupplierOrder: defineAction({
+    description:
+      "Deletes one BIT supplier order record (the Suppliers tab). Only that order goes; the supplier profile and its price history are untouched.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      id: z.number().int().positive(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) return { ok: false, error: "That order isn't on file." };
+      await db
+        .delete(schema.bitSupplierOrders)
+        .where(
+          and(
+            eq(schema.bitSupplierOrders.id, args.id),
+            eq(schema.bitSupplierOrders.businessId, biz.id),
+          ),
+        );
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
+  addBitSupplierPrice: defineAction({
+    description:
+      "Adds one dated entry to a BIT supplier's price log (the Suppliers tab): the supplier, the item, the price paid or quoted on that date and its unit, plus an optional note. Entries are never overwritten — the log is the price-fluctuation history the tab reads back, newest first, with each item's change from its previous entry computed by the client.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      supplierId: z.number().int().positive().nullable().default(null),
+      supplierName: z.string().trim().min(1).max(120),
+      itemName: z.string().trim().min(1).max(200),
+      price: z.number().min(0).max(1000000),
+      unit: z.string().trim().min(1).max(60).default("units"),
+      recordedDate: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
+      note: z.string().trim().max(500).nullable().default(null),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      id: z.number().nullable(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; id: number | null; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) {
+        return { ok: false, id: null, error: "That business isn't set up." };
+      }
+      const parsed = new Date(`${args.recordedDate}T00:00:00Z`);
+      if (
+        Number.isNaN(parsed.getTime()) ||
+        parsed.toISOString().slice(0, 10) !== args.recordedDate
+      ) {
+        return { ok: false, id: null, error: "That isn't a real calendar date." };
+      }
+      const inserted = await db
+        .insert(schema.bitSupplierPrices)
+        .values({
+          businessId: biz.id,
+          supplierId: args.supplierId,
+          supplierName: args.supplierName.trim(),
+          itemName: args.itemName.trim(),
+          price: args.price,
+          unit: args.unit.trim(),
+          recordedDate: args.recordedDate,
+          note: args.note?.trim() ? args.note.trim() : null,
+        })
+        .returning({ id: schema.bitSupplierPrices.id });
+      const row = inserted[0];
+      if (!row) throw new Error("addBitSupplierPrice: insert returned no rows");
+      ctx.invalidateQueries();
+      return { ok: true, id: row.id, error: null };
+    },
+  }),
+
+  deleteBitSupplierPrice: defineAction({
+    description:
+      "Deletes one entry from a BIT supplier's price log (the Suppliers tab). Only that dated entry goes.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      id: z.number().int().positive(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) return { ok: false, error: "That price entry isn't on file." };
+      await db
+        .delete(schema.bitSupplierPrices)
+        .where(
+          and(
+            eq(schema.bitSupplierPrices.id, args.id),
+            eq(schema.bitSupplierPrices.businessId, biz.id),
+          ),
+        );
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
+  addBitSupplierSaleScan: defineAction({
+    description:
+      "Records one BIT supplier sale scan (the Suppliers tab): a dated sale or offer observation against a supplier — a title, the item it covers, the sale price and the regular price it was seen against, the dates the sale runs from and to, and a note (for example where it was seen). Scans are kept as recorded; nothing is fetched or priced automatically.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      supplierId: z.number().int().positive().nullable().default(null),
+      supplierName: z.string().trim().min(1).max(120),
+      itemName: z.string().trim().max(200).nullable().default(null),
+      title: z.string().trim().min(1).max(200),
+      salePrice: z.number().min(0).max(1000000).nullable().default(null),
+      regularPrice: z.number().min(0).max(1000000).nullable().default(null),
+      validFrom: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD")
+        .nullable()
+        .default(null),
+      validTo: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD")
+        .nullable()
+        .default(null),
+      note: z.string().trim().max(500).nullable().default(null),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      id: z.number().nullable(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; id: number | null; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) {
+        return { ok: false, id: null, error: "That business isn't set up." };
+      }
+      const realDate = (d: string) => {
+        const parsed = new Date(`${d}T00:00:00Z`);
+        return (
+          !Number.isNaN(parsed.getTime()) &&
+          parsed.toISOString().slice(0, 10) === d
+        );
+      };
+      for (const d of [args.validFrom, args.validTo]) {
+        if (d != null && !realDate(d)) {
+          return { ok: false, id: null, error: "That isn't a real calendar date." };
+        }
+      }
+      const inserted = await db
+        .insert(schema.bitSupplierSaleScans)
+        .values({
+          businessId: biz.id,
+          supplierId: args.supplierId,
+          supplierName: args.supplierName.trim(),
+          itemName: args.itemName?.trim() ? args.itemName.trim() : null,
+          title: args.title.trim(),
+          salePrice: args.salePrice,
+          regularPrice: args.regularPrice,
+          validFrom: args.validFrom,
+          validTo: args.validTo,
+          note: args.note?.trim() ? args.note.trim() : null,
+        })
+        .returning({ id: schema.bitSupplierSaleScans.id });
+      const row = inserted[0];
+      if (!row) throw new Error("addBitSupplierSaleScan: insert returned no rows");
+      ctx.invalidateQueries();
+      return { ok: true, id: row.id, error: null };
+    },
+  }),
+
+  deleteBitSupplierSaleScan: defineAction({
+    description:
+      "Deletes one BIT supplier sale scan (the Suppliers tab). Only that scan goes.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      id: z.number().int().positive(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) return { ok: false, error: "That sale scan isn't on file." };
+      await db
+        .delete(schema.bitSupplierSaleScans)
+        .where(
+          and(
+            eq(schema.bitSupplierSaleScans.id, args.id),
+            eq(schema.bitSupplierSaleScans.businessId, biz.id),
+          ),
+        );
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
+  getBitStaff: defineAction({
+    description:
+      "Reads the BIT Staff & Scheduling tab for one business (generic template, Derek, 2026-12-07): every employee profile (roles, contact, emergency contact, status, hire date, optional hourly wage, optional HR caps — max weekly hours / shifts per week / consecutive days — notes, weekly availability pattern), their certifications (with expiry dates), their dated time-off entries, and every scheduled shift (date, start/end times, role, area, assigned employee — a null employee is an open shift — plus its called-in flag and note and its designated backup from the sick call-in safety net). Nothing is invented or seeded: a business with no staff records gets empty lists and the tab shows its honest empty state.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+    }),
+    response: z.object({
+      employees: z.array(
+        z.object({
+          id: z.number(),
+          name: z.string(),
+          roles: z.array(z.string()),
+          phone: z.string().nullable(),
+          email: z.string().nullable(),
+          emergencyContactName: z.string().nullable(),
+          emergencyContactPhone: z.string().nullable(),
+          status: z.enum(["active", "seasonal", "inactive"]),
+          hireDate: z.string().nullable(),
+          hourlyWage: z.number().nullable(),
+          maxWeeklyHours: z.number().nullable(),
+          maxShiftsPerWeek: z.number().nullable(),
+          maxConsecutiveDays: z.number().nullable(),
+          notes: z.string().nullable(),
+          availability: z.record(
+            z.string(),
+            z.object({
+              available: z.boolean(),
+              start: z.string().nullable(),
+              end: z.string().nullable(),
+            }),
+          ),
+          // Employee-side connection (2026-12-11): how this
+          // profile is linked to a person's own copy of the
+          // app, and the invite code waiting for them when
+          // invited. Older rows read "none" / null.
+          connectionStatus: z.enum([
+            "none",
+            "invited",
+            "join_requested",
+            "connected",
+          ]),
+          inviteCode: z.string().nullable(),
+        }),
+      ),
+      certifications: z.array(
+        z.object({
+          id: z.number(),
+          employeeId: z.number(),
+          employeeName: z.string(),
+          name: z.string(),
+          issuedDate: z.string().nullable(),
+          expiryDate: z.string().nullable(),
+          notes: z.string().nullable(),
+        }),
+      ),
+      timeOff: z.array(
+        z.object({
+          id: z.number(),
+          employeeId: z.number(),
+          employeeName: z.string(),
+          startDate: z.string(),
+          endDate: z.string(),
+          reason: z.string().nullable(),
+          notes: z.string().nullable(),
+          // Request state (2026-12-11): business-entered
+          // entries are "approved"; an employee's own request
+          // waits as "requested" until resolved.
+          status: z.enum(["requested", "approved", "declined"]),
+        }),
+      ),
+      shifts: z.array(
+        z.object({
+          id: z.number(),
+          employeeId: z.number().nullable(),
+          employeeName: z.string().nullable(),
+          date: z.string(),
+          startTime: z.string(),
+          endTime: z.string(),
+          role: z.string(),
+          area: z.string().nullable(),
+          notes: z.string().nullable(),
+          calledIn: z.boolean(),
+          calledInNote: z.string().nullable(),
+          backupEmployeeId: z.number().nullable(),
+          backupEmployeeName: z.string().nullable(),
+        }),
+      ),
+    }),
+    handler: async (ctx, args) => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      const empty = {
+        employees: [],
+        certifications: [],
+        timeOff: [],
+        shifts: [],
+      };
+      if (!biz) return empty;
+      const [empRows, certRows, offRows, shiftRows] = await Promise.all([
+        db
+          .select()
+          .from(schema.bitEmployees)
+          .where(eq(schema.bitEmployees.businessId, biz.id))
+          .orderBy(asc(schema.bitEmployees.name)),
+        db
+          .select()
+          .from(schema.bitEmployeeCertifications)
+          .where(eq(schema.bitEmployeeCertifications.businessId, biz.id))
+          .orderBy(asc(schema.bitEmployeeCertifications.name)),
+        db
+          .select()
+          .from(schema.bitEmployeeTimeOff)
+          .where(eq(schema.bitEmployeeTimeOff.businessId, biz.id))
+          .orderBy(
+            asc(schema.bitEmployeeTimeOff.startDate),
+            asc(schema.bitEmployeeTimeOff.id),
+          ),
+        db
+          .select()
+          .from(schema.bitShifts)
+          .where(eq(schema.bitShifts.businessId, biz.id))
+          .orderBy(
+            asc(schema.bitShifts.date),
+            asc(schema.bitShifts.startTime),
+            asc(schema.bitShifts.id),
+          ),
+      ]);
+      const parseJson = (raw: string): unknown => {
+        try {
+          return JSON.parse(raw) as unknown;
+        } catch {
+          return null;
+        }
+      };
+      return {
+        employees: empRows.map((e) => {
+          const rolesRaw = parseJson(e.rolesJson);
+          const availRaw = parseJson(e.availabilityJson);
+          const availability: Record<
+            string,
+            { available: boolean; start: string | null; end: string | null }
+          > = {};
+          if (
+            availRaw != null &&
+            typeof availRaw === "object" &&
+            !Array.isArray(availRaw)
+          ) {
+            for (const [k, v] of Object.entries(
+              availRaw as Record<string, unknown>,
+            )) {
+              if (v != null && typeof v === "object") {
+                const o = v as Record<string, unknown>;
+                availability[k] = {
+                  available: o.available === true,
+                  start:
+                    typeof o.start === "string" ? o.start : null,
+                  end: typeof o.end === "string" ? o.end : null,
+                };
+              }
+            }
+          }
+          return {
+            id: e.id,
+            name: e.name,
+            roles: Array.isArray(rolesRaw)
+              ? rolesRaw.filter(
+                  (r): r is string => typeof r === "string",
+                )
+              : [],
+            phone: e.phone,
+            email: e.email,
+            emergencyContactName: e.emergencyContactName,
+            emergencyContactPhone: e.emergencyContactPhone,
+            status: e.status,
+            hireDate: e.hireDate,
+            hourlyWage: e.hourlyWage,
+            maxWeeklyHours: e.maxWeeklyHours,
+            maxShiftsPerWeek: e.maxShiftsPerWeek,
+            maxConsecutiveDays: e.maxConsecutiveDays,
+            notes: e.notes,
+            availability,
+            connectionStatus: e.connectionStatus,
+            inviteCode: e.inviteCode,
+          };
+        }),
+        certifications: certRows.map((c) => ({
+          id: c.id,
+          employeeId: c.employeeId,
+          employeeName: c.employeeName,
+          name: c.name,
+          issuedDate: c.issuedDate,
+          expiryDate: c.expiryDate,
+          notes: c.notes,
+        })),
+        timeOff: offRows.map((t) => ({
+          id: t.id,
+          employeeId: t.employeeId,
+          employeeName: t.employeeName,
+          startDate: t.startDate,
+          endDate: t.endDate,
+          reason: t.reason,
+          notes: t.notes,
+          status: t.status,
+        })),
+        shifts: shiftRows.map((s) => ({
+          id: s.id,
+          employeeId: s.employeeId,
+          employeeName: s.employeeName,
+          date: s.date,
+          startTime: s.startTime,
+          endTime: s.endTime,
+          role: s.role,
+          area: s.area,
+          notes: s.notes,
+          calledIn: s.calledIn === 1,
+          calledInNote: s.calledInNote,
+          backupEmployeeId: s.backupEmployeeId,
+          backupEmployeeName: s.backupEmployeeName,
+        })),
+      };
+    },
+  }),
+
+  saveBitEmployee: defineAction({
+    description:
+      "Creates or edits one BIT employee profile (Staff & Scheduling tab, generic template): name, free-text roles, phone, email, emergency contact name/phone, status (active / seasonal / inactive), hire date, optional hourly wage (only feeds the week's labour-cost estimate), optional HR caps (max weekly hours, max shifts per week, max consecutive days — null means no cap; Auto-populate never assigns past them), notes, and the weekly availability pattern ({ mon..sun: { available, start, end } }, start/end HH:MM or null). Pass id null to create. Renaming an employee also updates the name snapshot on their shifts, time-off entries and certifications.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      id: z.number().int().positive().nullable(),
+      name: z.string().trim().min(1).max(120),
+      roles: z.array(z.string().trim().min(1).max(60)).max(12).default([]),
+      phone: z.string().trim().max(60).nullable().default(null),
+      email: z.string().trim().max(200).nullable().default(null),
+      emergencyContactName: z
+        .string()
+        .trim()
+        .max(120)
+        .nullable()
+        .default(null),
+      emergencyContactPhone: z
+        .string()
+        .trim()
+        .max(60)
+        .nullable()
+        .default(null),
+      status: z.enum(["active", "seasonal", "inactive"]).default("active"),
+      hireDate: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD")
+        .nullable()
+        .default(null),
+      hourlyWage: z.number().min(0).max(1000).nullable().default(null),
+      // Optional employer HR caps; null = no cap. Older clients
+      // don't send them, so they default to null (no cap).
+      maxWeeklyHours: z.number().min(0).max(168).nullable().default(null),
+      maxShiftsPerWeek: z
+        .number()
+        .int()
+        .min(1)
+        .max(21)
+        .nullable()
+        .default(null),
+      maxConsecutiveDays: z
+        .number()
+        .int()
+        .min(1)
+        .max(7)
+        .nullable()
+        .default(null),
+      notes: z.string().trim().max(1000).nullable().default(null),
+      availability: z
+        .record(
+          z.string(),
+          z.object({
+            available: z.boolean(),
+            start: z
+              .string()
+              .regex(/^\d{2}:\d{2}$/, "Time must be HH:MM")
+              .nullable(),
+            end: z
+              .string()
+              .regex(/^\d{2}:\d{2}$/, "Time must be HH:MM")
+              .nullable(),
+          }),
+        )
+        .default({}),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      id: z.number().nullable(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; id: number | null; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) {
+        return {
+          ok: false,
+          id: null,
+          error: "Set up the business before adding staff.",
+        };
+      }
+      const clean = (v: string | null | undefined) =>
+        v?.trim() ? v.trim() : null;
+      const dayKeys = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+      const availability: Record<
+        string,
+        { available: boolean; start: string | null; end: string | null }
+      > = {};
+      for (const k of dayKeys) {
+        const v = args.availability[k];
+        if (v) {
+          availability[k] = {
+            available: v.available,
+            start: v.available ? v.start : null,
+            end: v.available ? v.end : null,
+          };
+        }
+      }
+      const values = {
+        name: args.name.trim(),
+        rolesJson: JSON.stringify(
+          [...new Set(args.roles.map((r) => r.trim()).filter(Boolean))],
+        ),
+        phone: clean(args.phone),
+        email: clean(args.email),
+        emergencyContactName: clean(args.emergencyContactName),
+        emergencyContactPhone: clean(args.emergencyContactPhone),
+        status: args.status,
+        hireDate: args.hireDate,
+        hourlyWage: args.hourlyWage,
+        maxWeeklyHours: args.maxWeeklyHours,
+        maxShiftsPerWeek: args.maxShiftsPerWeek,
+        maxConsecutiveDays: args.maxConsecutiveDays,
+        notes: clean(args.notes),
+        availabilityJson: JSON.stringify(availability),
+      };
+      if (args.id == null) {
+        const inserted = await db
+          .insert(schema.bitEmployees)
+          .values({ businessId: biz.id, ...values })
+          .returning({ id: schema.bitEmployees.id });
+        const row = inserted[0];
+        if (!row) throw new Error("saveBitEmployee: insert returned no rows");
+        ctx.invalidateQueries();
+        return { ok: true, id: row.id, error: null };
+      }
+      const currentRows = await db
+        .select()
+        .from(schema.bitEmployees)
+        .where(
+          and(
+            eq(schema.bitEmployees.id, args.id),
+            eq(schema.bitEmployees.businessId, biz.id),
+          ),
+        );
+      const current = currentRows[0];
+      if (!current) {
+        return { ok: false, id: null, error: "That employee isn't on file." };
+      }
+      const statements: BatchItem<"sqlite">[] = [
+        db
+          .update(schema.bitEmployees)
+          .set({ ...values, updatedAt: new Date() })
+          .where(eq(schema.bitEmployees.id, current.id)),
+      ];
+      if (current.name !== values.name) {
+        statements.push(
+          db
+            .update(schema.bitShifts)
+            .set({ employeeName: values.name })
+            .where(
+              and(
+                eq(schema.bitShifts.businessId, biz.id),
+                eq(schema.bitShifts.employeeId, current.id),
+              ),
+            ),
+          db
+            .update(schema.bitEmployeeTimeOff)
+            .set({ employeeName: values.name })
+            .where(
+              and(
+                eq(schema.bitEmployeeTimeOff.businessId, biz.id),
+                eq(schema.bitEmployeeTimeOff.employeeId, current.id),
+              ),
+            ),
+          db
+            .update(schema.bitEmployeeCertifications)
+            .set({ employeeName: values.name })
+            .where(
+              and(
+                eq(schema.bitEmployeeCertifications.businessId, biz.id),
+                eq(schema.bitEmployeeCertifications.employeeId, current.id),
+              ),
+            ),
+        );
+      }
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      ctx.invalidateQueries();
+      return { ok: true, id: current.id, error: null };
+    },
+  }),
+
+  deleteBitEmployee: defineAction({
+    description:
+      "Removes one BIT employee profile (Staff & Scheduling tab) together with their certifications and time-off entries. Their shifts stay on the schedule but become open shifts (assignment cleared), so a week never loses a slot someone still has to cover.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      id: z.number().int().positive(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) return { ok: false, error: "That employee isn't on file." };
+      await db.batch([
+        db
+          .delete(schema.bitEmployeeCertifications)
+          .where(
+            and(
+              eq(schema.bitEmployeeCertifications.businessId, biz.id),
+              eq(schema.bitEmployeeCertifications.employeeId, args.id),
+            ),
+          ),
+        db
+          .delete(schema.bitEmployeeTimeOff)
+          .where(
+            and(
+              eq(schema.bitEmployeeTimeOff.businessId, biz.id),
+              eq(schema.bitEmployeeTimeOff.employeeId, args.id),
+            ),
+          ),
+        db
+          .delete(schema.bitEmployeeAvailabilityWeeks)
+          .where(
+            and(
+              eq(schema.bitEmployeeAvailabilityWeeks.businessId, biz.id),
+              eq(schema.bitEmployeeAvailabilityWeeks.employeeId, args.id),
+            ),
+          ),
+        db
+          .update(schema.bitShifts)
+          .set({ employeeId: null, employeeName: null })
+          .where(
+            and(
+              eq(schema.bitShifts.businessId, biz.id),
+              eq(schema.bitShifts.employeeId, args.id),
+            ),
+          ),
+        db
+          .update(schema.bitShifts)
+          .set({ backupEmployeeId: null, backupEmployeeName: null })
+          .where(
+            and(
+              eq(schema.bitShifts.businessId, biz.id),
+              eq(schema.bitShifts.backupEmployeeId, args.id),
+            ),
+          ),
+        db
+          .delete(schema.bitEmployees)
+          .where(
+            and(
+              eq(schema.bitEmployees.id, args.id),
+              eq(schema.bitEmployees.businessId, biz.id),
+            ),
+          ),
+      ]);
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
+  saveBitCertification: defineAction({
+    description:
+      "Creates or edits one certification on a BIT employee's profile (Staff & Scheduling tab): a free-text name (e.g. a food-handler or first-aid certificate), optional issued and expiry dates (YYYY-MM-DD) and notes. The tab flags certifications that have expired or expire within 30 days. Pass id null to create.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      id: z.number().int().positive().nullable(),
+      employeeId: z.number().int().positive(),
+      name: z.string().trim().min(1).max(120),
+      issuedDate: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD")
+        .nullable()
+        .default(null),
+      expiryDate: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD")
+        .nullable()
+        .default(null),
+      notes: z.string().trim().max(500).nullable().default(null),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      id: z.number().nullable(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; id: number | null; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) {
+        return { ok: false, id: null, error: "That business isn't set up." };
+      }
+      const empRows = await db
+        .select()
+        .from(schema.bitEmployees)
+        .where(
+          and(
+            eq(schema.bitEmployees.id, args.employeeId),
+            eq(schema.bitEmployees.businessId, biz.id),
+          ),
+        );
+      const emp = empRows[0];
+      if (!emp) {
+        return { ok: false, id: null, error: "That employee isn't on file." };
+      }
+      const values = {
+        employeeId: emp.id,
+        employeeName: emp.name,
+        name: args.name.trim(),
+        issuedDate: args.issuedDate,
+        expiryDate: args.expiryDate,
+        notes: args.notes?.trim() ? args.notes.trim() : null,
+      };
+      if (args.id == null) {
+        const inserted = await db
+          .insert(schema.bitEmployeeCertifications)
+          .values({ businessId: biz.id, ...values })
+          .returning({ id: schema.bitEmployeeCertifications.id });
+        const row = inserted[0];
+        if (!row)
+          throw new Error("saveBitCertification: insert returned no rows");
+        ctx.invalidateQueries();
+        return { ok: true, id: row.id, error: null };
+      }
+      await db
+        .update(schema.bitEmployeeCertifications)
+        .set(values)
+        .where(
+          and(
+            eq(schema.bitEmployeeCertifications.id, args.id),
+            eq(schema.bitEmployeeCertifications.businessId, biz.id),
+          ),
+        );
+      ctx.invalidateQueries();
+      return { ok: true, id: args.id, error: null };
+    },
+  }),
+
+  deleteBitCertification: defineAction({
+    description:
+      "Deletes one certification from a BIT employee's profile (Staff & Scheduling tab). Only that certification goes.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      id: z.number().int().positive(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) return { ok: false, error: "That certification isn't on file." };
+      await db
+        .delete(schema.bitEmployeeCertifications)
+        .where(
+          and(
+            eq(schema.bitEmployeeCertifications.id, args.id),
+            eq(schema.bitEmployeeCertifications.businessId, biz.id),
+          ),
+        );
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
+  saveBitTimeOff: defineAction({
+    description:
+      "Creates or edits one dated time-off entry for a BIT employee (Staff & Scheduling tab): start and end dates (YYYY-MM-DD, end on or after start), an optional reason and notes. Shifts that fall inside a time-off entry are flagged on the schedule and the employee is excluded from cover suggestions for those days. Pass id null to create.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      id: z.number().int().positive().nullable(),
+      employeeId: z.number().int().positive(),
+      startDate: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
+      endDate: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
+      reason: z.string().trim().max(120).nullable().default(null),
+      notes: z.string().trim().max(500).nullable().default(null),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      id: z.number().nullable(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; id: number | null; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) {
+        return { ok: false, id: null, error: "That business isn't set up." };
+      }
+      if (args.endDate < args.startDate) {
+        return {
+          ok: false,
+          id: null,
+          error: "The end date is before the start date.",
+        };
+      }
+      const empRows = await db
+        .select()
+        .from(schema.bitEmployees)
+        .where(
+          and(
+            eq(schema.bitEmployees.id, args.employeeId),
+            eq(schema.bitEmployees.businessId, biz.id),
+          ),
+        );
+      const emp = empRows[0];
+      if (!emp) {
+        return { ok: false, id: null, error: "That employee isn't on file." };
+      }
+      const values = {
+        employeeId: emp.id,
+        employeeName: emp.name,
+        startDate: args.startDate,
+        endDate: args.endDate,
+        reason: args.reason?.trim() ? args.reason.trim() : null,
+        notes: args.notes?.trim() ? args.notes.trim() : null,
+      };
+      if (args.id == null) {
+        const inserted = await db
+          .insert(schema.bitEmployeeTimeOff)
+          .values({ businessId: biz.id, ...values })
+          .returning({ id: schema.bitEmployeeTimeOff.id });
+        const row = inserted[0];
+        if (!row) throw new Error("saveBitTimeOff: insert returned no rows");
+        ctx.invalidateQueries();
+        return { ok: true, id: row.id, error: null };
+      }
+      await db
+        .update(schema.bitEmployeeTimeOff)
+        .set(values)
+        .where(
+          and(
+            eq(schema.bitEmployeeTimeOff.id, args.id),
+            eq(schema.bitEmployeeTimeOff.businessId, biz.id),
+          ),
+        );
+      ctx.invalidateQueries();
+      return { ok: true, id: args.id, error: null };
+    },
+  }),
+
+  deleteBitTimeOff: defineAction({
+    description:
+      "Deletes one time-off entry for a BIT employee (Staff & Scheduling tab). Only that entry goes.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      id: z.number().int().positive(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) return { ok: false, error: "That time-off entry isn't on file." };
+      await db
+        .delete(schema.bitEmployeeTimeOff)
+        .where(
+          and(
+            eq(schema.bitEmployeeTimeOff.id, args.id),
+            eq(schema.bitEmployeeTimeOff.businessId, biz.id),
+          ),
+        );
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
+  saveBitShift: defineAction({
+    description:
+      "Creates or edits one BIT shift (Staff & Scheduling tab): the date (YYYY-MM-DD), start and end times (HH:MM, end after start), a free-text role, an optional area, optional notes, and the assigned employee — a null employeeId leaves the shift open (unfilled). The employee's name is snapshotted onto the shift. Pass id null to create.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      id: z.number().int().positive().nullable(),
+      employeeId: z.number().int().positive().nullable().default(null),
+      date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
+      startTime: z.string().regex(/^\d{2}:\d{2}$/, "Time must be HH:MM"),
+      endTime: z.string().regex(/^\d{2}:\d{2}$/, "Time must be HH:MM"),
+      role: z.string().trim().max(60).default(""),
+      area: z.string().trim().max(80).nullable().default(null),
+      notes: z.string().trim().max(500).nullable().default(null),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      id: z.number().nullable(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; id: number | null; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) {
+        return { ok: false, id: null, error: "That business isn't set up." };
+      }
+      const parsed = new Date(`${args.date}T00:00:00Z`);
+      if (
+        Number.isNaN(parsed.getTime()) ||
+        parsed.toISOString().slice(0, 10) !== args.date
+      ) {
+        return { ok: false, id: null, error: "That isn't a real calendar date." };
+      }
+      if (args.endTime <= args.startTime) {
+        return {
+          ok: false,
+          id: null,
+          error: "The shift's end time must be after its start time.",
+        };
+      }
+      let employeeName: string | null = null;
+      if (args.employeeId != null) {
+        const empRows = await db
+          .select()
+          .from(schema.bitEmployees)
+          .where(
+            and(
+              eq(schema.bitEmployees.id, args.employeeId),
+              eq(schema.bitEmployees.businessId, biz.id),
+            ),
+          );
+        const emp = empRows[0];
+        if (!emp) {
+          return {
+            ok: false,
+            id: null,
+            error: "That employee isn't on file.",
+          };
+        }
+        employeeName = emp.name;
+      }
+      const values = {
+        employeeId: args.employeeId,
+        employeeName,
+        date: args.date,
+        startTime: args.startTime,
+        endTime: args.endTime,
+        role: args.role.trim(),
+        area: args.area?.trim() ? args.area.trim() : null,
+        notes: args.notes?.trim() ? args.notes.trim() : null,
+      };
+      if (args.id == null) {
+        const inserted = await db
+          .insert(schema.bitShifts)
+          .values({ businessId: biz.id, ...values })
+          .returning({ id: schema.bitShifts.id });
+        const row = inserted[0];
+        if (!row) throw new Error("saveBitShift: insert returned no rows");
+        ctx.invalidateQueries();
+        return { ok: true, id: row.id, error: null };
+      }
+      // Sick call-in safety net bookkeeping on an edit: assigning
+      // someone to the shift clears its called-in flag (the gap is
+      // covered), and the designated backup is dropped when the
+      // backup is the person now assigned or the assignment
+      // changed hands — Auto-populate picks a fresh backup.
+      const currentRows = await db
+        .select()
+        .from(schema.bitShifts)
+        .where(
+          and(
+            eq(schema.bitShifts.id, args.id),
+            eq(schema.bitShifts.businessId, biz.id),
+          ),
+        );
+      const current = currentRows[0];
+      const patch: Partial<typeof values> & {
+        calledIn?: number;
+        calledInNote?: string | null;
+        backupEmployeeId?: number | null;
+        backupEmployeeName?: string | null;
+      } = { ...values };
+      if (current) {
+        if (args.employeeId != null) {
+          patch.calledIn = 0;
+          patch.calledInNote = null;
+        }
+        if (
+          current.backupEmployeeId != null &&
+          (args.employeeId == null ||
+            args.employeeId === current.backupEmployeeId ||
+            args.employeeId !== current.employeeId)
+        ) {
+          patch.backupEmployeeId = null;
+          patch.backupEmployeeName = null;
+        }
+      }
+      await db
+        .update(schema.bitShifts)
+        .set({ ...patch, updatedAt: new Date() })
+        .where(
+          and(
+            eq(schema.bitShifts.id, args.id),
+            eq(schema.bitShifts.businessId, biz.id),
+          ),
+        );
+      ctx.invalidateQueries();
+      return { ok: true, id: args.id, error: null };
+    },
+  }),
+
+  deleteBitShift: defineAction({
+    description:
+      "Deletes one BIT shift (Staff & Scheduling tab). Only that shift goes.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      id: z.number().int().positive(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) return { ok: false, error: "That shift isn't on file." };
+      await db
+        .delete(schema.bitShifts)
+        .where(
+          and(
+            eq(schema.bitShifts.id, args.id),
+            eq(schema.bitShifts.businessId, biz.id),
+          ),
+        );
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
+  copyBitWeekShifts: defineAction({
+    description:
+      "Copies one BIT business's shifts from one week to another (Staff & Scheduling tab's Copy week): every shift dated within the 7 days starting at fromWeekStart is recreated on the matching weekday of the week starting at toWeekStart, with the same times, role, area, notes and assignment. A copy is skipped when an identical shift (same date, times, role and employee) already exists in the target week, so pressing it twice never doubles a week. Returns how many shifts were copied and skipped.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      fromWeekStart: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
+      toWeekStart: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      copied: z.number(),
+      skipped: z.number(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: boolean;
+      copied: number;
+      skipped: number;
+      error: string | null;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) {
+        return {
+          ok: false,
+          copied: 0,
+          skipped: 0,
+          error: "That business isn't set up.",
+        };
+      }
+      if (args.fromWeekStart === args.toWeekStart) {
+        return {
+          ok: false,
+          copied: 0,
+          skipped: 0,
+          error: "Pick a different week to copy into.",
+        };
+      }
+      const shiftDate = (weekStart: string, offsetDays: number): string => {
+        const d = new Date(`${weekStart}T00:00:00Z`);
+        d.setUTCDate(d.getUTCDate() + offsetDays);
+        return d.toISOString().slice(0, 10);
+      };
+      const dayDiff = (a: string, b: string): number =>
+        Math.round(
+          (new Date(`${a}T00:00:00Z`).getTime() -
+            new Date(`${b}T00:00:00Z`).getTime()) /
+            86400000,
+        );
+      const all = await db
+        .select()
+        .from(schema.bitShifts)
+        .where(eq(schema.bitShifts.businessId, biz.id));
+      const source = all.filter((s) => {
+        const off = dayDiff(s.date, args.fromWeekStart);
+        return off >= 0 && off < 7;
+      });
+      const target = all.filter((s) => {
+        const off = dayDiff(s.date, args.toWeekStart);
+        return off >= 0 && off < 7;
+      });
+      const sameShift = (
+        a: (typeof all)[number],
+        b: {
+          date: string;
+          startTime: string;
+          endTime: string;
+          role: string;
+          employeeId: number | null;
+        },
+      ) =>
+        a.date === b.date &&
+        a.startTime === b.startTime &&
+        a.endTime === b.endTime &&
+        a.role === b.role &&
+        a.employeeId === b.employeeId;
+      let copied = 0;
+      let skipped = 0;
+      const inserts: BatchItem<"sqlite">[] = [];
+      for (const s of source) {
+        const candidate = {
+          date: shiftDate(
+            args.toWeekStart,
+            dayDiff(s.date, args.fromWeekStart),
+          ),
+          startTime: s.startTime,
+          endTime: s.endTime,
+          role: s.role,
+          employeeId: s.employeeId,
+        };
+        if (target.some((t) => sameShift(t, candidate))) {
+          skipped += 1;
+          continue;
+        }
+        copied += 1;
+        inserts.push(
+          db.insert(schema.bitShifts).values({
+            businessId: biz.id,
+            employeeId: s.employeeId,
+            employeeName: s.employeeName,
+            date: candidate.date,
+            startTime: s.startTime,
+            endTime: s.endTime,
+            role: s.role,
+            area: s.area,
+            notes: s.notes,
+          }),
+        );
+      }
+      const [first, ...rest] = inserts;
+      if (first) await db.batch([first, ...rest]);
+      ctx.invalidateQueries();
+      return { ok: true, copied, skipped, error: null };
+    },
+  }),
+
+  autoPopulateBitWeek: defineAction({
+    description:
+      "Auto-populates one BIT business's schedule for the week starting at weekStart (Staff & Scheduling tab's Auto-populate button, Derek, 2026-12-07). When the previous week has shifts, the week's slots are first built from that pattern (same weekday, times, role, area — a slot is skipped when an identical one already exists in the target week), then every open slot in the week is filled with the best-fitting active employee: they must be available that weekday inside their stated hours, not on time off (vacation days included), not already working an overlapping shift, and stay within their HR caps when set (max weekly hours, max shifts per week, max consecutive days — the run counted within the shown week). Role matches rank first, then whoever has the fewest hours already that week. Shifts already assigned are never moved. As the sick call-in safety net, every filled shift in the week that has no designated backup gets one: the best-ranked other person who could take that shift under the same rules (their hours are checked against their caps but not committed). Returns how many slots were created, assigned, already filled, left open, and how many backups were named, with plain-language notes. Nothing is invented: with no employees or no previous-week pattern and no open shifts, it reports that and changes nothing.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      weekStart: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      created: z.number(),
+      assigned: z.number(),
+      alreadyFilled: z.number(),
+      stillOpen: z.number(),
+      backupsNamed: z.number(),
+      notes: z.array(z.string()),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: boolean;
+      created: number;
+      assigned: number;
+      alreadyFilled: number;
+      stillOpen: number;
+      backupsNamed: number;
+      notes: string[];
+      error: string | null;
+    }> => {
+      const fail = (error: string) => ({
+        ok: false,
+        created: 0,
+        assigned: 0,
+        alreadyFilled: 0,
+        stillOpen: 0,
+        backupsNamed: 0,
+        notes: [] as string[],
+        error,
+      });
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) return fail("That business isn't set up.");
+      const weekStartDate = new Date(`${args.weekStart}T00:00:00Z`);
+      if (
+        Number.isNaN(weekStartDate.getTime()) ||
+        weekStartDate.toISOString().slice(0, 10) !== args.weekStart
+      ) {
+        return fail("That isn't a real calendar date.");
+      }
+      const keyOf = (d: Date) => d.toISOString().slice(0, 10);
+      const addDays = (key: string, n: number): string => {
+        const d = new Date(`${key}T00:00:00Z`);
+        d.setUTCDate(d.getUTCDate() + n);
+        return keyOf(d);
+      };
+      const weekdayKey = (key: string): string =>
+        ["sun", "mon", "tue", "wed", "thu", "fri", "sat"][
+          new Date(`${key}T00:00:00Z`).getUTCDay()
+        ] ?? "mon";
+      const minutes = (t: string): number => {
+        const [h = "0", m = "0"] = t.split(":");
+        return Number(h) * 60 + Number(m);
+      };
+      const hoursOf = (s: { startTime: string; endTime: string }): number =>
+        Math.max(0, (minutes(s.endTime) - minutes(s.startTime)) / 60);
+
+      const [empRows, offRows, shiftRows] = await Promise.all([
+        db
+          .select()
+          .from(schema.bitEmployees)
+          .where(eq(schema.bitEmployees.businessId, biz.id)),
+        db
+          .select()
+          .from(schema.bitEmployeeTimeOff)
+          .where(eq(schema.bitEmployeeTimeOff.businessId, biz.id)),
+        db
+          .select()
+          .from(schema.bitShifts)
+          .where(eq(schema.bitShifts.businessId, biz.id)),
+      ]);
+      const pool = empRows.filter((e) => e.status === "active");
+      if (pool.length === 0) {
+        return {
+          ok: true,
+          created: 0,
+          assigned: 0,
+          alreadyFilled: 0,
+          stillOpen: 0,
+          backupsNamed: 0,
+          notes: [
+            "No active employees on file — add the team first, and Auto-populate can build the week around their availability.",
+          ],
+          error: null,
+        };
+      }
+      type AvailDay = { available: boolean; start: string | null; end: string | null };
+      const availOf = (e: (typeof empRows)[number]): Record<string, AvailDay> => {
+        const out: Record<string, AvailDay> = {};
+        try {
+          const raw = JSON.parse(e.availabilityJson) as unknown;
+          if (raw != null && typeof raw === "object" && !Array.isArray(raw)) {
+            for (const [k, v] of Object.entries(
+              raw as Record<string, unknown>,
+            )) {
+              if (v != null && typeof v === "object") {
+                const o = v as Record<string, unknown>;
+                out[k] = {
+                  available: o.available === true,
+                  start: typeof o.start === "string" ? o.start : null,
+                  end: typeof o.end === "string" ? o.end : null,
+                };
+              }
+            }
+          }
+        } catch {
+          // A broken pattern reads as "no availability set".
+        }
+        return out;
+      };
+      const rolesOf = (e: (typeof empRows)[number]): string[] => {
+        try {
+          const raw = JSON.parse(e.rolesJson) as unknown;
+          return Array.isArray(raw)
+            ? raw.filter((r): r is string => typeof r === "string")
+            : [];
+        } catch {
+          return [];
+        }
+      };
+      const offOn = (employeeId: number, date: string): boolean =>
+        offRows.some(
+          (t) =>
+            t.employeeId === employeeId &&
+            // Only time off in force counts (2026-12-11): an
+            // employee's still-waiting request must not block
+            // Auto-populate before a manager approves it.
+            t.status === "approved" &&
+            t.startDate <= date &&
+            date <= t.endDate,
+        );
+
+      const weekEnd = addDays(args.weekStart, 6);
+      const prevStart = addDays(args.weekStart, -7);
+      const prevEnd = addDays(args.weekStart, -1);
+      const inWeek = (date: string) =>
+        date >= args.weekStart && date <= weekEnd;
+      const weekShifts = shiftRows.filter((s) => inWeek(s.date));
+      const prevShifts = shiftRows
+        .filter((s) => s.date >= prevStart && s.date <= prevEnd)
+        .sort((a, b) =>
+          a.date === b.date
+            ? a.startTime === b.startTime
+              ? a.id - b.id
+              : a.startTime < b.startTime
+                ? -1
+                : 1
+            : a.date < b.date
+              ? -1
+              : 1,
+        );
+
+      type Placed = {
+        employeeId: number;
+        date: string;
+        startTime: string;
+        endTime: string;
+      };
+      const placed: Placed[] = weekShifts
+        .filter((s) => s.employeeId != null)
+        .map((s) => ({
+          employeeId: s.employeeId as number,
+          date: s.date,
+          startTime: s.startTime,
+          endTime: s.endTime,
+        }));
+      const work = new Map<
+        number,
+        { hours: number; count: number; days: Set<string> }
+      >();
+      for (const p of placed) {
+        const w = work.get(p.employeeId) ?? {
+          hours: 0,
+          count: 0,
+          days: new Set<string>(),
+        };
+        w.hours += hoursOf(p);
+        w.count += 1;
+        w.days.add(p.date);
+        work.set(p.employeeId, w);
+      }
+      const alreadyFilled = placed.length;
+
+      const canTake = (
+        emp: (typeof empRows)[number],
+        slot: { date: string; startTime: string; endTime: string },
+      ): boolean => {
+        if (offOn(emp.id, slot.date)) return false;
+        const day = availOf(emp)[weekdayKey(slot.date)];
+        if (day) {
+          if (!day.available) return false;
+          if (day.start && slot.startTime < day.start) return false;
+          if (day.end && slot.endTime > day.end) return false;
+        }
+        const clash = placed.some(
+          (p) =>
+            p.employeeId === emp.id &&
+            p.date === slot.date &&
+            p.startTime < slot.endTime &&
+            slot.startTime < p.endTime,
+        );
+        if (clash) return false;
+        const w = work.get(emp.id) ?? {
+          hours: 0,
+          count: 0,
+          days: new Set<string>(),
+        };
+        if (
+          emp.maxWeeklyHours != null &&
+          w.hours + hoursOf(slot) > emp.maxWeeklyHours + 1e-9
+        ) {
+          return false;
+        }
+        if (
+          emp.maxShiftsPerWeek != null &&
+          w.count + 1 > emp.maxShiftsPerWeek
+        ) {
+          return false;
+        }
+        if (emp.maxConsecutiveDays != null && !w.days.has(slot.date)) {
+          let run = 1;
+          for (let d = addDays(slot.date, -1); w.days.has(d); d = addDays(d, -1)) run += 1;
+          for (let d = addDays(slot.date, 1); w.days.has(d); d = addDays(d, 1)) run += 1;
+          if (run > emp.maxConsecutiveDays) return false;
+        }
+        return true;
+      };
+      const rank = (
+        slot: { date: string; startTime: string; endTime: string; role: string },
+      ) =>
+        pool
+          .filter((emp) => canTake(emp, slot))
+          .map((emp) => ({
+            emp,
+            roleMatch:
+              slot.role.trim() === "" ||
+              rolesOf(emp).some(
+                (r) =>
+                  r.trim().toLowerCase() === slot.role.trim().toLowerCase(),
+              ),
+            hours: work.get(emp.id)?.hours ?? 0,
+          }))
+          .sort((a, b) => {
+            if (a.roleMatch !== b.roleMatch) return a.roleMatch ? -1 : 1;
+            if (a.hours !== b.hours) return a.hours - b.hours;
+            return a.emp.name.localeCompare(b.emp.name);
+          });
+
+      // ---- Slots: the week's open shifts, plus the pattern
+      // carried forward from last week. --------------------------
+      type Slot = {
+        date: string;
+        startTime: string;
+        endTime: string;
+        role: string;
+        area: string | null;
+        notes: string | null;
+        existingId: number | null;
+      };
+      const slotKey = (s: {
+        date: string;
+        startTime: string;
+        endTime: string;
+        role: string;
+      }) => `${s.date}|${s.startTime}|${s.endTime}|${s.role}`;
+      const knownKeys = new Set(weekShifts.map(slotKey));
+      const slots: Slot[] = weekShifts
+        .filter((s) => s.employeeId == null)
+        .map((s) => ({
+          date: s.date,
+          startTime: s.startTime,
+          endTime: s.endTime,
+          role: s.role,
+          area: s.area,
+          notes: s.notes,
+          existingId: s.id,
+        }));
+      let created = 0;
+      for (const p of prevShifts) {
+        const candidate: Slot = {
+          date: addDays(p.date, 7),
+          startTime: p.startTime,
+          endTime: p.endTime,
+          role: p.role,
+          area: p.area,
+          notes: p.notes,
+          existingId: null,
+        };
+        if (knownKeys.has(slotKey(candidate))) continue;
+        knownKeys.add(slotKey(candidate));
+        slots.push(candidate);
+        created += 1;
+      }
+      slots.sort((a, b) =>
+        a.date === b.date
+          ? a.startTime === b.startTime
+            ? a.endTime < b.endTime
+              ? -1
+              : 1
+            : a.startTime < b.startTime
+              ? -1
+              : 1
+          : a.date < b.date
+            ? -1
+            : 1,
+      );
+
+      const statements: BatchItem<"sqlite">[] = [];
+      let assigned = 0;
+      let stillOpen = 0;
+      // Filled shifts after this pass (for the backup pass):
+      // existing assigned shifts plus everything assigned here.
+      const filled: {
+        id: number | null;
+        date: string;
+        startTime: string;
+        endTime: string;
+        role: string;
+        employeeId: number;
+        backupEmployeeId: number | null;
+        pendingBackup?: { employeeId: number; employeeName: string };
+      }[] = weekShifts
+        .filter((s) => s.employeeId != null)
+        .map((s) => ({
+          id: s.id,
+          date: s.date,
+          startTime: s.startTime,
+          endTime: s.endTime,
+          role: s.role,
+          employeeId: s.employeeId as number,
+          backupEmployeeId: s.backupEmployeeId,
+        }));
+      for (const slot of slots) {
+        const best = rank(slot)[0];
+        if (slot.existingId != null) {
+          if (best) {
+            assigned += 1;
+            statements.push(
+              db
+                .update(schema.bitShifts)
+                .set({
+                  employeeId: best.emp.id,
+                  employeeName: best.emp.name,
+                  calledIn: 0,
+                  calledInNote: null,
+                  updatedAt: new Date(),
+                })
+                .where(eq(schema.bitShifts.id, slot.existingId)),
+            );
+            placed.push({
+              employeeId: best.emp.id,
+              date: slot.date,
+              startTime: slot.startTime,
+              endTime: slot.endTime,
+            });
+            const w = work.get(best.emp.id) ?? {
+              hours: 0,
+              count: 0,
+              days: new Set<string>(),
+            };
+            w.hours += hoursOf(slot);
+            w.count += 1;
+            w.days.add(slot.date);
+            work.set(best.emp.id, w);
+            filled.push({
+              id: slot.existingId,
+              date: slot.date,
+              startTime: slot.startTime,
+              endTime: slot.endTime,
+              role: slot.role,
+              employeeId: best.emp.id,
+              backupEmployeeId: null,
+            });
+          } else {
+            stillOpen += 1;
+          }
+        } else {
+          // A pattern slot: it is created whether or not someone
+          // can take it — unfilled, it lands as an open shift.
+          if (best) {
+            assigned += 1;
+            placed.push({
+              employeeId: best.emp.id,
+              date: slot.date,
+              startTime: slot.startTime,
+              endTime: slot.endTime,
+            });
+            const w = work.get(best.emp.id) ?? {
+              hours: 0,
+              count: 0,
+              days: new Set<string>(),
+            };
+            w.hours += hoursOf(slot);
+            w.count += 1;
+            w.days.add(slot.date);
+            work.set(best.emp.id, w);
+            filled.push({
+              id: null,
+              date: slot.date,
+              startTime: slot.startTime,
+              endTime: slot.endTime,
+              role: slot.role,
+              employeeId: best.emp.id,
+              backupEmployeeId: null,
+            });
+          } else {
+            stillOpen += 1;
+          }
+          statements.push(
+            db.insert(schema.bitShifts).values({
+              businessId: biz.id,
+              employeeId: best ? best.emp.id : null,
+              employeeName: best ? best.emp.name : null,
+              date: slot.date,
+              startTime: slot.startTime,
+              endTime: slot.endTime,
+              role: slot.role,
+              area: slot.area,
+              notes: slot.notes,
+            }),
+          );
+        }
+      }
+
+      // ---- Safety net: a designated backup for every filled
+      // shift that lacks one. The backup is checked against the
+      // same rules (availability, time off, overlap, caps) but
+      // the shift's hours are NOT committed to their week — they
+      // are only the first person to ask if there's a call-in.
+      let backupsNamed = 0;
+      for (const f of filled) {
+        if (f.backupEmployeeId != null) continue;
+        const backup = rank(f).find((c) => c.emp.id !== f.employeeId);
+        if (!backup) continue;
+        backupsNamed += 1;
+        if (f.id != null) {
+          statements.push(
+            db
+              .update(schema.bitShifts)
+              .set({
+                backupEmployeeId: backup.emp.id,
+                backupEmployeeName: backup.emp.name,
+                updatedAt: new Date(),
+              })
+              .where(eq(schema.bitShifts.id, f.id)),
+          );
+        } else {
+          f.pendingBackup = {
+            employeeId: backup.emp.id,
+            employeeName: backup.emp.name,
+          };
+        }
+      }
+      // Backups for brand-new shifts ride a follow-up pass keyed by
+      // the slot's identity, since their ids aren't known until
+      // the inserts land.
+      const pendingNewBackups = filled.filter(
+        (f) => f.id == null && f.pendingBackup != null,
+      );
+
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+
+      if (pendingNewBackups.length > 0) {
+        const after = await db
+          .select()
+          .from(schema.bitShifts)
+          .where(eq(schema.bitShifts.businessId, biz.id));
+        const followUps: BatchItem<"sqlite">[] = [];
+        for (const f of pendingNewBackups) {
+          const row = after.find(
+            (s) =>
+              s.date === f.date &&
+              s.startTime === f.startTime &&
+              s.endTime === f.endTime &&
+              s.role === f.role &&
+              s.employeeId === f.employeeId &&
+              s.backupEmployeeId == null,
+          );
+          if (row && f.pendingBackup) {
+            followUps.push(
+              db
+                .update(schema.bitShifts)
+                .set({
+                  backupEmployeeId: f.pendingBackup.employeeId,
+                  backupEmployeeName: f.pendingBackup.employeeName,
+                  updatedAt: new Date(),
+                })
+                .where(eq(schema.bitShifts.id, row.id)),
+            );
+          }
+        }
+        const [f1, ...fr] = followUps;
+        if (f1) await db.batch([f1, ...fr]);
+      }
+
+      const notes: string[] = [];
+      if (created > 0) {
+        notes.push(
+          `Built ${created} shift${created === 1 ? "" : "s"} from last week's pattern.`,
+        );
+      }
+      if (assigned > 0) {
+        notes.push(
+          `Filled ${assigned} open shift${assigned === 1 ? "" : "s"} — matched on availability, time off and HR caps, role matches first.`,
+        );
+      }
+      if (stillOpen > 0) {
+        notes.push(
+          `${stillOpen} shift${stillOpen === 1 ? " is" : "s are"} still open — nobody was free inside their availability, time off and HR caps. They stay on the schedule as open shifts.`,
+        );
+      }
+      if (backupsNamed > 0) {
+        notes.push(
+          `Named a backup for ${backupsNamed} shift${backupsNamed === 1 ? "" : "s"} — the first person to ask if someone calls in.`,
+        );
+      }
+      if (created === 0 && assigned === 0 && stillOpen === 0) {
+        notes.push(
+          alreadyFilled > 0
+            ? "Every shift this week was already assigned — nothing to fill."
+            : "Nothing to build from: last week has no shifts to carry forward and this week has no open shifts. Copy last week or add shifts, then run Auto-populate to fill them.",
+        );
+      }
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        created,
+        assigned,
+        alreadyFilled,
+        stillOpen,
+        backupsNamed,
+        notes,
+        error: null,
+      };
+    },
+  }),
+
+  markBitShiftCalledIn: defineAction({
+    description:
+      "Marks one BIT shift as called in (Staff & Scheduling tab's sick call-in safety net, Derek, 2026-12-07): the assigned employee is taken off the shift — their name stays on the row as who called in — the shift is flagged called-in with an optional note, and it stays on the schedule as a gap needing cover (its designated backup, when one is named, is who to ask first; Find cover ranks the rest). Refused when the shift has nobody assigned.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      id: z.number().int().positive(),
+      note: z.string().trim().max(500).nullable().default(null),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) return { ok: false, error: "That shift isn't on file." };
+      const rows = await db
+        .select()
+        .from(schema.bitShifts)
+        .where(
+          and(
+            eq(schema.bitShifts.id, args.id),
+            eq(schema.bitShifts.businessId, biz.id),
+          ),
+        );
+      const shift = rows[0];
+      if (!shift) return { ok: false, error: "That shift isn't on file." };
+      if (shift.employeeId == null) {
+        return {
+          ok: false,
+          error: "That shift has nobody assigned to call in.",
+        };
+      }
+      await db
+        .update(schema.bitShifts)
+        .set({
+          employeeId: null,
+          calledIn: 1,
+          calledInNote: args.note?.trim() ? args.note.trim() : null,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.bitShifts.id, shift.id));
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
+  clearBitShiftCalledIn: defineAction({
+    description:
+      "Clears one BIT shift's called-in flag (Staff & Scheduling tab): the shift goes back to being a plain open shift — the caller snapshot and call-in note come off — for when a call-in was tapped by mistake. Nothing else about the shift changes.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      id: z.number().int().positive(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) return { ok: false, error: "That shift isn't on file." };
+      await db
+        .update(schema.bitShifts)
+        .set({
+          employeeId: null,
+          employeeName: null,
+          calledIn: 0,
+          calledInNote: null,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(schema.bitShifts.id, args.id),
+            eq(schema.bitShifts.businessId, biz.id),
+          ),
+        );
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
+  // ---- Employee connections, availability book & sister
+  // locations (Derek, 2026-12-11 — the approved scheduling
+  // sample built into BIT on the existing staff model) --------
+  // The manager side runs from the Staff tab's Connections
+  // view; the employee side is the bare-bones Scheduling /
+  // Inventory Checks / My Profile shell a Connected copy
+  // opens. Everything writes the real BIT tables: bit_employees
+  // (connection_status / invite_code / person_token),
+  // bit_employee_availability_weeks (the dated 8-week book),
+  // bit_employee_time_off (status requested → approved /
+  // declined), bit_location_links and bit_coverage_requests.
+
+  inviteBitEmployee: defineAction({
+    description:
+      "Invites an employee to connect to one BIT business (Staff tab → Connections): creates their employee profile already marked 'invited', with a personal invite code (4 digits + their initials) they enter on their own copy of the app to connect — no shared password. The contact goes to their email when it contains an @, otherwise their phone. Returns the invite code so the manager can pass it along.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      name: z.string().trim().min(1).max(120),
+      contact: z.string().trim().min(1).max(200),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      id: z.number().nullable(),
+      inviteCode: z.string().nullable(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: boolean;
+      id: number | null;
+      inviteCode: string | null;
+      error: string | null;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) {
+        return {
+          ok: false,
+          id: null,
+          inviteCode: null,
+          error: "Set up the business before inviting staff.",
+        };
+      }
+      const existing = await db
+        .select({ inviteCode: schema.bitEmployees.inviteCode })
+        .from(schema.bitEmployees)
+        .where(eq(schema.bitEmployees.businessId, biz.id));
+      const used = new Set(
+        existing.map((r) => (r.inviteCode ?? "").toUpperCase()),
+      );
+      let code = `${bitCodeDigits()}-${bitInitials(args.name)}`;
+      while (used.has(code.toUpperCase())) {
+        code = `${bitCodeDigits()}-${bitInitials(args.name)}`;
+      }
+      const isEmail = args.contact.includes("@");
+      const inserted = await db
+        .insert(schema.bitEmployees)
+        .values({
+          businessId: biz.id,
+          name: args.name.trim(),
+          rolesJson: "[]",
+          phone: isEmail ? null : args.contact.trim(),
+          email: isEmail ? args.contact.trim() : null,
+          status: "active",
+          availabilityJson: "{}",
+          connectionStatus: "invited",
+          inviteCode: code,
+        })
+        .returning({ id: schema.bitEmployees.id });
+      const row = inserted[0];
+      if (!row) throw new Error("inviteBitEmployee: insert returned no rows");
+      ctx.invalidateQueries();
+      return { ok: true, id: row.id, inviteCode: code, error: null };
+    },
+  }),
+
+  setBitEmployeeConnection: defineAction({
+    description:
+      "Manages one BIT employee's app connection from the Staff tab's Connections view: 'disconnect' unlinks their copy (profile stays; status back to not connected, invite code cleared — and if THIS copy was linked as that employee, its identity is cleared too); 'mark_joined' records that an invited or join-requested employee is now connected; 'new_code' issues a fresh invite code (inviting them if they weren't).",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      employeeId: z.number().int().positive(),
+      mode: z.enum(["disconnect", "mark_joined", "new_code"]),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      inviteCode: z.string().nullable(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: boolean;
+      inviteCode: string | null;
+      error: string | null;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) return { ok: false, inviteCode: null, error: "That employee isn't on file." };
+      const rows = await db
+        .select()
+        .from(schema.bitEmployees)
+        .where(
+          and(
+            eq(schema.bitEmployees.id, args.employeeId),
+            eq(schema.bitEmployees.businessId, biz.id),
+          ),
+        );
+      const emp = rows[0];
+      if (!emp) return { ok: false, inviteCode: null, error: "That employee isn't on file." };
+      if (args.mode === "disconnect") {
+        await db
+          .update(schema.bitEmployees)
+          .set({ connectionStatus: "none", inviteCode: null, updatedAt: new Date() })
+          .where(eq(schema.bitEmployees.id, emp.id));
+        const identity = await loadBitIdentity(ctx);
+        if (identity.employeeId === emp.id && identity.businessId === biz.id) {
+          await saveBitIdentity(ctx, { employeeId: null, businessId: null });
+        }
+        ctx.invalidateQueries();
+        return { ok: true, inviteCode: null, error: null };
+      }
+      if (args.mode === "mark_joined") {
+        await db
+          .update(schema.bitEmployees)
+          .set({ connectionStatus: "connected", updatedAt: new Date() })
+          .where(eq(schema.bitEmployees.id, emp.id));
+        ctx.invalidateQueries();
+        return { ok: true, inviteCode: emp.inviteCode, error: null };
+      }
+      // new_code
+      const all = await db
+        .select({ inviteCode: schema.bitEmployees.inviteCode })
+        .from(schema.bitEmployees)
+        .where(eq(schema.bitEmployees.businessId, biz.id));
+      const used = new Set(all.map((r) => (r.inviteCode ?? "").toUpperCase()));
+      let code = `${bitCodeDigits()}-${bitInitials(emp.name)}`;
+      while (used.has(code.toUpperCase())) {
+        code = `${bitCodeDigits()}-${bitInitials(emp.name)}`;
+      }
+      await db
+        .update(schema.bitEmployees)
+        .set({
+          inviteCode: code,
+          connectionStatus:
+            emp.connectionStatus === "connected"
+              ? "connected"
+              : "invited",
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.bitEmployees.id, emp.id));
+      ctx.invalidateQueries();
+      return { ok: true, inviteCode: code, error: null };
+    },
+  }),
+
+  resolveBitJoinRequest: defineAction({
+    description:
+      "Approves or declines one employee's request to join a BIT business with the location join code (Staff tab → Connections → Requests). Approving connects them — their own copy opens the employee side for this business. Declining removes the request's profile row entirely (it only ever existed as the request) and clears this copy's identity if it was waiting on that row.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      employeeId: z.number().int().positive(),
+      decision: z.enum(["approve", "decline"]),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) return { ok: false, error: "That request isn't on file." };
+      const rows = await db
+        .select()
+        .from(schema.bitEmployees)
+        .where(
+          and(
+            eq(schema.bitEmployees.id, args.employeeId),
+            eq(schema.bitEmployees.businessId, biz.id),
+          ),
+        );
+      const emp = rows[0];
+      if (!emp || emp.connectionStatus !== "join_requested") {
+        return { ok: false, error: "That request isn't waiting anymore." };
+      }
+      if (args.decision === "approve") {
+        await db
+          .update(schema.bitEmployees)
+          .set({ connectionStatus: "connected", updatedAt: new Date() })
+          .where(eq(schema.bitEmployees.id, emp.id));
+      } else {
+        await db.batch([
+          db
+            .delete(schema.bitEmployeeAvailabilityWeeks)
+            .where(
+              eq(schema.bitEmployeeAvailabilityWeeks.employeeId, emp.id),
+            ),
+          db
+            .delete(schema.bitEmployees)
+            .where(eq(schema.bitEmployees.id, emp.id)),
+        ]);
+        const identity = await loadBitIdentity(ctx);
+        if (identity.employeeId === emp.id && identity.businessId === biz.id) {
+          await saveBitIdentity(ctx, { employeeId: null, businessId: null });
+        }
+      }
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
+  getBitConnections: defineAction({
+    description:
+      "Reads the Staff tab's Connections view for one BIT business: the business's join code (for employees asking to join) and link code (for sister locations), generated on first read and stable after; every sister-location link touching this business (direction and status — a 'requested' link from another business is waiting for THIS business's approval); every coverage request in or out (open / offered / covered / declined, with the offered employee); and, per employee, how much of the dated availability book they have set inside the 8-week window starting firstWeekStart — weeks set and the furthest week set — so a week with no row reads 'not set yet', never as time off.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      firstWeekStart: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
+    }),
+    response: z.object({
+      joinCode: z.string().nullable(),
+      linkCode: z.string().nullable(),
+      links: z.array(
+        z.object({
+          id: z.number(),
+          otherBusinessId: z.number(),
+          otherBusinessName: z.string(),
+          direction: z.enum(["outgoing", "incoming"]),
+          status: z.enum(["requested", "linked"]),
+        }),
+      ),
+      coverage: z.array(
+        z.object({
+          id: z.number(),
+          direction: z.enum(["incoming", "outgoing"]),
+          otherBusinessId: z.number(),
+          otherBusinessName: z.string(),
+          date: z.string(),
+          startTime: z.string(),
+          endTime: z.string(),
+          role: z.string(),
+          status: z.enum(["open", "offered", "covered", "declined"]),
+          offeredEmployeeId: z.number().nullable(),
+          offeredEmployeeName: z.string().nullable(),
+        }),
+      ),
+      availability: z.array(
+        z.object({
+          employeeId: z.number(),
+          weeksSet: z.number(),
+          furthestWeekStart: z.string().nullable(),
+        }),
+      ),
+    }),
+    handler: async (ctx, args) => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      const empty = {
+        joinCode: null,
+        linkCode: null,
+        links: [],
+        coverage: [],
+        availability: [],
+      };
+      if (!biz) return empty;
+      const codes = await ensureBitBusinessCodes(ctx, biz);
+      const allBiz = await db
+        .select({ id: schema.bitBusiness.id, name: schema.bitBusiness.name })
+        .from(schema.bitBusiness);
+      const nameOf = new Map(allBiz.map((b) => [b.id, b.name]));
+      const [linkRows, covRows, weekRows] = await Promise.all([
+        db
+          .select()
+          .from(schema.bitLocationLinks)
+          .orderBy(asc(schema.bitLocationLinks.id)),
+        db
+          .select()
+          .from(schema.bitCoverageRequests)
+          .orderBy(
+            asc(schema.bitCoverageRequests.date),
+            asc(schema.bitCoverageRequests.id),
+          ),
+        db
+          .select()
+          .from(schema.bitEmployeeAvailabilityWeeks)
+          .where(
+            eq(schema.bitEmployeeAvailabilityWeeks.businessId, biz.id),
+          ),
+      ]);
+      const links = linkRows
+        .filter(
+          (l) => l.fromBusinessId === biz.id || l.toBusinessId === biz.id,
+        )
+        .map((l) => {
+          const outgoing = l.fromBusinessId === biz.id;
+          const otherId = outgoing ? l.toBusinessId : l.fromBusinessId;
+          return {
+            id: l.id,
+            otherBusinessId: otherId,
+            otherBusinessName: nameOf.get(otherId) ?? "Another location",
+            direction: (outgoing ? "outgoing" : "incoming") as
+              | "outgoing"
+              | "incoming",
+            status: l.status,
+          };
+        });
+      const coverage = covRows
+        .filter(
+          (c) => c.fromBusinessId === biz.id || c.toBusinessId === biz.id,
+        )
+        .map((c) => {
+          // "incoming" = another location is asking THIS one
+          // for cover (this business provides); "outgoing" =
+          // this business asked a sister location.
+          const incoming = c.toBusinessId === biz.id;
+          const otherId = incoming ? c.fromBusinessId : c.toBusinessId;
+          return {
+            id: c.id,
+            direction: (incoming ? "incoming" : "outgoing") as
+              | "incoming"
+              | "outgoing",
+            otherBusinessId: otherId,
+            otherBusinessName: nameOf.get(otherId) ?? "Another location",
+            date: c.date,
+            startTime: c.startTime,
+            endTime: c.endTime,
+            role: c.role,
+            status: c.status,
+            offeredEmployeeId: c.offeredEmployeeId,
+            offeredEmployeeName: c.offeredEmployeeName,
+          };
+        });
+      // The 8 week-starts of the book window from firstWeekStart.
+      const windowStarts = new Set<string>();
+      {
+        const d = new Date(`${args.firstWeekStart}T00:00:00Z`);
+        for (let i = 0; i < 8; i++) {
+          windowStarts.add(d.toISOString().slice(0, 10));
+          d.setUTCDate(d.getUTCDate() + 7);
+        }
+      }
+      const byEmployee = new Map<
+        number,
+        { weeksSet: number; furthestWeekStart: string | null }
+      >();
+      for (const w of weekRows) {
+        if (!windowStarts.has(w.weekStart)) continue;
+        if (!parseAvailDays(w.daysJson)) continue;
+        const cur = byEmployee.get(w.employeeId) ?? {
+          weeksSet: 0,
+          furthestWeekStart: null,
+        };
+        cur.weeksSet += 1;
+        if (
+          cur.furthestWeekStart == null ||
+          w.weekStart > cur.furthestWeekStart
+        ) {
+          cur.furthestWeekStart = w.weekStart;
+        }
+        byEmployee.set(w.employeeId, cur);
+      }
+      return {
+        joinCode: codes.joinCode,
+        linkCode: codes.linkCode,
+        links,
+        coverage,
+        availability: [...byEmployee.entries()].map(
+          ([employeeId, v]) => ({ employeeId, ...v }),
+        ),
+      };
+    },
+  }),
+
+  requestBitLocationLink: defineAction({
+    description:
+      "Asks to link a sister location to one BIT business by the other location's link code (Staff tab → Connections). The other location's manager approves on their side before anything is shared; until then the link sits as 'requested'. Refuses codes that match no location, the business's own code, and pairs already linked or already waiting.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      code: z.string().trim().min(1).max(40),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      otherBusinessName: z.string().nullable(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: boolean;
+      otherBusinessName: string | null;
+      error: string | null;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) {
+        return { ok: false, otherBusinessName: null, error: "Set up the business first." };
+      }
+      const wanted = args.code.trim().toUpperCase();
+      const all = await db.select().from(schema.bitBusiness);
+      const target = all.find(
+        (b) => (b.linkCode ?? "").toUpperCase() === wanted && wanted !== "",
+      );
+      if (!target) {
+        return {
+          ok: false,
+          otherBusinessName: null,
+          error:
+            "That code doesn't match a location — check the code with the other location's manager.",
+        };
+      }
+      if (target.id === biz.id) {
+        return {
+          ok: false,
+          otherBusinessName: null,
+          error: "That's this location's own link code.",
+        };
+      }
+      const existing = await db.select().from(schema.bitLocationLinks);
+      const clash = existing.find(
+        (l) =>
+          (l.fromBusinessId === biz.id && l.toBusinessId === target.id) ||
+          (l.fromBusinessId === target.id && l.toBusinessId === biz.id),
+      );
+      if (clash) {
+        return {
+          ok: false,
+          otherBusinessName: target.name,
+          error:
+            clash.status === "linked"
+              ? `${target.name} is already linked.`
+              : `A link request between here and ${target.name} is already waiting.`,
+        };
+      }
+      await db.insert(schema.bitLocationLinks).values({
+        fromBusinessId: biz.id,
+        toBusinessId: target.id,
+        status: "requested",
+      });
+      ctx.invalidateQueries();
+      return { ok: true, otherBusinessName: target.name, error: null };
+    },
+  }),
+
+  resolveBitLocationLink: defineAction({
+    description:
+      "Approves or declines a sister-location link request addressed to one BIT business (Staff tab → Connections). Approving links the two locations — each can then ask the other for shift coverage. Declining removes the request; nothing was shared while it waited.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      linkId: z.number().int().positive(),
+      decision: z.enum(["approve", "decline"]),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) return { ok: false, error: "That request isn't on file." };
+      const rows = await db
+        .select()
+        .from(schema.bitLocationLinks)
+        .where(eq(schema.bitLocationLinks.id, args.linkId));
+      const link = rows[0];
+      if (
+        !link ||
+        link.toBusinessId !== biz.id ||
+        link.status !== "requested"
+      ) {
+        return { ok: false, error: "That request isn't waiting anymore." };
+      }
+      if (args.decision === "approve") {
+        await db
+          .update(schema.bitLocationLinks)
+          .set({ status: "linked", updatedAt: new Date() })
+          .where(eq(schema.bitLocationLinks.id, link.id));
+      } else {
+        await db
+          .delete(schema.bitLocationLinks)
+          .where(eq(schema.bitLocationLinks.id, link.id));
+      }
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
+  createBitCoverageRequest: defineAction({
+    description:
+      "Asks a linked sister location to cover a shift (Staff tab → Connections): this business needs the cover (date, start/end, role) and the linked location is asked. The asked location's manager sees it as an incoming request and can offer one of their employees; the request then waits on that employee's answer. Refused unless the two locations are actually linked.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      toBusinessId: z.number().int().positive(),
+      date: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
+      startTime: z
+        .string()
+        .regex(/^\d{2}:\d{2}$/, "Time must be HH:MM"),
+      endTime: z
+        .string()
+        .regex(/^\d{2}:\d{2}$/, "Time must be HH:MM"),
+      role: z.string().trim().max(60).default(""),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      id: z.number().nullable(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; id: number | null; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) return { ok: false, id: null, error: "Set up the business first." };
+      if (args.toBusinessId === biz.id) {
+        return { ok: false, id: null, error: "Pick a sister location, not this one." };
+      }
+      if (args.endTime <= args.startTime) {
+        return { ok: false, id: null, error: "The end time must be after the start time." };
+      }
+      const links = await db.select().from(schema.bitLocationLinks);
+      const linked = links.some(
+        (l) =>
+          l.status === "linked" &&
+          ((l.fromBusinessId === biz.id && l.toBusinessId === args.toBusinessId) ||
+            (l.fromBusinessId === args.toBusinessId && l.toBusinessId === biz.id)),
+      );
+      if (!linked) {
+        return {
+          ok: false,
+          id: null,
+          error: "That location isn't linked yet — link it before asking for coverage.",
+        };
+      }
+      const inserted = await db
+        .insert(schema.bitCoverageRequests)
+        .values({
+          fromBusinessId: biz.id,
+          toBusinessId: args.toBusinessId,
+          date: args.date,
+          startTime: args.startTime,
+          endTime: args.endTime,
+          role: args.role.trim(),
+          status: "open",
+        })
+        .returning({ id: schema.bitCoverageRequests.id });
+      const row = inserted[0];
+      if (!row) throw new Error("createBitCoverageRequest: insert returned no rows");
+      ctx.invalidateQueries();
+      return { ok: true, id: row.id, error: null };
+    },
+  }),
+
+  offerBitCoverage: defineAction({
+    description:
+      "Offers one of this business's own employees for a sister location's coverage request (Staff tab → Connections): the request moves to 'offered' and the employee sees it on their own side to accept or decline. Only for requests addressed to this business that are still open, and only for employees of this business.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      coverageId: z.number().int().positive(),
+      employeeId: z.number().int().positive(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) return { ok: false, error: "That request isn't on file." };
+      const covRows = await db
+        .select()
+        .from(schema.bitCoverageRequests)
+        .where(eq(schema.bitCoverageRequests.id, args.coverageId));
+      const cov = covRows[0];
+      if (!cov || cov.toBusinessId !== biz.id || cov.status !== "open") {
+        return { ok: false, error: "That request isn't open anymore." };
+      }
+      const empRows = await db
+        .select()
+        .from(schema.bitEmployees)
+        .where(
+          and(
+            eq(schema.bitEmployees.id, args.employeeId),
+            eq(schema.bitEmployees.businessId, biz.id),
+          ),
+        );
+      const emp = empRows[0];
+      if (!emp) return { ok: false, error: "That employee isn't on file." };
+      await db
+        .update(schema.bitCoverageRequests)
+        .set({
+          status: "offered",
+          offeredEmployeeId: emp.id,
+          offeredEmployeeName: emp.name,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.bitCoverageRequests.id, cov.id));
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
+  respondBitCoverage: defineAction({
+    description:
+      "The offered employee's answer to a sister location's coverage request, from their own side: 'accept' marks the request covered (both locations and the manager see it), 'decline' marks it declined. Only the employee the shift was offered to, on the copy linked as that employee, can answer, and only while the offer is open.",
+    request: z.object({
+      coverageId: z.number().int().positive(),
+      decision: z.enum(["accept", "decline"]),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const identity = await loadBitIdentity(ctx);
+      if (identity.employeeId == null) {
+        return { ok: false, error: "This copy isn't linked to an employee profile." };
+      }
+      const rows = await db
+        .select()
+        .from(schema.bitCoverageRequests)
+        .where(eq(schema.bitCoverageRequests.id, args.coverageId));
+      const cov = rows[0];
+      if (
+        !cov ||
+        cov.status !== "offered" ||
+        cov.offeredEmployeeId !== identity.employeeId
+      ) {
+        return { ok: false, error: "That offer isn't waiting on you anymore." };
+      }
+      await db
+        .update(schema.bitCoverageRequests)
+        .set({
+          status: args.decision === "accept" ? "covered" : "declined",
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.bitCoverageRequests.id, cov.id));
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
+  getBitAvailabilityBook: defineAction({
+    description:
+      "Reads one BIT employee's dated availability book: the 8 weeks (about 2 months) starting firstWeekStart (a Monday), each week either its 7 days of { am, mid, eve } parts the person can work, or null when the week was never set — 'not set yet', which is different from time off. The employee reads their own book from their side; the manager reads anyone's from the Staff tab.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      employeeId: z.number().int().positive(),
+      firstWeekStart: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
+    }),
+    response: z.object({
+      weeks: z.array(
+        z.object({
+          weekStart: z.string(),
+          days: z
+            .array(
+              z.object({
+                am: z.boolean(),
+                mid: z.boolean(),
+                eve: z.boolean(),
+              }),
+            )
+            .nullable(),
+        }),
+      ),
+    }),
+    handler: async (ctx, args) => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      const starts: string[] = [];
+      {
+        const d = new Date(`${args.firstWeekStart}T00:00:00Z`);
+        for (let i = 0; i < 8; i++) {
+          starts.push(d.toISOString().slice(0, 10));
+          d.setUTCDate(d.getUTCDate() + 7);
+        }
+      }
+      if (!biz) return { weeks: starts.map((weekStart) => ({ weekStart, days: null })) };
+      const rows = await db
+        .select()
+        .from(schema.bitEmployeeAvailabilityWeeks)
+        .where(
+          and(
+            eq(schema.bitEmployeeAvailabilityWeeks.businessId, biz.id),
+            eq(schema.bitEmployeeAvailabilityWeeks.employeeId, args.employeeId),
+          ),
+        );
+      const byWeek = new Map(rows.map((r) => [r.weekStart, r.daysJson]));
+      return {
+        weeks: starts.map((weekStart) => {
+          const raw = byWeek.get(weekStart);
+          return { weekStart, days: raw ? parseAvailDays(raw) : null };
+        }),
+      };
+    },
+  }),
+
+  saveBitAvailabilityBook: defineAction({
+    description:
+      "Saves one BIT employee's dated availability book in one go — every week in the payload is upserted, and a week whose days are all off is cleared back to 'not set yet' (its row is removed), so paging around and setting only some weeks is safe. A Connected copy may only save its OWN book (the employee it is linked as); a Primary copy may save anyone's.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      employeeId: z.number().int().positive(),
+      weeks: z
+        .array(
+          z.object({
+            weekStart: z
+              .string()
+              .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
+            days: z
+              .array(
+                z.object({
+                  am: z.boolean(),
+                  mid: z.boolean(),
+                  eve: z.boolean(),
+                }),
+              )
+              .length(7),
+          }),
+        )
+        .min(1)
+        .max(8),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) return { ok: false, error: "That employee isn't on file." };
+      const { role } = await loadAccountSettings(ctx);
+      if (role === "connected") {
+        const identity = await loadBitIdentity(ctx);
+        if (
+          identity.employeeId !== args.employeeId ||
+          identity.businessId !== biz.id
+        ) {
+          return {
+            ok: false,
+            error: "You can only save your own availability.",
+          };
+        }
+      }
+      const empRows = await db
+        .select({ id: schema.bitEmployees.id })
+        .from(schema.bitEmployees)
+        .where(
+          and(
+            eq(schema.bitEmployees.id, args.employeeId),
+            eq(schema.bitEmployees.businessId, biz.id),
+          ),
+        );
+      if (!empRows[0]) return { ok: false, error: "That employee isn't on file." };
+      const existing = await db
+        .select()
+        .from(schema.bitEmployeeAvailabilityWeeks)
+        .where(
+          and(
+            eq(schema.bitEmployeeAvailabilityWeeks.businessId, biz.id),
+            eq(schema.bitEmployeeAvailabilityWeeks.employeeId, args.employeeId),
+          ),
+        );
+      const existingByWeek = new Map(existing.map((r) => [r.weekStart, r.id]));
+      const statements: BatchItem<"sqlite">[] = [];
+      for (const week of args.weeks) {
+        const anySet = week.days.some((d) => d.am || d.mid || d.eve);
+        const existingId = existingByWeek.get(week.weekStart);
+        if (!anySet) {
+          if (existingId != null) {
+            statements.push(
+              db
+                .delete(schema.bitEmployeeAvailabilityWeeks)
+                .where(
+                  eq(schema.bitEmployeeAvailabilityWeeks.id, existingId),
+                ),
+            );
+          }
+          continue;
+        }
+        const daysJson = JSON.stringify(week.days);
+        if (existingId != null) {
+          statements.push(
+            db
+              .update(schema.bitEmployeeAvailabilityWeeks)
+              .set({ daysJson, updatedAt: new Date() })
+              .where(eq(schema.bitEmployeeAvailabilityWeeks.id, existingId)),
+          );
+        } else {
+          statements.push(
+            db.insert(schema.bitEmployeeAvailabilityWeeks).values({
+              businessId: biz.id,
+              employeeId: args.employeeId,
+              weekStart: week.weekStart,
+              daysJson,
+            }),
+          );
+        }
+      }
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
+  requestBitTimeOff: defineAction({
+    description:
+      "An employee's own time-off request from their side: one day (any day inside the 2-month availability window — the client offers the days), with an optional note for the manager. Lands on the business's time-off record as 'requested' — it takes effect only when the manager approves it. A second still-waiting request for the same day is refused. Only the copy linked as that employee can send it.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      date: z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD"),
+      note: z.string().trim().max(300).nullable().default(null),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      id: z.number().nullable(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; id: number | null; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) return { ok: false, id: null, error: "That business isn't on file." };
+      const identity = await loadBitIdentity(ctx);
+      if (identity.employeeId == null || identity.businessId !== biz.id) {
+        return {
+          ok: false,
+          id: null,
+          error: "This copy isn't linked to an employee at this location.",
+        };
+      }
+      const empRows = await db
+        .select()
+        .from(schema.bitEmployees)
+        .where(
+          and(
+            eq(schema.bitEmployees.id, identity.employeeId),
+            eq(schema.bitEmployees.businessId, biz.id),
+          ),
+        );
+      const emp = empRows[0];
+      if (!emp || emp.connectionStatus !== "connected") {
+        return {
+          ok: false,
+          id: null,
+          error: "This copy isn't linked to an employee at this location.",
+        };
+      }
+      const dup = await db
+        .select({ id: schema.bitEmployeeTimeOff.id })
+        .from(schema.bitEmployeeTimeOff)
+        .where(
+          and(
+            eq(schema.bitEmployeeTimeOff.businessId, biz.id),
+            eq(schema.bitEmployeeTimeOff.employeeId, emp.id),
+            eq(schema.bitEmployeeTimeOff.startDate, args.date),
+            eq(schema.bitEmployeeTimeOff.endDate, args.date),
+            eq(schema.bitEmployeeTimeOff.status, "requested"),
+          ),
+        );
+      if (dup.length > 0) {
+        return {
+          ok: false,
+          id: null,
+          error: "You already have a request waiting for that day.",
+        };
+      }
+      const inserted = await db
+        .insert(schema.bitEmployeeTimeOff)
+        .values({
+          businessId: biz.id,
+          employeeId: emp.id,
+          employeeName: emp.name,
+          startDate: args.date,
+          endDate: args.date,
+          reason: args.note?.trim() ? args.note.trim() : null,
+          notes: null,
+          status: "requested",
+        })
+        .returning({ id: schema.bitEmployeeTimeOff.id });
+      const row = inserted[0];
+      if (!row) throw new Error("requestBitTimeOff: insert returned no rows");
+      ctx.invalidateQueries();
+      return { ok: true, id: row.id, error: null };
+    },
+  }),
+
+  resolveBitTimeOff: defineAction({
+    description:
+      "Approves or declines an employee's time-off request (Staff tab → Connections → Requests, or the Time off view). Approving puts the time off in force AND takes the employee off any shifts already scheduled inside those dates — the gap shows on the schedule as an open shift to fill. Declining just records the answer; the employee sees both outcomes on their side.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      id: z.number().int().positive(),
+      decision: z.enum(["approve", "decline"]),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) return { ok: false, error: "That request isn't on file." };
+      const rows = await db
+        .select()
+        .from(schema.bitEmployeeTimeOff)
+        .where(
+          and(
+            eq(schema.bitEmployeeTimeOff.id, args.id),
+            eq(schema.bitEmployeeTimeOff.businessId, biz.id),
+          ),
+        );
+      const entry = rows[0];
+      if (!entry || entry.status !== "requested") {
+        return { ok: false, error: "That request isn't waiting anymore." };
+      }
+      if (args.decision === "decline") {
+        await db
+          .update(schema.bitEmployeeTimeOff)
+          .set({ status: "declined" })
+          .where(eq(schema.bitEmployeeTimeOff.id, entry.id));
+        ctx.invalidateQueries();
+        return { ok: true, error: null };
+      }
+      // Approve: the time off takes force and the employee
+      // comes off any shifts inside the range (the shifts stay
+      // on the schedule as open shifts, minus a called-in flag
+      // that no longer applies).
+      const affected = await db
+        .select({ id: schema.bitShifts.id })
+        .from(schema.bitShifts)
+        .where(
+          and(
+            eq(schema.bitShifts.businessId, biz.id),
+            eq(schema.bitShifts.employeeId, entry.employeeId),
+            gte(schema.bitShifts.date, entry.startDate),
+            lte(schema.bitShifts.date, entry.endDate),
+          ),
+        );
+      const statements: BatchItem<"sqlite">[] = [
+        db
+          .update(schema.bitEmployeeTimeOff)
+          .set({ status: "approved" })
+          .where(eq(schema.bitEmployeeTimeOff.id, entry.id)),
+        ...affected.map((s) =>
+          db
+            .update(schema.bitShifts)
+            .set({
+              employeeId: null,
+              employeeName: null,
+              calledIn: 0,
+              calledInNote: null,
+              updatedAt: new Date(),
+            })
+            .where(eq(schema.bitShifts.id, s.id)),
+        ),
+      ];
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
+  getBitEmployeeMe: defineAction({
+    description:
+      "Who THIS copy of the app is, for the BIT employee side: the acting role; the employee link when one is in force (business + employee names) or waiting on a manager's approval ('pending'); and every location this person is connected to, invited to, or waiting on, found by their person token across all businesses — their My connections list. A Primary copy gets role 'primary' and no link.",
+    request: z.object({}),
+    response: z.object({
+      role: z.enum(["primary", "connected"]),
+      linked: z
+        .object({
+          businessId: z.number(),
+          businessName: z.string(),
+          employeeId: z.number(),
+          employeeName: z.string(),
+        })
+        .nullable(),
+      pending: z
+        .object({
+          businessId: z.number(),
+          businessName: z.string(),
+          employeeId: z.number(),
+        })
+        .nullable(),
+      locations: z.array(
+        z.object({
+          businessId: z.number(),
+          businessName: z.string(),
+          employeeId: z.number(),
+          status: z.enum(["invited", "join_requested", "connected"]),
+        }),
+      ),
+    }),
+    handler: async (ctx) => {
+      const db = ctx.db<typeof schema>();
+      const { role } = await loadAccountSettings(ctx);
+      const identity = await loadBitIdentity(ctx);
+      const empty = { role, linked: null, pending: null, locations: [] };
+      if (identity.employeeId == null || identity.businessId == null) {
+        // No direct link — still surface any locations this
+        // person's token is attached to (e.g. a second
+        // location joined from My Profile).
+        if (!identity.personToken) return empty;
+        const rows = await db
+          .select()
+          .from(schema.bitEmployees)
+          .where(eq(schema.bitEmployees.personToken, identity.personToken));
+        const bizRows = await db
+          .select({ id: schema.bitBusiness.id, name: schema.bitBusiness.name })
+          .from(schema.bitBusiness);
+        const nameOf = new Map(bizRows.map((b) => [b.id, b.name]));
+        return {
+          role,
+          linked: null,
+          pending: null,
+          locations: rows
+            .filter((r) => r.connectionStatus !== "none")
+            .map((r) => ({
+              businessId: r.businessId,
+              businessName: nameOf.get(r.businessId) ?? "A location",
+              employeeId: r.id,
+              status: r.connectionStatus as
+                | "invited"
+                | "join_requested"
+                | "connected",
+            })),
+        };
+      }
+      const empRows = await db
+        .select()
+        .from(schema.bitEmployees)
+        .where(eq(schema.bitEmployees.id, identity.employeeId));
+      const emp = empRows[0];
+      const bizRows = await db
+        .select({ id: schema.bitBusiness.id, name: schema.bitBusiness.name })
+        .from(schema.bitBusiness);
+      const nameOf = new Map(bizRows.map((b) => [b.id, b.name]));
+      let linked: {
+        businessId: number;
+        businessName: string;
+        employeeId: number;
+        employeeName: string;
+      } | null = null;
+      let pending: {
+        businessId: number;
+        businessName: string;
+        employeeId: number;
+      } | null = null;
+      if (emp && emp.businessId === identity.businessId) {
+        if (emp.connectionStatus === "connected") {
+          linked = {
+            businessId: emp.businessId,
+            businessName: nameOf.get(emp.businessId) ?? "Your location",
+            employeeId: emp.id,
+            employeeName: emp.name,
+          };
+        } else if (emp.connectionStatus === "join_requested") {
+          pending = {
+            businessId: emp.businessId,
+            businessName: nameOf.get(emp.businessId) ?? "Your location",
+            employeeId: emp.id,
+          };
+        }
+      }
+      let locations: {
+        businessId: number;
+        businessName: string;
+        employeeId: number;
+        status: "invited" | "join_requested" | "connected";
+      }[] = [];
+      if (identity.personToken) {
+        const rows = await db
+          .select()
+          .from(schema.bitEmployees)
+          .where(eq(schema.bitEmployees.personToken, identity.personToken));
+        locations = rows
+          .filter((r) => r.connectionStatus !== "none")
+          .map((r) => ({
+            businessId: r.businessId,
+            businessName: nameOf.get(r.businessId) ?? "A location",
+            employeeId: r.id,
+            status: r.connectionStatus as
+              | "invited"
+              | "join_requested"
+              | "connected",
+          }));
+      }
+      if (
+        linked &&
+        !locations.some(
+          (l) =>
+            l.employeeId === linked.employeeId &&
+            l.businessId === linked.businessId,
+        )
+      ) {
+        locations = [
+          {
+            businessId: linked.businessId,
+            businessName: linked.businessName,
+            employeeId: linked.employeeId,
+            status: "connected",
+          },
+          ...locations,
+        ];
+      }
+      return { role, linked, pending, locations };
+    },
+  }),
+
+  joinBitByInviteCode: defineAction({
+    description:
+      "Connects THIS copy of the app as an employee, using the personal invite code their manager sent them: the invited profile is marked connected, stamped with this copy's person token (minted on first connect), and this copy's identity + acting role are set to that employee — so BIT opens on the bare-bones employee side. A code that matches no waiting invite is refused with nothing changed.",
+    request: z.object({
+      code: z.string().trim().min(1).max(40),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      businessName: z.string().nullable(),
+      employeeName: z.string().nullable(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: boolean;
+      businessName: string | null;
+      employeeName: string | null;
+      error: string | null;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const wanted = args.code.trim().toUpperCase();
+      const rows = await db
+        .select()
+        .from(schema.bitEmployees)
+        .where(eq(schema.bitEmployees.connectionStatus, "invited"));
+      const emp = rows.find(
+        (r) => (r.inviteCode ?? "").toUpperCase() === wanted && wanted !== "",
+      );
+      if (!emp) {
+        return {
+          ok: false,
+          businessName: null,
+          employeeName: null,
+          error:
+            "That code doesn't match a waiting invite — check it with your manager.",
+        };
+      }
+      const identity = await loadBitIdentity(ctx);
+      const personToken =
+        identity.personToken ??
+        `person-${Date.now()}-${bitCodeDigits()}${bitCodeDigits()}`;
+      await db
+        .update(schema.bitEmployees)
+        .set({
+          connectionStatus: "connected",
+          personToken,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.bitEmployees.id, emp.id));
+      await saveBitIdentity(ctx, {
+        employeeId: emp.id,
+        businessId: emp.businessId,
+        personToken,
+        role: "connected",
+      });
+      const bizRows = await db
+        .select({ name: schema.bitBusiness.name })
+        .from(schema.bitBusiness)
+        .where(eq(schema.bitBusiness.id, emp.businessId));
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        businessName: bizRows[0]?.name ?? null,
+        employeeName: emp.name,
+        error: null,
+      };
+    },
+  }),
+
+  joinBitByLocationCode: defineAction({
+    description:
+      "Asks to join a BIT location with its join code, from the employee side (the connect screen, or My Profile → Join another BIT): creates the person's profile at that location as a join request with their name and contact — the location's manager approves before the person sees anything there. This copy's person token ties the new row to their rows at other locations; when this copy has no employee link yet, the request becomes its pending identity and its role flips to Connected. Refuses when the person is already connected or already waiting at that location.",
+    request: z.object({
+      code: z.string().trim().min(1).max(40),
+      name: z.string().trim().min(1).max(120),
+      phone: z.string().trim().max(60).nullable().default(null),
+      email: z.string().trim().max(200).nullable().default(null),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      businessName: z.string().nullable(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: boolean;
+      businessName: string | null;
+      error: string | null;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const wanted = args.code.trim().toUpperCase();
+      const all = await db.select().from(schema.bitBusiness);
+      const biz = all.find(
+        (b) => (b.joinCode ?? "").toUpperCase() === wanted && wanted !== "",
+      );
+      if (!biz) {
+        return {
+          ok: false,
+          businessName: null,
+          error:
+            "That code doesn't match a location — check the code with the location's manager.",
+        };
+      }
+      const identity = await loadBitIdentity(ctx);
+      const personToken =
+        identity.personToken ??
+        `person-${Date.now()}-${bitCodeDigits()}${bitCodeDigits()}`;
+      const mine = await db
+        .select()
+        .from(schema.bitEmployees)
+        .where(eq(schema.bitEmployees.personToken, personToken));
+      const existing = mine.find((r) => r.businessId === biz.id);
+      if (existing) {
+        if (existing.connectionStatus === "connected") {
+          return {
+            ok: false,
+            businessName: biz.name,
+            error: `You're already connected to ${biz.name}.`,
+          };
+        }
+        if (existing.connectionStatus === "join_requested") {
+          return {
+            ok: false,
+            businessName: biz.name,
+            error: `Your request to join ${biz.name} is already waiting for its manager.`,
+          };
+        }
+        if (existing.connectionStatus === "invited") {
+          return {
+            ok: false,
+            businessName: biz.name,
+            error: `${biz.name} has already invited you — use your invite code to connect.`,
+          };
+        }
+      }
+      const inserted = await db
+        .insert(schema.bitEmployees)
+        .values({
+          businessId: biz.id,
+          name: args.name.trim(),
+          rolesJson: "[]",
+          phone: args.phone?.trim() ? args.phone.trim() : null,
+          email: args.email?.trim() ? args.email.trim() : null,
+          status: "active",
+          availabilityJson: "{}",
+          connectionStatus: "join_requested",
+          personToken,
+        })
+        .returning({ id: schema.bitEmployees.id });
+      const row = inserted[0];
+      if (!row) throw new Error("joinBitByLocationCode: insert returned no rows");
+      if (identity.employeeId == null) {
+        await saveBitIdentity(ctx, {
+          employeeId: row.id,
+          businessId: biz.id,
+          personToken,
+          role: "connected",
+        });
+      } else if (identity.personToken == null) {
+        await saveBitIdentity(ctx, { personToken });
+      }
+      ctx.invalidateQueries();
+      return { ok: true, businessName: biz.name, error: null };
+    },
+  }),
+
+  saveBitOwnProfile: defineAction({
+    description:
+      "An employee editing their OWN profile from My Profile on the employee side: name, roles, phone, email, emergency contact and their max-hours-per-week cap. The row edited is the one this copy is linked as — there is no employee id in the request, so a connected copy can only ever change its own profile. A rename updates the name snapshot on their shifts, time-off entries and certifications, exactly like the manager-side save.",
+    request: z.object({
+      name: z.string().trim().min(1).max(120),
+      roles: z.array(z.string().trim().min(1).max(60)).max(12).default([]),
+      phone: z.string().trim().max(60).nullable().default(null),
+      email: z.string().trim().max(200).nullable().default(null),
+      emergencyContactName: z
+        .string()
+        .trim()
+        .max(120)
+        .nullable()
+        .default(null),
+      emergencyContactPhone: z
+        .string()
+        .trim()
+        .max(60)
+        .nullable()
+        .default(null),
+      maxWeeklyHours: z.number().min(0).max(168).nullable().default(null),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const identity = await loadBitIdentity(ctx);
+      if (identity.employeeId == null || identity.businessId == null) {
+        return {
+          ok: false,
+          error: "This copy isn't linked to an employee profile.",
+        };
+      }
+      const rows = await db
+        .select()
+        .from(schema.bitEmployees)
+        .where(
+          and(
+            eq(schema.bitEmployees.id, identity.employeeId),
+            eq(schema.bitEmployees.businessId, identity.businessId),
+          ),
+        );
+      const emp = rows[0];
+      if (!emp || emp.connectionStatus !== "connected") {
+        return {
+          ok: false,
+          error: "This copy isn't linked to an employee profile.",
+        };
+      }
+      const clean = (v: string | null | undefined) =>
+        v?.trim() ? v.trim() : null;
+      const name = args.name.trim();
+      const statements: BatchItem<"sqlite">[] = [
+        db
+          .update(schema.bitEmployees)
+          .set({
+            name,
+            rolesJson: JSON.stringify(
+              [...new Set(args.roles.map((r) => r.trim()).filter(Boolean))],
+            ),
+            phone: clean(args.phone),
+            email: clean(args.email),
+            emergencyContactName: clean(args.emergencyContactName),
+            emergencyContactPhone: clean(args.emergencyContactPhone),
+            maxWeeklyHours: args.maxWeeklyHours,
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.bitEmployees.id, emp.id)),
+      ];
+      if (emp.name !== name) {
+        statements.push(
+          db
+            .update(schema.bitShifts)
+            .set({ employeeName: name })
+            .where(
+              and(
+                eq(schema.bitShifts.businessId, emp.businessId),
+                eq(schema.bitShifts.employeeId, emp.id),
+              ),
+            ),
+          db
+            .update(schema.bitEmployeeTimeOff)
+            .set({ employeeName: name })
+            .where(
+              and(
+                eq(schema.bitEmployeeTimeOff.businessId, emp.businessId),
+                eq(schema.bitEmployeeTimeOff.employeeId, emp.id),
+              ),
+            ),
+          db
+            .update(schema.bitEmployeeCertifications)
+            .set({ employeeName: name })
+            .where(
+              and(
+                eq(schema.bitEmployeeCertifications.businessId, emp.businessId),
+                eq(schema.bitEmployeeCertifications.employeeId, emp.id),
+              ),
+            ),
+        );
+      }
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
+  leaveBitLocation: defineAction({
+    description:
+      "Disconnects THIS copy's person from one BIT location (employee side → My connections, or cancelling a join request that's still waiting): their profile there goes back to not connected and its invite code is cleared; the profile itself stays on the business's staff list. When the location was this copy's linked identity, the identity is cleared too, so the employee side returns to the connect screen.",
+    request: z.object({
+      businessId: z.number().int().positive(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const identity = await loadBitIdentity(ctx);
+      let targetId: number | null = null;
+      if (
+        identity.employeeId != null &&
+        identity.businessId === args.businessId
+      ) {
+        targetId = identity.employeeId;
+      } else if (identity.personToken) {
+        const rows = await db
+          .select()
+          .from(schema.bitEmployees)
+          .where(eq(schema.bitEmployees.personToken, identity.personToken));
+        const mine = rows.find((r) => r.businessId === args.businessId);
+        if (mine) targetId = mine.id;
+      }
+      if (targetId == null) {
+        return {
+          ok: false,
+          error: "You're not connected to that location from this copy.",
+        };
+      }
+      await db
+        .update(schema.bitEmployees)
+        .set({ connectionStatus: "none", inviteCode: null, updatedAt: new Date() })
+        .where(eq(schema.bitEmployees.id, targetId));
+      if (
+        identity.employeeId === targetId &&
+        identity.businessId === args.businessId
+      ) {
+        await saveBitIdentity(ctx, { employeeId: null, businessId: null });
+      }
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
     },
   }),
 
@@ -31752,7 +36843,7 @@ export const Actions = {
 
   importMigrationPack: defineAction({
     description:
-      "One-time load of the Beta 0.01 migration pack exports (the live data exported from Derek's personal Muse copy on Nov 16, 2026, bundled with this build): the HIT List, the cached Shopping List with its check-off/purchase state, the Meal Planner meals and picks, both BIT businesses (TFS station 226 and The Daily Scoop) with their full inventories, the BIT Sim 01 analytics dataset, and the account settings. Runs ONLY when the app's data tables are still empty — if anything is already stored it changes nothing and reports imported: false, so it can never overwrite data entered in this copy. BIT history tables (check rounds, snapshots, stock events) start empty by design, exactly as exported.",
+      "One-time load of the Beta 0.01 migration pack's HOUSEHOLD exports (the live data exported from Derek's personal Muse copy on Nov 16, 2026, bundled with this build): the HIT List, the cached Shopping List with its check-off/purchase state, the Meal Planner meals and picks, and the account settings. It deliberately creates NO BIT business (Derek, 2026-12-11): the TFS station 226 and Ed's Real Scoop businesses are specific to Derek's own copy and are NOT part of the bare app — a fresh install's BIT starts empty and each owner sets up their own business through the BIT setup questionnaire. Runs ONLY when the app's data tables are still empty — if anything is already stored it changes nothing and reports imported: false, so it can never overwrite data entered in this copy.",
     request: z.object({}),
     response: z.object({
       imported: z.boolean(),
@@ -31944,96 +37035,14 @@ export const Actions = {
         );
       }
 
-      // ---- BIT businesses + inventories (export ids preserved;
-      // TFS ids 210–2151 and Scoop ids 187–209 do not overlap). ----
-      for (const bitExport of [bitTfsExport, bitScoopExport]) {
-        const b = bitExport.business;
-        statements.push(
-          db.insert(schema.bitBusiness).values({
-            id: b.id,
-            businessType: b.type,
-            customType: b.customType,
-            name: b.name,
-            zonesJson: JSON.stringify(b.categories),
-            organizeBy: "category",
-            categoriesJson: JSON.stringify(b.categories),
-            freezersJson: JSON.stringify(b.freezers),
-            colorsJson: JSON.stringify(b.colors),
-            usesRequisition: b.usesRequisition ? 1 : 0,
-            division: b.division,
-            dutyOfficerName: b.dutyOfficerName,
-            approverName: b.approverName,
-            teamSize: b.teamSize,
-          }),
-        );
-        bitExport.items.forEach((it, i) => {
-          statements.push(
-            db.insert(schema.bitItems).values({
-              id: it.id,
-              businessId: b.id,
-              name: it.name,
-              category: it.category,
-              zone: it.zone,
-              onHand: it.onHand,
-              unit: it.unit,
-              par: it.par,
-              packSize: it.packSize,
-              supplier: it.supplier,
-              sku: it.sku,
-              expiryDate: it.expiryDate,
-              tagsJson: JSON.stringify(it.tags),
-              sortOrder: i,
-            }),
-          );
-        });
-      }
-
-      // ---- BIT Sim 01 analytics dataset (The Daily Scoop). ----
-      const ana = bitAnalyticsExport;
-      const scoopId = bitScoopExport.business.id;
-      for (const m of ana.months) {
-        statements.push(
-          db.insert(schema.bitAnalyticsMonths).values({
-            businessId: scoopId,
-            monthKey: m.monthKey,
-            label: m.label,
-            daysOpen: m.daysOpen,
-            transactions: m.transactions,
-            unitsSold: m.unitsSold,
-            revenue: m.revenue,
-            cogs: m.cogs,
-            wasteCost: m.wasteCost,
-            grossProfit: m.grossProfit,
-            netProfit: m.netProfit,
-            ordersPlaced: m.ordersPlaced,
-            stockoutEvents: m.stockoutEvents,
-            endingInventoryValue: m.endingInventoryValue,
-          }),
-        );
-      }
-      ana.menu.forEach((m, i) => {
-        statements.push(
-          db.insert(schema.bitAnalyticsMenu).values({
-            businessId: scoopId,
-            name: m.name,
-            units: m.units,
-            revenue: m.revenue,
-            sortOrder: i,
-          }),
-        );
-      });
-      statements.push(
-        db.insert(schema.bitAnalyticsSummary).values({
-          businessId: scoopId,
-          label: ana.label ?? "",
-          periodLabel: ana.periodLabel ?? "",
-          lostRevenue: ana.lostRevenue,
-          lostUnits: ana.lostUnits,
-          stockoutEvents: ana.stockoutEvents,
-          wasteJson: JSON.stringify(ana.tubWaste),
-          itemCostsJson: JSON.stringify(ana.itemCosts),
-        }),
-      );
+      // ---- BIT businesses: NONE are loaded (Derek, 2026-12-11).
+      // The pack's BIT exports (TFS station 226, The Daily Scoop)
+      // are specific to Derek's own copy and stay out of the bare
+      // app: a fresh install's BIT starts with no businesses and
+      // the owner creates their own through the setup
+      // questionnaire. Existing installs are untouched — this
+      // loader only ever runs on an empty app, and Derek's own
+      // TFS / Ed's businesses already live in his stored data. ----
 
       // ---- Account settings (role + undo policy, as exported). ----
       statements.push(
@@ -32978,6 +37987,1626 @@ export const Actions = {
       }
       ctx.invalidateQueries();
       return { ok: true as const };
+    },
+  }),
+
+  getBitDiagnostics: defineAction({
+    description:
+      "Reads the producer Diagnostics & data-health view for one BIT business: whether this copy is acting as the Primary (producer) role (the view is producer-only — a Connected copy gets isProducer: false and no data), headline counts, the stored activity & error log (newest first), a derived activity timeline built from the business's own records (finished checks, stock events, batches, waste, requisitions, POS syncs, manifest imports), and the newest stored health-check run.",
+    request: z.object({ businessId: bitBusinessIdRequest }),
+    response: z.object({
+      isProducer: z.boolean(),
+      role: z.enum(["primary", "connected"]),
+      appVersion: z.string(),
+      business: z
+        .object({ id: z.number(), name: z.string(), type: z.string() })
+        .nullable(),
+      counts: z.object({
+        items: z.number(),
+        activeItems: z.number(),
+        rounds: z.number(),
+        productionBatches: z.number(),
+        wasteEntries: z.number(),
+        requisitions: z.number(),
+        diagnosticEvents: z.number(),
+        errorEvents: z.number(),
+      }),
+      events: z.array(diagEventShape),
+      timeline: z.array(
+        z.object({
+          at: z.string(),
+          kind: z.string(),
+          level: z.enum(["info", "warn", "error"]),
+          message: z.string(),
+        }),
+      ),
+      latestHealthRun: healthRunShape.nullable(),
+    }),
+    handler: async (ctx, args) => {
+      const db = ctx.db<typeof schema>();
+      const settings = await loadAccountSettings(ctx);
+      const biz = await resolveBitBusiness(ctx, args.businessId ?? undefined);
+      const empty = {
+        isProducer: settings.role === "primary",
+        role: settings.role,
+        appVersion: DIAG_APP_VERSION,
+        business: biz
+          ? {
+              id: biz.id,
+              name: biz.name,
+              type:
+                biz.businessType === "Other" && biz.customType
+                  ? biz.customType
+                  : biz.businessType,
+            }
+          : null,
+        counts: {
+          items: 0, activeItems: 0, rounds: 0, productionBatches: 0,
+          wasteEntries: 0, requisitions: 0, diagnosticEvents: 0, errorEvents: 0,
+        },
+        events: [] as z.infer<typeof diagEventShape>[],
+        timeline: [] as {
+          at: string; kind: string;
+          level: "info" | "warn" | "error"; message: string;
+        }[],
+        latestHealthRun: null as z.infer<typeof healthRunShape> | null,
+      };
+      if (!biz || settings.role !== "primary") return empty;
+      const B = biz.id;
+      const [items, rounds, production, waste, reqs, events, healthRuns,
+        stockEvents, posRuns, manifestImports] = await Promise.all([
+        db.select({ id: schema.bitItems.id, onList: schema.bitItems.onList })
+          .from(schema.bitItems).where(eq(schema.bitItems.businessId, B)),
+        db.select().from(schema.bitRounds)
+          .where(eq(schema.bitRounds.businessId, B))
+          .orderBy(desc(schema.bitRounds.id)).limit(30),
+        db.select().from(schema.bitProductionLog)
+          .where(eq(schema.bitProductionLog.businessId, B))
+          .orderBy(desc(schema.bitProductionLog.id)).limit(30),
+        db.select().from(schema.bitWasteLog)
+          .where(eq(schema.bitWasteLog.businessId, B))
+          .orderBy(desc(schema.bitWasteLog.id)).limit(30),
+        db.select().from(schema.bitRequisitions)
+          .where(eq(schema.bitRequisitions.businessId, B))
+          .orderBy(desc(schema.bitRequisitions.id)).limit(30),
+        db.select().from(schema.bitDiagnosticEvents)
+          .where(eq(schema.bitDiagnosticEvents.businessId, B))
+          .orderBy(desc(schema.bitDiagnosticEvents.id)).limit(200),
+        db.select().from(schema.bitHealthRuns)
+          .where(eq(schema.bitHealthRuns.businessId, B))
+          .orderBy(desc(schema.bitHealthRuns.id)).limit(1),
+        db.select().from(schema.bitStockEvents)
+          .where(eq(schema.bitStockEvents.businessId, B))
+          .orderBy(desc(schema.bitStockEvents.id)).limit(30),
+        db.select().from(schema.bitPosSyncRuns)
+          .where(eq(schema.bitPosSyncRuns.businessId, B))
+          .orderBy(desc(schema.bitPosSyncRuns.id)).limit(20),
+        db.select().from(schema.bitManifestImports)
+          .where(eq(schema.bitManifestImports.businessId, B))
+          .orderBy(desc(schema.bitManifestImports.id)).limit(20),
+      ]);
+      const allEventCount = await db
+        .select({ id: schema.bitDiagnosticEvents.id, level: schema.bitDiagnosticEvents.level })
+        .from(schema.bitDiagnosticEvents)
+        .where(eq(schema.bitDiagnosticEvents.businessId, B));
+      const [allRoundIds, allProductionIds, allWasteIds, allReqIds] =
+        await Promise.all([
+          db.select({ id: schema.bitRounds.id }).from(schema.bitRounds)
+            .where(eq(schema.bitRounds.businessId, B)),
+          db.select({ id: schema.bitProductionLog.id }).from(schema.bitProductionLog)
+            .where(eq(schema.bitProductionLog.businessId, B)),
+          db.select({ id: schema.bitWasteLog.id }).from(schema.bitWasteLog)
+            .where(eq(schema.bitWasteLog.businessId, B)),
+          db.select({ id: schema.bitRequisitions.id }).from(schema.bitRequisitions)
+            .where(eq(schema.bitRequisitions.businessId, B)),
+        ]);
+      const timeline: {
+        at: string; kind: string;
+        level: "info" | "warn" | "error"; message: string;
+      }[] = [];
+      for (const r of rounds)
+        timeline.push({
+          at: r.createdAt.toISOString(), kind: "round", level: "info",
+          message: `Check finished by ${r.counterName} — ${r.counted} of ${r.total} counted.`,
+        });
+      for (const e of stockEvents)
+        timeline.push({
+          at: e.createdAt.toISOString(), kind: "stock_event",
+          level: e.undone === 1 ? "warn" : "info",
+          message: `${e.itemName}: ${e.delta > 0 ? "+" : ""}${e.delta} (${e.source === "voice_count" ? "voice entry" : e.source === "requisition_received" ? "requisition received" : "manual entry"})${e.undone === 1 ? " — undone" : ""}.`,
+        });
+      for (const p of production)
+        timeline.push({
+          at: p.createdAt.toISOString(), kind: "production",
+          level: p.undone === 1 ? "warn" : "info",
+          message: `Batch logged: ${p.itemName} +${p.yieldQty} ${p.unit} (made ${p.madeOn})${p.undone === 1 ? " — undone" : ""}.`,
+        });
+      for (const w of waste)
+        timeline.push({
+          at: w.createdAt.toISOString(), kind: "waste",
+          level: w.undone === 1 ? "warn" : "info",
+          message: `Waste logged: ${w.itemName} −${w.quantity} ${w.unit} (${w.reason})${w.undone === 1 ? " — undone" : ""}.`,
+        });
+      for (const r of reqs)
+        timeline.push({
+          at: r.sentAt.toISOString(), kind: "requisition", level: "info",
+          message: `Requisition ${r.reqNo} sent (${r.status}).`,
+        });
+      for (const s of posRuns)
+        timeline.push({
+          at: s.createdAt.toISOString(), kind: "pos_sync",
+          level: s.status === "error" ? "error" : "info",
+          message: `POS sync (${s.provider}, ${s.dayKey ?? "—"}): ${s.status}${s.error ? ` — ${s.error}` : ""}.`,
+        });
+      for (const m of manifestImports)
+        timeline.push({
+          at: m.createdAt.toISOString(), kind: "manifest_import",
+          level: m.undone === 1 ? "warn" : "info",
+          message: `Manifest import recorded${m.undone === 1 ? " — undone" : ""}.`,
+        });
+      timeline.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
+      const latest = healthRuns[0];
+      return {
+        ...empty,
+        counts: {
+          items: items.length,
+          activeItems: items.filter((i) => i.onList === 1).length,
+          rounds: allRoundIds.length,
+          productionBatches: allProductionIds.length,
+          wasteEntries: allWasteIds.length,
+          requisitions: allReqIds.length,
+          diagnosticEvents: allEventCount.length,
+          errorEvents: allEventCount.filter((e) => e.level === "error").length,
+        },
+        events: events.map((e) => ({
+          id: e.id,
+          businessId: e.businessId,
+          level: e.level,
+          kind: e.kind,
+          message: e.message,
+          detail: diagParseDetail(e.detailJson),
+          actor: actorOf(e.actor),
+          createdAt: e.createdAt.toISOString(),
+        })),
+        timeline: timeline.slice(0, 80),
+        latestHealthRun: latest
+          ? {
+              id: latest.id,
+              businessId: latest.businessId,
+              passCount: latest.passCount,
+              warnCount: latest.warnCount,
+              failCount: latest.failCount,
+              results: diagParseResults(latest.resultsJson),
+              createdAt: latest.createdAt.toISOString(),
+            }
+          : null,
+      };
+    },
+  }),
+
+  runBitHealthChecks: defineAction({
+    description:
+      "Runs the full data-health sweep for one BIT business (producer / Primary role only): negative or impossible counts, duplicate item names, orphaned production / waste / stock-event / snapshot rows, requisition lines that don't reconcile, inconsistent finished checks, production and waste value problems, active items never counted, supplier-order problems, unmatched or orphaned POS sales and failed syncs, and invalid expiry dates. Stores the run, logs it in the activity log, and returns every check with its offending rows.",
+    request: z.object({ businessId: bitBusinessIdRequest }),
+    response: z.object({
+      ok: z.literal(true),
+      run: healthRunShape,
+    }),
+    handler: async (ctx, args) => {
+      const db = ctx.db<typeof schema>();
+      const settings = await loadAccountSettings(ctx);
+      if (settings.role !== "primary")
+        throw new Error("Diagnostics are producer-only: this copy is acting as a Connected account.");
+      const biz = await resolveBitBusiness(ctx, args.businessId ?? undefined);
+      if (!biz) throw new Error("No business is set up yet.");
+      const results = await computeBitHealthChecks(ctx, biz.id);
+      const passCount = results.filter((r) => r.status === "pass").length;
+      const warnCount = results.filter((r) => r.status === "warn").length;
+      const failCount = results.filter((r) => r.status === "fail").length;
+      const [inserted] = await db
+        .insert(schema.bitHealthRuns)
+        .values({
+          businessId: biz.id,
+          passCount, warnCount, failCount,
+          resultsJson: JSON.stringify(results),
+          actor: settings.role,
+        })
+        .returning({ id: schema.bitHealthRuns.id, createdAt: schema.bitHealthRuns.createdAt });
+      if (!inserted) throw new Error("The health run could not be saved.");
+      await logBitDiagnostic(ctx, {
+        businessId: biz.id,
+        level: failCount > 0 ? "error" : warnCount > 0 ? "warn" : "info",
+        kind: "health_run",
+        message: `Data-health check run: ${passCount} passed, ${warnCount} warnings, ${failCount} failed.`,
+        detail: { passCount, warnCount, failCount },
+      });
+      ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        run: {
+          id: inserted.id,
+          businessId: biz.id,
+          passCount, warnCount, failCount,
+          results,
+          createdAt: inserted.createdAt.toISOString(),
+        },
+      };
+    },
+  }),
+
+  recordBitDiagnosticEvent: defineAction({
+    description:
+      "Records one client-side diagnostic event in the activity & error log (for example a failed save the UI caught, or a sync conflict). Producer builds read these through getBitDiagnostics; the export bundle carries them too.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      level: z.enum(["info", "warn", "error"]).default("info"),
+      kind: z.string().min(1).max(60),
+      message: z.string().min(1).max(500),
+    }),
+    response: okResponse,
+    handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
+      await logBitDiagnostic(ctx, {
+        businessId: args.businessId ?? null,
+        level: args.level,
+        kind: args.kind,
+        message: args.message,
+      });
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  clearBitDiagnosticLog: defineAction({
+    description:
+      "Clears the stored diagnostic activity & error log for one BIT business (producer / Primary role only). The derived activity timeline is built from the business's own records and is not affected. The clearing itself is logged as the first new entry.",
+    request: z.object({ businessId: bitBusinessIdRequest }),
+    response: okResponse,
+    handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
+      const db = ctx.db<typeof schema>();
+      const settings = await loadAccountSettings(ctx);
+      if (settings.role !== "primary")
+        throw new Error("Diagnostics are producer-only: this copy is acting as a Connected account.");
+      const biz = await resolveBitBusiness(ctx, args.businessId ?? undefined);
+      if (!biz) throw new Error("No business is set up yet.");
+      await db
+        .delete(schema.bitDiagnosticEvents)
+        .where(eq(schema.bitDiagnosticEvents.businessId, biz.id));
+      await logBitDiagnostic(ctx, {
+        businessId: biz.id,
+        kind: "log_cleared",
+        message: "Diagnostic log cleared by the producer.",
+      });
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  exportBitDiagnosticsBundle: defineAction({
+    description:
+      "Builds the COMPLETE diagnostics bundle for one BIT business (producer / Primary role only) as one self-contained JSON document: a header/readme naming the app version, export date, business and what every section holds, then the business's FULL dataset — profile, every item (active list and manifest), finished checks, per-item count snapshots, stock events, production log, waste log, requisitions with every line, catalogue and draft extras, suppliers with orders / prices / sale scans, staff with certifications / time off / shifts, POS transactions / sync runs / mappings, analytics months / menu / summary, manifest files and scans, manifest imports — plus the diagnostic activity & error log, all stored health runs, a fresh health sweep run at export time, and every help-chat conversation with its transcript and stats (diagnostics.helpConversations / diagnostics.helpStats). Secrets are excluded (POS API keys and per-provider credential details, cloud-drive credentials) and the header says so. The file is plain JSON: it can be opened and read outside the app, with no rebuild and no running app needed. Returns the file name and the JSON text for the client to download.",
+    request: z.object({ businessId: bitBusinessIdRequest }),
+    response: z.object({
+      filename: z.string(),
+      bundleJson: z.string(),
+    }),
+    handler: async (ctx, args) => {
+      const db = ctx.db<typeof schema>();
+      const settings = await loadAccountSettings(ctx);
+      if (settings.role !== "primary")
+        throw new Error("Diagnostics are producer-only: this copy is acting as a Connected account.");
+      const biz = await resolveBitBusiness(ctx, args.businessId ?? undefined);
+      if (!biz) throw new Error("No business is set up yet.");
+      const B = biz.id;
+      const q = <T>(p: T) => p;
+      const [
+        items, rounds, snapshots, stockEvents, production, waste,
+        requisitions, reqLines, catalogue, draftExtras,
+        suppliers, supplierOrders, supplierPrices, supplierScans,
+        employees, certs, timeOff, shifts,
+        posTxns, posRuns, posMappings,
+        analyticsMonths, analyticsMenu, analyticsSummary,
+        manifestFiles, manifestScans, manifestImports,
+        diagEvents, healthRuns, helpConvs, helpMsgs,
+      ] = await Promise.all([
+        q(db.select().from(schema.bitItems).where(eq(schema.bitItems.businessId, B)).orderBy(asc(schema.bitItems.id))),
+        q(db.select().from(schema.bitRounds).where(eq(schema.bitRounds.businessId, B)).orderBy(asc(schema.bitRounds.id))),
+        q(db.select().from(schema.bitItemSnapshots).where(eq(schema.bitItemSnapshots.businessId, B)).orderBy(asc(schema.bitItemSnapshots.id))),
+        q(db.select().from(schema.bitStockEvents).where(eq(schema.bitStockEvents.businessId, B)).orderBy(asc(schema.bitStockEvents.id))),
+        q(db.select().from(schema.bitProductionLog).where(eq(schema.bitProductionLog.businessId, B)).orderBy(asc(schema.bitProductionLog.id))),
+        q(db.select().from(schema.bitWasteLog).where(eq(schema.bitWasteLog.businessId, B)).orderBy(asc(schema.bitWasteLog.id))),
+        q(db.select().from(schema.bitRequisitions).where(eq(schema.bitRequisitions.businessId, B)).orderBy(asc(schema.bitRequisitions.id))),
+        q(db.select().from(schema.bitRequisitionLines).where(eq(schema.bitRequisitionLines.businessId, B)).orderBy(asc(schema.bitRequisitionLines.id))),
+        q(db.select().from(schema.bitCatalogue).where(eq(schema.bitCatalogue.businessId, B)).orderBy(asc(schema.bitCatalogue.id))),
+        q(db.select().from(schema.bitRequisitionDraftExtras).where(eq(schema.bitRequisitionDraftExtras.businessId, B)).orderBy(asc(schema.bitRequisitionDraftExtras.id))),
+        q(db.select().from(schema.bitSuppliers).where(eq(schema.bitSuppliers.businessId, B)).orderBy(asc(schema.bitSuppliers.id))),
+        q(db.select().from(schema.bitSupplierOrders).where(eq(schema.bitSupplierOrders.businessId, B)).orderBy(asc(schema.bitSupplierOrders.id))),
+        q(db.select().from(schema.bitSupplierPrices).where(eq(schema.bitSupplierPrices.businessId, B)).orderBy(asc(schema.bitSupplierPrices.id))),
+        q(db.select().from(schema.bitSupplierSaleScans).where(eq(schema.bitSupplierSaleScans.businessId, B)).orderBy(asc(schema.bitSupplierSaleScans.id))),
+        q(db.select().from(schema.bitEmployees).where(eq(schema.bitEmployees.businessId, B)).orderBy(asc(schema.bitEmployees.id))),
+        q(db.select().from(schema.bitEmployeeCertifications).where(eq(schema.bitEmployeeCertifications.businessId, B)).orderBy(asc(schema.bitEmployeeCertifications.id))),
+        q(db.select().from(schema.bitEmployeeTimeOff).where(eq(schema.bitEmployeeTimeOff.businessId, B)).orderBy(asc(schema.bitEmployeeTimeOff.id))),
+        q(db.select().from(schema.bitShifts).where(eq(schema.bitShifts.businessId, B)).orderBy(asc(schema.bitShifts.id))),
+        q(db.select().from(schema.bitPosTransactions).where(eq(schema.bitPosTransactions.businessId, B)).orderBy(asc(schema.bitPosTransactions.id))),
+        q(db.select().from(schema.bitPosSyncRuns).where(eq(schema.bitPosSyncRuns.businessId, B)).orderBy(asc(schema.bitPosSyncRuns.id))),
+        q(db.select().from(schema.bitPosMappings).where(eq(schema.bitPosMappings.businessId, B)).orderBy(asc(schema.bitPosMappings.id))),
+        q(db.select().from(schema.bitAnalyticsMonths).where(eq(schema.bitAnalyticsMonths.businessId, B)).orderBy(asc(schema.bitAnalyticsMonths.id))),
+        q(db.select().from(schema.bitAnalyticsMenu).where(eq(schema.bitAnalyticsMenu.businessId, B)).orderBy(asc(schema.bitAnalyticsMenu.id))),
+        q(db.select().from(schema.bitAnalyticsSummary).where(eq(schema.bitAnalyticsSummary.businessId, B))),
+        q(db.select().from(schema.bitManifestFiles).where(eq(schema.bitManifestFiles.businessId, B)).orderBy(asc(schema.bitManifestFiles.id))),
+        q(db.select().from(schema.bitManifestScans).where(eq(schema.bitManifestScans.businessId, B)).orderBy(asc(schema.bitManifestScans.id))),
+        q(db.select().from(schema.bitManifestImports).where(eq(schema.bitManifestImports.businessId, B)).orderBy(asc(schema.bitManifestImports.id))),
+        q(db.select().from(schema.bitDiagnosticEvents).where(eq(schema.bitDiagnosticEvents.businessId, B)).orderBy(asc(schema.bitDiagnosticEvents.id))),
+        q(db.select().from(schema.bitHealthRuns).where(eq(schema.bitHealthRuns.businessId, B)).orderBy(asc(schema.bitHealthRuns.id))),
+        q(db.select().from(schema.bitHelpConversations).where(eq(schema.bitHelpConversations.businessId, B)).orderBy(asc(schema.bitHelpConversations.id))),
+        q(db.select().from(schema.bitHelpMessages).where(eq(schema.bitHelpMessages.businessId, B)).orderBy(asc(schema.bitHelpMessages.id))),
+      ]);
+      const freshHealth = await computeBitHealthChecks(ctx, B);
+      const exportedAt = new Date();
+      const iso = (d: Date | null | undefined) => (d ? d.toISOString() : null);
+      const bundle = {
+        header: {
+          format: "hitbit-diagnostics-bundle",
+          formatVersion: 1,
+          app: "HitBit — Business Inventory Tracker (BIT)",
+          appVersion: DIAG_APP_VERSION,
+          exportedAt: exportedAt.toISOString(),
+          exportedByRole: settings.role,
+          business: {
+            id: biz.id,
+            name: biz.name,
+            type: biz.businessType,
+            customType: biz.customType,
+          },
+          readme:
+            "This file is the complete diagnostics & data export for the business named above, produced by the Diagnostics view inside HitBit. It is plain JSON and is meant to be read OUTSIDE the app — open it in any text editor, JSON viewer, or hand it to Muse — no running app, rebuild, or database is needed. 'data' holds the business's full dataset (every row, not a summary). 'diagnostics' holds the in-app activity & error log, every stored data-health run, and a fresh health sweep computed at export time. NOT included, deliberately: POS API keys and per-provider credential details, cloud-drive connection credentials, and the binary bytes of photos/documents (manifest scan photos, the uploaded SOG, requisition form PDFs) — those rows are listed with their file names and blob keys so they can be matched up in the app. The requisition form PDF exception: a saved approved form travels inside its requisition row as base64, exactly as the app stores it.",
+          sections: {
+            "data.business": "The business profile as stored (categories, freezers, colours, requisition header fields, shift rotation, POS connection status with secrets removed, sample-intake answers).",
+            "data.items": "Every inventory item: active-list items (onList true) and manifest-only items (onList false), with on-hand counts, pars, needed quantities, units, pack sizes, suppliers, SKUs, expiry dates and tags.",
+            "data.rounds": "Every finished inventory check with its variances, below-par list and freezer readings (JSON text fields, as stored).",
+            "data.itemSnapshots": "One row per item per finished check: book count, counted value, par, variance reason, recount flag, round id.",
+            "data.stockEvents": "Every dated stock change outside a check (manual / voice counts, requisition receipts), with undone flags.",
+            "data.productionLog": "Every production & batch entry: yield, batch size, ingredients, batch cost, date made, stock added, undone flag.",
+            "data.wasteLog": "Every waste entry: quantity, reason, stock deducted, undone flag.",
+            "data.requisitions": "Every requisition (outstanding and closed) with header names/dates; its lines are in data.requisitionLines, matched by requisitionId.",
+            "data.requisitionLines": "Every requisition line with ordered/received quantities and check-off status.",
+            "data.catalogue": "The Quartermaster catalogue reference entries.",
+            "data.requisitionDraftExtras": "Catalogue entries currently placed on the requisition being built.",
+            "data.suppliers": "Supplier profiles. data.supplierOrders / data.supplierPrices / data.supplierSaleScans: their orders, dated price log, and sale scans.",
+            "data.employees": "Staff profiles (roles, contact, HR caps, availability JSON). data.certifications / data.timeOff / data.shifts: their certifications, time off, and scheduled shifts including call-in flags and named backups.",
+            "data.posTransactions": "Every POS sale applied to stock, with match/resolved/undone flags. data.posSyncRuns: every daily-pull run and its outcome. data.posMappings: remembered POS-reference → item mappings.",
+            "data.analyticsMonths / data.analyticsMenu / data.analyticsSummary": "The stored analytics dataset behind the Analytics tab (monthly figures, menu results, summary), when the business has one.",
+            "data.manifestFiles": "Saved manifest files kept by the app, including their stored text content where the app holds it. data.manifestScans: manifest photo scans and the lines extracted from them (photo bytes not included). data.manifestImports: confirmed manifest imports and the changes each made.",
+            "diagnostics.events": "The in-app activity & error log (newest entries last here; the app shows newest first).",
+            "diagnostics.healthRuns": "Every stored data-health run with its full per-check results.",
+            "diagnostics.healthAtExport": "A fresh data-health sweep computed at the moment of this export, in the same per-check shape.",
+            "diagnostics.helpConversations": "Every help-chat conversation for this business with its full transcript: each user question carries the curated topic the bot matched (matchedTopicId) or null where it honestly said it didn't know, and each conversation its resolved flag — the producer's record of where users get stuck. diagnostics.helpStats ranks the most-asked topics and lists the unmatched questions.",
+          },
+        },
+        data: {
+          business: {
+            id: biz.id,
+            businessType: biz.businessType,
+            customType: biz.customType,
+            name: biz.name,
+            categories: bitBusinessCategories(biz),
+            freezers: bitParseStringArray(biz.freezersJson),
+            colors: bitParseColors(biz.colorsJson),
+            usesRequisition: biz.usesRequisition === 1,
+            division: biz.division,
+            dutyOfficerName: biz.dutyOfficerName,
+            approverName: biz.approverName,
+            teamSize: biz.teamSize,
+            sampleIntake: bitParseSampleIntake(biz.sampleIntakeJson),
+            shiftRotation: bitParseShiftRotation(biz.shiftRotationJson),
+            posProvider: biz.posProvider,
+            posKind: biz.posKind,
+            posStatus: biz.posStatus,
+            posConnectedAt: iso(biz.posConnectedAt),
+            sogName: biz.sogName,
+            updatedAt: iso(biz.updatedAt),
+          },
+          items: items.map((i) => ({
+            id: i.id, name: i.name, category: i.category, zone: i.zone,
+            onHand: i.onHand, unit: i.unit, par: i.par, neededQty: i.neededQty,
+            packSize: i.packSize, supplier: i.supplier, sku: i.sku,
+            expiryDate: i.expiryDate, tags: bitParseStringArray(i.tagsJson),
+            onList: i.onList === 1, starred: i.starred === 1,
+            sortOrder: i.sortOrder, createdAt: iso(i.createdAt),
+          })),
+          rounds: rounds.map((r) => ({
+            id: r.id, counterName: r.counterName, zoneFilter: r.zoneFilter,
+            counted: r.counted, total: r.total,
+            variancesJson: r.variancesJson, belowParJson: r.belowParJson,
+            freezerJson: r.freezerJson, createdAt: iso(r.createdAt),
+          })),
+          itemSnapshots: snapshots.map((s) => ({
+            id: s.id, itemId: s.itemId, itemName: s.itemName, category: s.category,
+            bookCount: s.bookCount, counted: s.counted, par: s.par,
+            varianceReason: s.varianceReason, recounted: s.recounted === 1,
+            roundId: s.roundId, createdAt: iso(s.createdAt),
+          })),
+          stockEvents: stockEvents.map((e) => ({
+            id: e.id, itemId: e.itemId, itemName: e.itemName, delta: e.delta,
+            source: e.source, undone: e.undone === 1, actor: e.actor,
+            createdAt: iso(e.createdAt),
+          })),
+          productionLog: production.map((p) => ({
+            id: p.id, itemId: p.itemId, itemName: p.itemName, unit: p.unit,
+            yieldQty: p.yieldQty, batchSize: p.batchSize, ingredients: p.ingredients,
+            notes: p.notes, batchCost: p.batchCost, madeOn: p.madeOn,
+            stockAdded: p.stockAdded, undone: p.undone === 1, actor: p.actor,
+            createdAt: iso(p.createdAt),
+          })),
+          wasteLog: waste.map((w) => ({
+            id: w.id, itemId: w.itemId, itemName: w.itemName, unit: w.unit,
+            quantity: w.quantity, reason: w.reason, stockDeducted: w.stockDeducted,
+            undone: w.undone === 1, actor: w.actor, createdAt: iso(w.createdAt),
+          })),
+          requisitions: requisitions.map((r) => ({
+            id: r.id, reqNo: r.reqNo, status: r.status, shift: r.shift,
+            preparedBy: r.preparedBy, preparedAt: iso(r.preparedAt),
+            approvedBy: r.approvedBy, approvedAt: iso(r.approvedAt),
+            sentAt: iso(r.sentAt), closedAt: iso(r.closedAt),
+            formPdfBase64: r.formPdfBase64, formPageCount: r.formPageCount,
+            formDivision: r.formDivision, formNotes: r.formNotes,
+            createdAt: iso(r.createdAt),
+          })),
+          requisitionLines: reqLines.map((l) => ({
+            id: l.id, requisitionId: l.requisitionId, itemId: l.itemId,
+            name: l.name, materialNo: l.materialNo, qtyOrdered: l.qtyOrdered,
+            unit: l.unit, category: l.category, status: l.status,
+            qtyReceived: l.qtyReceived, checkedOffBy: l.checkedOffBy,
+            checkedOffAt: iso(l.checkedOffAt), supersededBy: l.supersededBy,
+            createdAt: iso(l.createdAt),
+          })),
+          catalogue: catalogue.map((c) => ({
+            id: c.id, materialNo: c.materialNo, description: c.description,
+            sortOrder: c.sortOrder,
+          })),
+          requisitionDraftExtras: draftExtras.map((d) => ({
+            id: d.id, catalogueId: d.catalogueId, name: d.name,
+            materialNo: d.materialNo, qty: d.qty, unit: d.unit,
+          })),
+          suppliers: suppliers.map((s) => ({
+            id: s.id, name: s.name, contactName: s.contactName, email: s.email,
+            phone: s.phone, website: s.website, notes: s.notes,
+            leadTimeDays: s.leadTimeDays, createdAt: iso(s.createdAt),
+            updatedAt: iso(s.updatedAt),
+          })),
+          supplierOrders: supplierOrders.map((o) => ({
+            id: o.id, supplierId: o.supplierId, supplierName: o.supplierName,
+            orderDate: o.orderDate, expectedDate: o.expectedDate,
+            deliveredDate: o.deliveredDate, status: o.status, total: o.total,
+            notes: o.notes, createdAt: iso(o.createdAt),
+          })),
+          supplierPrices: supplierPrices.map((p) => ({
+            id: p.id, supplierId: p.supplierId, supplierName: p.supplierName,
+            itemName: p.itemName, price: p.price, unit: p.unit,
+            recordedDate: p.recordedDate, note: p.note, createdAt: iso(p.createdAt),
+          })),
+          supplierSaleScans: supplierScans.map((s) => ({
+            id: s.id, supplierId: s.supplierId, supplierName: s.supplierName,
+            itemName: s.itemName, title: s.title, salePrice: s.salePrice,
+            regularPrice: s.regularPrice, validFrom: s.validFrom, validTo: s.validTo,
+            note: s.note, createdAt: iso(s.createdAt),
+          })),
+          employees: employees.map((e) => ({
+            id: e.id, name: e.name, roles: bitParseStringArray(e.rolesJson),
+            phone: e.phone, email: e.email,
+            emergencyContactName: e.emergencyContactName,
+            emergencyContactPhone: e.emergencyContactPhone,
+            status: e.status, hireDate: e.hireDate, hourlyWage: e.hourlyWage,
+            maxWeeklyHours: e.maxWeeklyHours, maxShiftsPerWeek: e.maxShiftsPerWeek,
+            maxConsecutiveDays: e.maxConsecutiveDays, notes: e.notes,
+            availabilityJson: e.availabilityJson,
+            createdAt: iso(e.createdAt), updatedAt: iso(e.updatedAt),
+          })),
+          certifications: certs.map((c) => ({
+            id: c.id, employeeId: c.employeeId, employeeName: c.employeeName,
+            name: c.name, issuedDate: c.issuedDate, expiryDate: c.expiryDate,
+            notes: c.notes, createdAt: iso(c.createdAt),
+          })),
+          timeOff: timeOff.map((t) => ({
+            id: t.id, employeeId: t.employeeId, employeeName: t.employeeName,
+            startDate: t.startDate, endDate: t.endDate, reason: t.reason,
+            notes: t.notes, createdAt: iso(t.createdAt),
+          })),
+          shifts: shifts.map((s) => ({
+            id: s.id, employeeId: s.employeeId, employeeName: s.employeeName,
+            date: s.date, startTime: s.startTime, endTime: s.endTime,
+            role: s.role, area: s.area, notes: s.notes,
+            calledIn: s.calledIn === 1, calledInNote: s.calledInNote,
+            backupEmployeeId: s.backupEmployeeId,
+            backupEmployeeName: s.backupEmployeeName,
+            createdAt: iso(s.createdAt), updatedAt: iso(s.updatedAt),
+          })),
+          posTransactions: posTxns.map((t) => ({
+            id: t.id, itemId: t.itemId, itemName: t.itemName, posRef: t.posRef,
+            quantity: t.quantity, source: t.source, externalId: t.externalId,
+            matched: t.matched === 1, belowPar: t.belowPar === 1,
+            undone: t.undone === 1, resolved: t.resolved === 1,
+            actor: t.actor, createdAt: iso(t.createdAt),
+          })),
+          posSyncRuns: posRuns.map((r) => ({
+            id: r.id, provider: r.provider, status: r.status, dayKey: r.dayKey,
+            ordersSeen: r.ordersSeen, linesApplied: r.linesApplied,
+            linesUnmatched: r.linesUnmatched, duplicates: r.duplicates,
+            error: r.error, createdAt: iso(r.createdAt),
+          })),
+          posMappings: posMappings.map((m) => ({
+            id: m.id, posRef: m.posRef, itemId: m.itemId, createdAt: iso(m.createdAt),
+          })),
+          analyticsMonths: analyticsMonths.map((m) => ({
+            id: m.id, monthKey: m.monthKey, label: m.label, daysOpen: m.daysOpen,
+            transactions: m.transactions, unitsSold: m.unitsSold, revenue: m.revenue,
+            cogs: m.cogs, wasteCost: m.wasteCost, grossProfit: m.grossProfit,
+            netProfit: m.netProfit, ordersPlaced: m.ordersPlaced,
+            stockoutEvents: m.stockoutEvents,
+            endingInventoryValue: m.endingInventoryValue,
+          })),
+          analyticsMenu: analyticsMenu.map((m) => ({
+            id: m.id, name: m.name, units: m.units, revenue: m.revenue,
+            sortOrder: m.sortOrder,
+          })),
+          analyticsSummary: analyticsSummary.map((s) => ({
+            id: s.id, label: s.label, periodLabel: s.periodLabel,
+            lostRevenue: s.lostRevenue, lostUnits: s.lostUnits,
+            stockoutEvents: s.stockoutEvents, wasteJson: s.wasteJson,
+            itemCostsJson: s.itemCostsJson,
+          })),
+          manifestFiles: manifestFiles.map((f) => ({
+            id: f.id, name: f.name, kind: f.kind, itemCount: f.itemCount,
+            contentText: f.contentText, blobKey: f.blobKey, mimeType: f.mimeType,
+            scanId: f.scanId, driveUrl: f.driveUrl,
+            driveBackedUpAt: iso(f.driveBackedUpAt), driveError: f.driveError,
+            createdAt: iso(f.createdAt),
+          })),
+          manifestScans: manifestScans.map((s) => ({
+            id: s.id, status: s.status, linesJson: s.linesJson, note: s.note,
+            imageBlobKey: s.imageBlobKey, imageMimeType: s.imageMimeType,
+            createdAt: iso(s.createdAt), updatedAt: iso(s.updatedAt),
+          })),
+          manifestImports: manifestImports.map((m) => ({
+            id: m.id, scanId: m.scanId, changesJson: m.changesJson,
+            undone: m.undone === 1, actor: m.actor, createdAt: iso(m.createdAt),
+          })),
+        },
+        diagnostics: {
+          events: diagEvents.map((e) => ({
+            id: e.id, businessId: e.businessId, level: e.level, kind: e.kind,
+            message: e.message, detail: diagParseDetail(e.detailJson),
+            actor: e.actor, createdAt: iso(e.createdAt),
+          })),
+          healthRuns: healthRuns.map((r) => ({
+            id: r.id, businessId: r.businessId, passCount: r.passCount,
+            warnCount: r.warnCount, failCount: r.failCount,
+            results: diagParseResults(r.resultsJson), createdAt: iso(r.createdAt),
+          })),
+          healthAtExport: freshHealth,
+          helpConversations: helpConvs.map((c) => ({
+            id: c.id, actor: c.actor, resolved: c.resolved === 1,
+            createdAt: iso(c.createdAt), updatedAt: iso(c.updatedAt),
+            messages: helpMsgs
+              .filter((m) => m.conversationId === c.id)
+              .map((m) => ({
+                id: m.id, role: m.role, text: m.text,
+                matchedTopicId: m.matchedTopicId, createdAt: iso(m.createdAt),
+              })),
+          })),
+          helpStats: await loadBitHelpStats(ctx, B),
+        },
+      };
+      const slug =
+        biz.name.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") ||
+        `business-${B}`;
+      const filename = `hitbit-diagnostics-${slug}-${exportedAt.toISOString().slice(0, 10)}.json`;
+      await logBitDiagnostic(ctx, {
+        businessId: B,
+        kind: "export",
+        message: `Diagnostics bundle exported (${filename}).`,
+        detail: {
+          filename,
+          items: items.length,
+          events: diagEvents.length,
+          healthAtExport: {
+            pass: freshHealth.filter((r) => r.status === "pass").length,
+            warn: freshHealth.filter((r) => r.status === "warn").length,
+            fail: freshHealth.filter((r) => r.status === "fail").length,
+          },
+        },
+      });
+      ctx.invalidateQueries();
+      return { filename, bundleJson: JSON.stringify(bundle, null, 2) };
+    },
+  }),
+
+  seedBitSupplierProfilesFromItems: defineAction({
+    description:
+      "Backfills BIT supplier profiles from inventory items (pilot pre-flight fix, 2026-12-09): for EVERY business, each distinct external supplier named on its items that has no supplier profile yet gets one — name only, with a note to add the supplier's real contact name and email (none is invented; 'Made in-house' is production, not a supplier, and is skipped). Idempotent: profiles already on file are left exactly as they are, so re-running creates nothing. Returns how many profiles were created and their names.",
+    request: z.object({}),
+    response: z.object({
+      ok: z.literal(true),
+      businessesChecked: z.number(),
+      profilesCreated: z.number(),
+      createdNames: z.array(z.string()),
+    }),
+    handler: async (
+      ctx,
+    ): Promise<{
+      ok: true;
+      businessesChecked: number;
+      profilesCreated: number;
+      createdNames: string[];
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const businesses = await db
+        .select()
+        .from(schema.bitBusiness)
+        .orderBy(asc(schema.bitBusiness.id));
+      const createdNames: string[] = [];
+      const statements: BatchItem<"sqlite">[] = [];
+      for (const biz of businesses) {
+        const [itemRows, profileRows] = await Promise.all([
+          db
+            .select()
+            .from(schema.bitItems)
+            .where(eq(schema.bitItems.businessId, biz.id)),
+          db
+            .select()
+            .from(schema.bitSuppliers)
+            .where(eq(schema.bitSuppliers.businessId, biz.id)),
+        ]);
+        const known = new Set(
+          profileRows.map((s) => s.name.trim().toLowerCase()),
+        );
+        for (const name of bitExternalSupplierNames(itemRows)) {
+          if (known.has(name.toLowerCase())) continue;
+          statements.push(
+            db.insert(schema.bitSuppliers).values({
+              businessId: biz.id,
+              name,
+              notes: BIT_SEEDED_SUPPLIER_NOTE,
+            }),
+          );
+          createdNames.push(`${biz.name}: ${name}`);
+        }
+      }
+      if (statements.length > 0) {
+        const [first, ...rest] = statements;
+        if (first) await db.batch([first, ...rest]);
+      }
+      if (createdNames.length > 0) ctx.invalidateQueries();
+      return {
+        ok: true as const,
+        businessesChecked: businesses.length,
+        profilesCreated: createdNames.length,
+        createdNames,
+      };
+    },
+  }),
+
+  runBitPilotPreflight: defineAction({
+    description:
+      "Runs the BIT pilot pre-flight for one business (producer / Primary role only): clones the business — profile, items and supplier profiles — into a throwaway copy, then walks the exact pilot flow on the CLONE and verifies every step actually saved: supplier profiles cover every supplier the items name (missing ones are seeded on the clone the way setup seeds them), a production batch with a cost (when the business has a production log), a weekly count with freezer temperatures written back with its per-item snapshots, a waste entry (when the business has a waste log), order-email readiness (every supplier behind the at-or-below-par order list has a profile), the data-health sweep, and the diagnostics bundle's data being complete. The clone is then deleted and its removal verified. The business itself is never written to — the only trace on it is one diagnostic log line recording the result. Returns a per-step pass / fail / skip scorecard.",
+    request: z.object({ businessId: bitBusinessIdRequest }),
+    response: z.object({
+      ok: z.boolean(),
+      sourceBusinessId: z.number(),
+      sourceBusinessName: z.string(),
+      cloneRemoved: z.boolean(),
+      ranAt: z.string(),
+      steps: z.array(
+        z.object({
+          id: z.string(),
+          label: z.string(),
+          status: z.enum(["pass", "fail", "skip"]),
+          detail: z.string(),
+        }),
+      ),
+    }),
+    handler: async (ctx, args) => {
+      const db = ctx.db<typeof schema>();
+      const settings = await loadAccountSettings(ctx);
+      if (settings.role !== "primary")
+        throw new Error("Diagnostics are producer-only: this copy is acting as a Connected account.");
+      const source = await resolveBitBusiness(ctx, args.businessId ?? undefined);
+      if (!source) throw new Error("No business is set up yet.");
+      type Step = {
+        id: string;
+        label: string;
+        status: "pass" | "fail" | "skip";
+        detail: string;
+      };
+      const steps: Step[] = [];
+      const step = (
+        id: string,
+        label: string,
+        status: Step["status"],
+        detail: string,
+      ) => {
+        steps.push({ id, label, status, detail });
+      };
+      const profile = bitNeedsProfileFor(source.businessType);
+      const freezers = bitParseStringArray(source.freezersJson);
+      let cloneId: number | null = null;
+      let cloneRemoved = false;
+      const cleanupClone = async (): Promise<boolean> => {
+        if (cloneId == null) return true;
+        const cid = cloneId;
+        const tables = [
+          schema.bitItemSnapshots,
+          schema.bitRounds,
+          schema.bitProductionLog,
+          schema.bitWasteLog,
+          schema.bitStockEvents,
+          schema.bitSupplierOrders,
+          schema.bitSupplierPrices,
+          schema.bitSupplierSaleScans,
+          schema.bitSuppliers,
+          schema.bitHealthRuns,
+          schema.bitDiagnosticEvents,
+          schema.bitItems,
+        ];
+        for (const t of tables) {
+          await db.delete(t).where(eq(t.businessId, cid));
+        }
+        await db
+          .delete(schema.bitBusiness)
+          .where(eq(schema.bitBusiness.id, cid));
+        const left = await db
+          .select()
+          .from(schema.bitBusiness)
+          .where(eq(schema.bitBusiness.id, cid));
+        return left.length === 0;
+      };
+      try {
+        // ---- Clone -------------------------------------------------
+        const sourceItems = await db
+          .select()
+          .from(schema.bitItems)
+          .where(eq(schema.bitItems.businessId, source.id))
+          .orderBy(asc(schema.bitItems.sortOrder), asc(schema.bitItems.id));
+        if (sourceItems.length === 0) {
+          step("clone", "Clone the business", "fail", `${source.name} has no items to clone.`);
+        } else {
+          const [cloneRow] = await db
+            .insert(schema.bitBusiness)
+            .values({
+              businessType: source.businessType,
+              customType: source.customType,
+              name: `${source.name} (pre-flight copy)`,
+              zonesJson: source.zonesJson,
+              organizeBy: source.organizeBy,
+              categoriesJson: source.categoriesJson,
+              freezersJson: source.freezersJson,
+              colorsJson: source.colorsJson,
+              teamSize: source.teamSize,
+              shiftRotationJson: source.shiftRotationJson,
+              sampleIntakeJson: source.sampleIntakeJson,
+              updatedAt: new Date(),
+            })
+            .returning({ id: schema.bitBusiness.id });
+          if (!cloneRow) throw new Error("The pre-flight clone could not be created.");
+          cloneId = cloneRow.id;
+          const cid = cloneId;
+          const cloneStmts: BatchItem<"sqlite">[] = [];
+          for (const it of sourceItems) {
+            cloneStmts.push(
+              db.insert(schema.bitItems).values({
+                businessId: cid,
+                name: it.name,
+                category: it.category,
+                zone: it.zone,
+                onHand: it.onHand,
+                unit: it.unit,
+                par: it.par,
+                neededQty: it.neededQty,
+                packSize: it.packSize,
+                supplier: it.supplier,
+                sku: it.sku,
+                expiryDate: it.expiryDate,
+                tagsJson: it.tagsJson,
+                onList: it.onList,
+                starred: it.starred,
+                sortOrder: it.sortOrder,
+              }),
+            );
+          }
+          const sourceProfiles = await db
+            .select()
+            .from(schema.bitSuppliers)
+            .where(eq(schema.bitSuppliers.businessId, source.id));
+          for (const p of sourceProfiles) {
+            cloneStmts.push(
+              db.insert(schema.bitSuppliers).values({
+                businessId: cid,
+                name: p.name,
+                contactName: p.contactName,
+                email: p.email,
+                phone: p.phone,
+                website: p.website,
+                notes: p.notes,
+                leadTimeDays: p.leadTimeDays,
+              }),
+            );
+          }
+          const [cFirst, ...cRest] = cloneStmts;
+          if (cFirst) await db.batch([cFirst, ...cRest]);
+          const cloneItems = await db
+            .select()
+            .from(schema.bitItems)
+            .where(eq(schema.bitItems.businessId, cid));
+          if (cloneItems.length === sourceItems.length) {
+            step(
+              "clone",
+              "Clone the business",
+              "pass",
+              `Cloned ${source.name} with ${cloneItems.length} items and ${sourceProfiles.length} supplier profile(s) — the live business is untouched.`,
+            );
+          } else {
+            step(
+              "clone",
+              "Clone the business",
+              "fail",
+              `Clone holds ${cloneItems.length} of ${sourceItems.length} items.`,
+            );
+          }
+        }
+
+        if (cloneId != null) {
+          const cid = cloneId;
+          const readCloneItems = async () =>
+            await db
+              .select()
+              .from(schema.bitItems)
+              .where(eq(schema.bitItems.businessId, cid))
+              .orderBy(asc(schema.bitItems.sortOrder), asc(schema.bitItems.id));
+
+          // ---- Supplier profiles ----------------------------------
+          {
+            let items = await readCloneItems();
+            const before = await db
+              .select()
+              .from(schema.bitSuppliers)
+              .where(eq(schema.bitSuppliers.businessId, cid));
+            const known = new Set(before.map((s) => s.name.trim().toLowerCase()));
+            const missing = bitExternalSupplierNames(items).filter(
+              (n) => !known.has(n.toLowerCase()),
+            );
+            if (missing.length > 0) {
+              const seedStmts: BatchItem<"sqlite">[] = missing.map((name) =>
+                db.insert(schema.bitSuppliers).values({
+                  businessId: cid,
+                  name,
+                  notes: BIT_SEEDED_SUPPLIER_NOTE,
+                }),
+              );
+              const [sFirst, ...sRest] = seedStmts;
+              if (sFirst) await db.batch([sFirst, ...sRest]);
+            }
+            const profiles = await db
+              .select()
+              .from(schema.bitSuppliers)
+              .where(eq(schema.bitSuppliers.businessId, cid));
+            const covered = new Set(profiles.map((s) => s.name.trim().toLowerCase()));
+            const uncovered = bitExternalSupplierNames(items).filter(
+              (n) => !covered.has(n.toLowerCase()),
+            );
+            const noContact = profiles.filter((p) => !p.contactName?.trim()).length;
+            if (uncovered.length === 0) {
+              step(
+                "suppliers",
+                "Supplier profiles",
+                "pass",
+                `${profiles.length} profile(s) cover every supplier the items name${missing.length > 0 ? ` (${missing.length} seeded on the clone)` : ""}. ${noContact} profile(s) still need a real contact name and email added in the Suppliers tab.`,
+              );
+            } else {
+              step(
+                "suppliers",
+                "Supplier profiles",
+                "fail",
+                `No profile for: ${uncovered.join(", ")}.`,
+              );
+            }
+            items = await readCloneItems();
+          }
+
+          // ---- Production batch with cost --------------------------
+          let producedItemId: number | null = null;
+          if (!profile.productionLog) {
+            step(
+              "production",
+              "Log a batch with a cost",
+              "skip",
+              `${source.businessType} has no production log — nothing to test.`,
+            );
+          } else {
+            const items = await readCloneItems();
+            const target =
+              items.find(
+                (it) =>
+                  it.onList === 1 &&
+                  it.supplier?.trim().toLowerCase() === "made in-house",
+              ) ?? items.find((it) => it.onList === 1) ?? items[0];
+            if (!target) {
+              step("production", "Log a batch with a cost", "fail", "The clone has no item to log a batch against.");
+            } else {
+              const added = bitRoundCount(profile, 2);
+              const today = new Date().toISOString().slice(0, 10);
+              await db.insert(schema.bitProductionLog).values({
+                businessId: cid,
+                itemId: target.id,
+                itemName: target.name,
+                unit: target.unit,
+                yieldQty: 2,
+                batchSize: "Pre-flight test batch",
+                ingredients: "Pre-flight test",
+                notes: "Pilot pre-flight — logged on the cloned business and removed with it.",
+                batchCost: 25.5,
+                madeOn: today,
+                stockAdded: added,
+                actor: settings.role,
+              });
+              await db
+                .update(schema.bitItems)
+                .set({ onHand: target.onHand + added })
+                .where(eq(schema.bitItems.id, target.id));
+              const [rows, after] = await Promise.all([
+                db
+                  .select()
+                  .from(schema.bitProductionLog)
+                  .where(eq(schema.bitProductionLog.businessId, cid)),
+                db
+                  .select()
+                  .from(schema.bitItems)
+                  .where(eq(schema.bitItems.id, target.id)),
+              ]);
+              producedItemId = target.id;
+              if (
+                rows.length === 1 &&
+                rows[0]?.batchCost === 25.5 &&
+                after[0]?.onHand === target.onHand + added
+              ) {
+                step(
+                  "production",
+                  "Log a batch with a cost",
+                  "pass",
+                  `Batch of ${target.name} saved with a $25.50 cost; on-hand rose ${target.onHand} → ${after[0]?.onHand}.`,
+                );
+              } else {
+                step(
+                  "production",
+                  "Log a batch with a cost",
+                  "fail",
+                  "The batch row or the stock it should have added could not be read back.",
+                );
+              }
+            }
+          }
+
+          // ---- Weekly count with freezer temperatures --------------
+          {
+            const items = await readCloneItems();
+            const onList = items.filter((it) => it.onList === 1);
+            const countedSet = onList.slice(0, 5);
+            if (countedSet.length === 0) {
+              step("count", "Finish a weekly count", "fail", "The clone has no active-list items to count.");
+            } else {
+              const counts = countedSet.map((it, i) => ({
+                item: it,
+                counted: bitRoundCount(profile, it.onHand + (i === 0 ? 1 : 0)),
+              }));
+              const variances = counts
+                .filter((c) => c.counted !== c.item.onHand)
+                .map((c) => ({ item: c.item.name, book: c.item.onHand, counted: c.counted }));
+              const freezerReadings = freezers.map((f) => ({ freezer: f, tempC: -19 }));
+              const [roundRow] = await db
+                .insert(schema.bitRounds)
+                .values({
+                  businessId: cid,
+                  counterName: "Pre-flight",
+                  zoneFilter: null,
+                  counted: counts.length,
+                  total: onList.length,
+                  variancesJson: JSON.stringify(variances),
+                  belowParJson: JSON.stringify(
+                    counts
+                      .filter((c) => c.counted <= c.item.par)
+                      .map((c) => c.item.name),
+                  ),
+                  freezerJson: JSON.stringify(freezerReadings),
+                })
+                .returning({ id: schema.bitRounds.id });
+              if (!roundRow) throw new Error("The pre-flight count could not be saved.");
+              const countStmts: BatchItem<"sqlite">[] = [];
+              for (const c of counts) {
+                countStmts.push(
+                  db
+                    .update(schema.bitItems)
+                    .set({ onHand: c.counted })
+                    .where(eq(schema.bitItems.id, c.item.id)),
+                  db.insert(schema.bitItemSnapshots).values({
+                    businessId: cid,
+                    itemId: c.item.id,
+                    itemName: c.item.name,
+                    category: c.item.category,
+                    bookCount: c.item.onHand,
+                    counted: c.counted,
+                    par: c.item.par,
+                    roundId: roundRow.id,
+                  }),
+                );
+              }
+              const [kFirst, ...kRest] = countStmts;
+              if (kFirst) await db.batch([kFirst, ...kRest]);
+              const [snapshots, firstAfter] = await Promise.all([
+                db
+                  .select()
+                  .from(schema.bitItemSnapshots)
+                  .where(eq(schema.bitItemSnapshots.roundId, roundRow.id)),
+                db
+                  .select()
+                  .from(schema.bitItems)
+                  .where(eq(schema.bitItems.id, counts[0]?.item.id ?? -1)),
+              ]);
+              const expectedFirst = counts[0]?.counted;
+              if (
+                snapshots.length === counts.length &&
+                firstAfter[0]?.onHand === expectedFirst
+              ) {
+                step(
+                  "count",
+                  "Finish a weekly count",
+                  "pass",
+                  `Count saved for ${counts.length} items with ${freezerReadings.length} freezer reading(s) at −19°C; counts written back as the new on-hand and ${snapshots.length} count snapshot(s) stored.`,
+                );
+              } else {
+                step(
+                  "count",
+                  "Finish a weekly count",
+                  "fail",
+                  `Read back ${snapshots.length} of ${counts.length} count snapshots.`,
+                );
+              }
+            }
+          }
+
+          // ---- Waste entry ------------------------------------------
+          if (!profile.wasteLog) {
+            step(
+              "waste",
+              "Log waste",
+              "skip",
+              `${source.businessType} has no waste log — nothing to test.`,
+            );
+          } else {
+            const items = await readCloneItems();
+            const target =
+              items.find((it) => it.id === producedItemId && it.onHand >= 1) ??
+              items.find((it) => it.onList === 1 && it.onHand >= 1) ??
+              items.find((it) => it.onHand >= 1);
+            if (!target) {
+              step("waste", "Log waste", "fail", "No clone item has stock to waste.");
+            } else {
+              const deducted = Math.min(1, target.onHand);
+              await db.insert(schema.bitWasteLog).values({
+                businessId: cid,
+                itemId: target.id,
+                itemName: target.name,
+                unit: target.unit,
+                quantity: 1,
+                reason: "Spoilage",
+                stockDeducted: deducted,
+                actor: settings.role,
+              });
+              await db
+                .update(schema.bitItems)
+                .set({ onHand: target.onHand - deducted })
+                .where(eq(schema.bitItems.id, target.id));
+              const [rows, after] = await Promise.all([
+                db
+                  .select()
+                  .from(schema.bitWasteLog)
+                  .where(eq(schema.bitWasteLog.businessId, cid)),
+                db
+                  .select()
+                  .from(schema.bitItems)
+                  .where(eq(schema.bitItems.id, target.id)),
+              ]);
+              if (rows.length === 1 && after[0]?.onHand === target.onHand - deducted) {
+                step(
+                  "waste",
+                  "Log waste",
+                  "pass",
+                  `Waste entry for ${target.name} saved (Spoilage); on-hand fell ${target.onHand} → ${after[0]?.onHand}.`,
+                );
+              } else {
+                step(
+                  "waste",
+                  "Log waste",
+                  "fail",
+                  "The waste entry or its stock deduction could not be read back.",
+                );
+              }
+            }
+          }
+
+          // ---- Order email readiness --------------------------------
+          {
+            const items = await readCloneItems();
+            const needItems = items.filter((it) => it.par > 0 && it.onHand <= it.par);
+            if (needItems.length === 0) {
+              step(
+                "order_email",
+                "Order email",
+                "pass",
+                "Nothing sits at or below par on the clone, so no order email is needed right now.",
+              );
+            } else {
+              const profiles = await db
+                .select()
+                .from(schema.bitSuppliers)
+                .where(eq(schema.bitSuppliers.businessId, cid));
+              const covered = new Set(profiles.map((s) => s.name.trim().toLowerCase()));
+              const needed = bitExternalSupplierNames(needItems);
+              const uncovered = needed.filter((n) => !covered.has(n.toLowerCase()));
+              if (uncovered.length === 0) {
+                step(
+                  "order_email",
+                  "Order email",
+                  "pass",
+                  `${needItems.length} item(s) need ordering, grouped under ${needed.length} supplier(s) — every one has a profile, so the composer can group and greet properly once contact names are added.`,
+                );
+              } else {
+                step(
+                  "order_email",
+                  "Order email",
+                  "fail",
+                  `Items needing order sit under supplier(s) with no profile: ${uncovered.join(", ")}.`,
+                );
+              }
+            }
+          }
+
+          // ---- Data-health sweep -------------------------------------
+          {
+            const results = await computeBitHealthChecks(ctx, cid);
+            const pass = results.filter((r) => r.status === "pass").length;
+            const warn = results.filter((r) => r.status === "warn").length;
+            const fail = results.filter((r) => r.status === "fail").length;
+            step(
+              "health",
+              "Data-health sweep",
+              fail === 0 ? "pass" : "fail",
+              `${pass} passed, ${warn} warning(s), ${fail} failed on the clone after the full flow ran.`,
+            );
+          }
+
+          // ---- Diagnostics bundle data --------------------------------
+          {
+            const [items, rounds, production, waste, suppliers] = await Promise.all([
+              db.select().from(schema.bitItems).where(eq(schema.bitItems.businessId, cid)),
+              db.select().from(schema.bitRounds).where(eq(schema.bitRounds.businessId, cid)),
+              db.select().from(schema.bitProductionLog).where(eq(schema.bitProductionLog.businessId, cid)),
+              db.select().from(schema.bitWasteLog).where(eq(schema.bitWasteLog.businessId, cid)),
+              db.select().from(schema.bitSuppliers).where(eq(schema.bitSuppliers.businessId, cid)),
+            ]);
+            const gaps: string[] = [];
+            if (items.length === 0) gaps.push("no items");
+            if (rounds.length === 0) gaps.push("no finished check");
+            if (profile.productionLog && production.length === 0) gaps.push("no production batch");
+            if (profile.wasteLog && waste.length === 0) gaps.push("no waste entry");
+            if (suppliers.length === 0 && bitExternalSupplierNames(items).length > 0)
+              gaps.push("no supplier profiles");
+            if (gaps.length === 0) {
+              step(
+                "export_data",
+                "Diagnostics bundle data",
+                "pass",
+                `The clone's dataset is complete for the bundle: ${items.length} items, ${rounds.length} check(s), ${production.length} batch(es), ${waste.length} waste entr(ies), ${suppliers.length} supplier profile(s).`,
+              );
+            } else {
+              step(
+                "export_data",
+                "Diagnostics bundle data",
+                "fail",
+                `Bundle data incomplete: ${gaps.join(", ")}.`,
+              );
+            }
+          }
+        }
+      } catch (e) {
+        step(
+          "unexpected",
+          "Pre-flight run",
+          "fail",
+          e instanceof Error ? e.message : "The pre-flight hit an unexpected error.",
+        );
+      } finally {
+        cloneRemoved = await cleanupClone().catch(() => false);
+        step(
+          "cleanup",
+          "Remove the clone",
+          cloneRemoved ? "pass" : "fail",
+          cloneRemoved
+            ? "The cloned business and everything written on it were deleted; the live business was never touched."
+            : "The cloned business could not be fully removed — check the business list for a “(pre-flight copy)” entry.",
+        );
+      }
+      const failed = steps.filter((s) => s.status === "fail").length;
+      const passed = steps.filter((s) => s.status === "pass").length;
+      await logBitDiagnostic(ctx, {
+        businessId: source.id,
+        level: failed > 0 ? "error" : "info",
+        kind: "preflight",
+        message: `Pilot pre-flight on a clone of ${source.name}: ${passed} passed, ${failed} failed.`,
+        detail: { passed, failed, cloneRemoved },
+      });
+      ctx.invalidateQueries();
+      return {
+        ok: failed === 0,
+        sourceBusinessId: source.id,
+        sourceBusinessName: source.name,
+        cloneRemoved,
+        ranAt: new Date().toISOString(),
+        steps,
+      };
+    },
+  }),
+  getBitHelp: defineAction({
+    description:
+      "Reads the BIT help chatbot's opening state for one business (any role — the bot serves Connected copies too): the suggested questions curated for this business's type and workflow (waste log / production log / requisition availability applied), so the chat panel can offer one-tap questions that actually apply here; plus the full FAQ database for the panel's Browse FAQs library — every available topic grouped by category (Getting started, Dashboard, Inventory Checks, Inventory, Production & waste, Suppliers & Orders, Staff & Scheduling, Analytics & POS, Settings/backups/data), each with its answer and tap-path steps rendered for this business.",
+    request: z.object({ businessId: bitBusinessIdRequest }),
+    response: z.object({
+      businessName: z.string().nullable(),
+      suggestions: z.array(
+        z.object({ topicId: z.string(), question: z.string(), title: z.string() }),
+      ),
+      categories: z.array(
+        z.object({ id: z.string(), label: z.string(), blurb: z.string(), count: z.number() }),
+      ),
+      catalog: z.array(
+        z.object({
+          topicId: z.string(),
+          category: z.string(),
+          title: z.string(),
+          question: z.string(),
+          answer: z.string(),
+          steps: z.array(z.string()),
+        }),
+      ),
+    }),
+    handler: async (ctx, args) => {
+      const biz = await resolveBitBusiness(ctx, args.businessId ?? undefined);
+      if (!biz) return { businessName: null, suggestions: [], categories: [], catalog: [] };
+      const helpCtx = await bitHelpContextFor(ctx, biz);
+      const catalog = bitHelpCatalog(helpCtx);
+      return {
+        businessName: biz.name,
+        suggestions: bitHelpSuggestions(helpCtx).map((t) => ({
+          topicId: t.id,
+          question: t.suggestion,
+          title: t.title,
+        })),
+        categories: BIT_HELP_CATEGORIES.map((c) => ({
+          id: c.id,
+          label: c.label,
+          blurb: c.blurb,
+          count: catalog.filter((e) => e.category === c.id).length,
+        })).filter((c) => c.count > 0),
+        catalog,
+      };
+    },
+  }),
+
+  askBitHelp: defineAction({
+    description:
+      "Asks the BIT help chatbot one question for one business (any role). The answer comes ONLY from the curated knowledge base, matched against topics that apply to this business (its type, waste-log / production-log availability, requisition vs order-email workflow, acting role). Matching works off the question's focal words three ways: the topics' own keywords and phrases, a dictionary of the app's own searchable terms (BIT_APP_SEARCH_TERMS — every tab name, section heading, button/field label, chart title and settings entry in BIT, each pointing at the topic that answers for it), and everyday synonyms expanded to the app's words (rota → schedule, stocktake → count/check, till → POS), with plurals and gerunds folded to their stems (counts → count, syncing → sync): a confident match returns the topic's plain-language answer and guided tap-path steps. When no topic clears the confidence threshold the bot still says honestly that it has no curated answer for that exact question — but if the question's own words point at an area of the app (for example “waste” in “where can i find my waste”), the response also carries up to three related FAQs scored off those same signals (relatedFaqs, each with the words that matched) for the chat to offer as tappable follow-ups; with no related FAQs it returns the plain honest fallback with the escalation offer. Passing topicId (a related FAQ the user tapped) answers that exact topic directly instead of re-matching the question text. The exchange is logged server-side (conversation + both messages, the matched topic or null for unmatched) for the producer's Diagnostics Help & support review. The bot never writes business data. Pass conversationId to continue a conversation; omit it to start a new one.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      conversationId: z.number().int().positive().nullable().optional(),
+      question: z.string().trim().min(1).max(500),
+      topicId: z.string().trim().min(1).max(80).nullable().optional(),
+    }),
+    response: z.object({
+      conversationId: z.number(),
+      answer: z.string(),
+      steps: z.array(z.string()),
+      matchedTopicId: z.string().nullable(),
+      matchedTitle: z.string().nullable(),
+      isFallback: z.boolean(),
+      relatedFaqs: z.array(
+        z.object({
+          topicId: z.string(),
+          title: z.string(),
+          question: z.string(),
+          matchedWords: z.array(z.string()),
+        }),
+      ),
+    }),
+    handler: async (ctx, args) => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId ?? undefined);
+      if (!biz) throw new Error("No business is set up yet.");
+      const { role } = await loadAccountSettings(ctx);
+      const helpCtx = await bitHelpContextFor(ctx, biz);
+      // A tapped related FAQ names its topic outright — answer that
+      // topic rather than re-scoring the question text, which might
+      // not clear the confidence threshold on its own.
+      const forcedTopic = args.topicId ? bitHelpTopicForId(args.topicId, helpCtx) : null;
+      const match = forcedTopic ? null : matchBitHelpQuestion(args.question, helpCtx);
+      const topic = forcedTopic ?? (match?.confident ? match.topic : null);
+      let answer: string;
+      let steps: string[] = [];
+      let relatedFaqs: {
+        topicId: string;
+        title: string;
+        question: string;
+        matchedWords: string[];
+      }[] = [];
+      if (topic) {
+        answer = topic.answer(helpCtx);
+        steps = topic.steps(helpCtx);
+      } else {
+        // No dedicated answer: offer FAQs built off the words the
+        // user actually used, when those words point somewhere.
+        const related = bitHelpRelatedSuggestions(args.question, helpCtx);
+        relatedFaqs = related.map((r) => ({
+          topicId: r.topic.id,
+          title: r.topic.title,
+          question: r.topic.suggestion,
+          matchedWords: r.matchedWords,
+        }));
+        if (relatedFaqs.length > 0) {
+          const focal = [...new Set(related.flatMap((r) => r.matchedWords))];
+          const focalText =
+            focal.length === 1
+              ? `the word “${focal[0]}”`
+              : `the words ${focal.map((w) => `“${w}”`).join(" and ")}`;
+          answer = `I don't have a curated answer for that exact question yet — I'd rather say so than guess. But based on ${focalText} in your question, one of these FAQs might be what you're after. Tap one and I'll pull up its full answer:`;
+        } else {
+          answer = BIT_HELP_FALLBACK;
+        }
+      }
+      const now = new Date();
+      let conversationId = args.conversationId ?? null;
+      if (conversationId != null) {
+        const existing = await db.select().from(schema.bitHelpConversations)
+          .where(eq(schema.bitHelpConversations.id, conversationId));
+        if (!existing[0] || existing[0].businessId !== biz.id) conversationId = null;
+      }
+      if (conversationId == null) {
+        const [conv] = await db.insert(schema.bitHelpConversations)
+          .values({ businessId: biz.id, actor: role, resolved: 0, createdAt: now, updatedAt: now })
+          .returning({ id: schema.bitHelpConversations.id });
+        if (!conv) throw new Error("The help conversation couldn't be started.");
+        conversationId = conv.id;
+      } else {
+        await db.update(schema.bitHelpConversations)
+          .set({ updatedAt: now })
+          .where(eq(schema.bitHelpConversations.id, conversationId));
+      }
+      await db.insert(schema.bitHelpMessages).values([
+        {
+          conversationId, businessId: biz.id, role: "user" as const,
+          text: args.question, matchedTopicId: topic?.id ?? null, createdAt: now,
+        },
+        {
+          conversationId, businessId: biz.id, role: "bot" as const,
+          text: answer, matchedTopicId: topic?.id ?? null, createdAt: now,
+        },
+      ]);
+      if (!topic) {
+        await logBitDiagnostic(ctx, {
+          businessId: biz.id, level: "warn", kind: "help_unmatched",
+          message: `Help bot couldn't answer: "${args.question.slice(0, 120)}"`,
+        });
+      }
+      ctx.invalidateQueries();
+      return {
+        conversationId,
+        answer,
+        steps,
+        matchedTopicId: topic?.id ?? null,
+        matchedTitle: topic?.title ?? null,
+        isFallback: !topic,
+        relatedFaqs,
+      };
+    },
+  }),
+
+  markBitHelpResolved: defineAction({
+    description:
+      "Marks one BIT help conversation resolved or back to unresolved (any role — the person who asked decides whether the bot helped). The producer's Diagnostics Help & support section ranks unresolved conversations as the stumble list.",
+    request: z.object({
+      conversationId: z.number().int().positive(),
+      resolved: z.boolean(),
+    }),
+    response: okResponse,
+    handler: async (ctx, args): Promise<z.infer<typeof okResponse>> => {
+      const db = ctx.db<typeof schema>();
+      await db.update(schema.bitHelpConversations)
+        .set({ resolved: args.resolved ? 1 : 0, updatedAt: new Date() })
+        .where(eq(schema.bitHelpConversations.id, args.conversationId));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  getBitHelpSupport: defineAction({
+    description:
+      "Reads the producer's Help & support review for one BIT business (Primary role only — a Connected copy gets isProducer: false and no data): conversation stats (total, unresolved, questions the bot couldn't match), the ranked most-asked topics, the unmatched questions verbatim, and the most recent conversations with their full transcripts and resolved flags.",
+    request: z.object({ businessId: bitBusinessIdRequest }),
+    response: z.object({
+      isProducer: z.boolean(),
+      stats: z.object({
+        conversationCount: z.number(),
+        unresolvedCount: z.number(),
+        unmatchedCount: z.number(),
+        topTopics: z.array(z.object({ topicId: z.string(), count: z.number() })),
+        unresolvedQuestions: z.array(z.string()),
+        faqTopicCount: z.number(),
+        faqCategoryCount: z.number(),
+      }),
+      conversations: z.array(z.object({
+        id: z.number(),
+        actor: z.enum(["primary", "connected"]),
+        resolved: z.boolean(),
+        createdAt: z.string(),
+        updatedAt: z.string(),
+        messages: z.array(z.object({
+          id: z.number(),
+          role: z.enum(["user", "bot"]),
+          text: z.string(),
+          matchedTopicId: z.string().nullable(),
+          createdAt: z.string(),
+        })),
+      })),
+    }),
+    handler: async (ctx, args) => {
+      const db = ctx.db<typeof schema>();
+      const { role } = await loadAccountSettings(ctx);
+      const empty = {
+        isProducer: role === "primary",
+        stats: {
+          conversationCount: 0, unresolvedCount: 0, unmatchedCount: 0,
+          topTopics: [] as { topicId: string; count: number }[],
+          unresolvedQuestions: [] as string[],
+          faqTopicCount: 0, faqCategoryCount: 0,
+        },
+        conversations: [] as {
+          id: number; actor: "primary" | "connected"; resolved: boolean;
+          createdAt: string; updatedAt: string;
+          messages: {
+            id: number; role: "user" | "bot"; text: string;
+            matchedTopicId: string | null; createdAt: string;
+          }[];
+        }[],
+      };
+      if (role !== "primary") return empty;
+      const biz = await resolveBitBusiness(ctx, args.businessId ?? undefined);
+      if (!biz) return empty;
+      const stats = await loadBitHelpStats(ctx, biz.id);
+      const convs = await db.select().from(schema.bitHelpConversations)
+        .where(eq(schema.bitHelpConversations.businessId, biz.id))
+        .orderBy(desc(schema.bitHelpConversations.id)).limit(20);
+      const conversations = [];
+      for (const c of convs) {
+        const msgs = await db.select().from(schema.bitHelpMessages)
+          .where(eq(schema.bitHelpMessages.conversationId, c.id))
+          .orderBy(asc(schema.bitHelpMessages.id));
+        conversations.push({
+          id: c.id,
+          actor: (c.actor ?? "primary") as "primary" | "connected",
+          resolved: c.resolved === 1,
+          createdAt: c.createdAt.toISOString(),
+          updatedAt: c.updatedAt.toISOString(),
+          messages: msgs.map((m) => ({
+            id: m.id,
+            role: m.role as "user" | "bot",
+            text: m.text,
+            matchedTopicId: m.matchedTopicId,
+            createdAt: m.createdAt.toISOString(),
+          })),
+        });
+      }
+      const helpCtx = await bitHelpContextFor(ctx, biz);
+      const catalog = bitHelpCatalog(helpCtx);
+      return {
+        isProducer: true,
+        stats: {
+          ...stats,
+          faqTopicCount: catalog.length,
+          faqCategoryCount: new Set(catalog.map((e) => e.category)).size,
+        },
+        conversations,
+      };
+    },
+  }),
+
+  exportBitHelpSupportReport: defineAction({
+    description:
+      "Builds the help chatbot's escalation package for one conversation (any role): one downloadable JSON file holding the full conversation transcript, the business's profile, headline counts, the latest data-health run, the recent diagnostic activity log, and the help stats — everything the producer needs to help and to see where the user got stuck, readable outside the app with no rebuild. Building it also flags the conversation in the diagnostic log as escalated.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      conversationId: z.number().int().positive(),
+    }),
+    response: z.object({ filename: z.string(), reportJson: z.string() }),
+    handler: async (ctx, args) => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId ?? undefined);
+      if (!biz) throw new Error("No business is set up yet.");
+      const [conv] = await db.select().from(schema.bitHelpConversations)
+        .where(eq(schema.bitHelpConversations.id, args.conversationId));
+      if (!conv || conv.businessId !== biz.id)
+        throw new Error("That help conversation no longer exists.");
+      const [messages, events, healthRuns, items, stats] = await Promise.all([
+        db.select().from(schema.bitHelpMessages)
+          .where(eq(schema.bitHelpMessages.conversationId, conv.id))
+          .orderBy(asc(schema.bitHelpMessages.id)),
+        db.select().from(schema.bitDiagnosticEvents)
+          .where(eq(schema.bitDiagnosticEvents.businessId, biz.id))
+          .orderBy(desc(schema.bitDiagnosticEvents.id)).limit(50),
+        db.select().from(schema.bitHealthRuns)
+          .where(eq(schema.bitHealthRuns.businessId, biz.id))
+          .orderBy(desc(schema.bitHealthRuns.id)).limit(1),
+        db.select({ id: schema.bitItems.id, onList: schema.bitItems.onList })
+          .from(schema.bitItems).where(eq(schema.bitItems.businessId, biz.id)),
+        loadBitHelpStats(ctx, biz.id),
+      ]);
+      const exportedAt = new Date();
+      const latest = healthRuns[0];
+      const report = {
+        header: {
+          format: "hitbit-help-support-report",
+          formatVersion: 1,
+          app: "HitBit — Business Inventory Tracker (BIT)",
+          appVersion: DIAG_APP_VERSION,
+          exportedAt: exportedAt.toISOString(),
+          business: { id: biz.id, name: biz.name, type: biz.businessType },
+          readme:
+            "This file is a BIT help-chat support report: one user conversation with the in-app help bot, packaged with a diagnostics snapshot of the business so the producer can help without a running app or a rebuild. 'conversation' is the full transcript (matchedTopicId names the curated topic the bot answered from, or null where it honestly said it didn't know). 'snapshot' holds headline counts, the latest data-health run and the recent activity & error log. 'helpStats' summarises all help conversations for this business. POS/cloud credentials and photo bytes are never included.",
+        },
+        conversation: {
+          id: conv.id,
+          actor: conv.actor,
+          resolved: conv.resolved === 1,
+          createdAt: conv.createdAt.toISOString(),
+          updatedAt: conv.updatedAt.toISOString(),
+          messages: messages.map((m) => ({
+            role: m.role, text: m.text, matchedTopicId: m.matchedTopicId,
+            at: m.createdAt.toISOString(),
+          })),
+        },
+        snapshot: {
+          itemCount: items.length,
+          activeItemCount: items.filter((i) => i.onList === 1).length,
+          latestHealthRun: latest
+            ? {
+                passCount: latest.passCount, warnCount: latest.warnCount,
+                failCount: latest.failCount,
+                results: diagParseResults(latest.resultsJson),
+                at: latest.createdAt.toISOString(),
+              }
+            : null,
+          recentDiagnosticEvents: events.map((e) => ({
+            level: e.level, kind: e.kind, message: e.message,
+            actor: e.actor, at: e.createdAt.toISOString(),
+          })),
+        },
+        helpStats: stats,
+      };
+      const slug =
+        biz.name.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") ||
+        `business-${biz.id}`;
+      const filename = `hitbit-help-report-${slug}-${exportedAt.toISOString().slice(0, 10)}.json`;
+      await logBitDiagnostic(ctx, {
+        businessId: biz.id, kind: "help_escalation",
+        message: `Help support report exported for conversation #${conv.id} (${filename}).`,
+        detail: { filename, conversationId: conv.id },
+      });
+      ctx.invalidateQueries();
+      return { filename, reportJson: JSON.stringify(report, null, 2) };
     },
   }),
 } satisfies ActionsModule;
