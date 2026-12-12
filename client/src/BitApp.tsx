@@ -11,9 +11,13 @@ type ReactNode,
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
 Bar,
-BarChart,
 CartesianGrid,
 Cell,
+ComposedChart,
+Legend,
+Line,
+LineChart,
+ReferenceLine,
 ResponsiveContainer,
 Tooltip,
 XAxis,
@@ -37,6 +41,11 @@ CameraZoomControls,
 useCameraZoom,
 } from "./cameraZoom";
 import { AccountPolicy, ActorTag } from "./AccountPolicy";
+import { BitDiagnosticsTab } from "./BitDiagnostics";
+import { BitHelpChat } from "./BitHelpChat";
+import { StaffTab } from "./StaffTab";
+import { BitEmployeeGate } from "./EmployeeSide";
+import { SampleIntakeCard } from "./SampleIntake";
 import { themeStamp, useThemeMode } from "./themeMode";
 import { BackupsPage } from "./BackupsPage";
 import {
@@ -59,11 +68,11 @@ todayKeyInZone,
 } from "./dateFormat";
 import { FitItemName } from "./FitItemName";
 import {
-  bitOutboxCounts,
-  enqueueOutbox,
-  mintOpId,
-  outboxPendingCount,
-  useOutbox,
+bitOutboxCounts,
+enqueueOutbox,
+mintOpId,
+outboxPendingCount,
+useOutbox,
 } from "./offlineOutbox";
 import { TopPopupShell } from "./TopPopup";
 import { AnimatedDropdown } from "./AnimatedDropdown";
@@ -86,11 +95,14 @@ VoiceUpdateTopPopup,
 } from "./voiceUpdate";
 import {
 BIZ_TYPES,
+BIT_CURATED_PROFILES,
+EDS_REAL_SCOOP_PROFILE,
 PACKS_TYPED,
 bitNeedsProfile,
 isFoodAndBeverageType,
 packCategoryOptions,
 parseManifestText,
+type BitCuratedProfile,
 type ManifestLine,
 } from "./bitPacks";
 
@@ -1920,6 +1932,229 @@ async function sharePdfFileWithText(
   }
 }
 
+/** The file a supplier email rides to the share sheet as
+    (Derek's reports, 2026-12-11): the email itself as a
+    plain-text file — "To / Subject / blank / body" — named
+    from the subject. The sheet payload then has the exact
+    shape the phone-proven 226 Send email uses (files +
+    title + text): choosing Mail populates the composer
+    from the title and text, and this file rides along as
+    an attachment, exactly as the requisition PDF does in
+    226. A text-only payload ({ title, text } with no file)
+    was the previous build's shape and never opened
+    anything on Derek's phone — tap after tap, no sheet, no
+    mail app — while every file-carrying share in the app
+    (Save to Files, the 226 form) opens the sheet on that
+    same phone. The supplier emails therefore carry a file
+    too, so the one unproven payload shape is gone. */
+function emailShareFile(
+  to: string,
+  subject: string,
+  body: string,
+): File {
+  const header = to.trim()
+    ? `To: ${to.trim()}\nSubject: ${subject}\n\n`
+    : `Subject: ${subject}\n\n`;
+  const slug =
+    subject
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 60) || "email";
+  return new File([`${header}${body}`], `${slug}.txt`, {
+    type: "text/plain",
+  });
+}
+
+/** Whether this view can hand a file to the platform share
+    sheet — the same gate the 226 Send email and Save to
+    Files pass through (canSharePdfFile's check, run on the
+    email's text file). */
+function canShareEmailFile(file: File): boolean {
+  try {
+    return (
+      typeof navigator !== "undefined" &&
+      typeof navigator.canShare === "function" &&
+      typeof navigator.share === "function" &&
+      navigator.canShare({ files: [file] })
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Hand an email to the platform share sheet the 226 way:
+    the email's text file attached, the subject as the
+    share's title, and the message (its first line naming
+    the recipient) as the share's text — the payload
+    selection mirrors sharePdfFileWithText exactly.
+    Choosing Mail in the sheet opens the mail composer with
+    the subject and message already in it and the text file
+    attached. Returns "shared" once the sheet completes,
+    "cancelled" when the user backed out of the sheet, and
+    "unavailable" where file sharing doesn't exist or the
+    share failed to start — the caller then falls back to
+    the mailto anchor. */
+async function shareEmailViaSheet(
+  file: File,
+  subject: string,
+  text: string,
+): Promise<"shared" | "cancelled" | "unavailable"> {
+  try {
+    if (
+      typeof navigator === "undefined" ||
+      typeof navigator.canShare !== "function" ||
+      typeof navigator.share !== "function"
+    ) {
+      return "unavailable";
+    }
+    const withText: ShareData = { files: [file], title: subject, text };
+    const filesOnly: ShareData = { files: [file] };
+    const payload = navigator.canShare(withText)
+      ? withText
+      : navigator.canShare(filesOnly)
+        ? filesOnly
+        : null;
+    if (!payload) return "unavailable";
+    await navigator.share(payload);
+    return "shared";
+  } catch (e) {
+    if (e instanceof DOMException && e.name === "AbortError") {
+      return "cancelled";
+    }
+    return "unavailable";
+  }
+}
+
+/** The supplier emails' send control (Derek, 2026-12-10:
+    "when the user presses the button it should open the
+    phone tab that offers the mail button connected to their
+    email, just like in 226… once the user chooses mail, that
+    email populates in their email text area, just like
+    226"). The connection is the SAME one the 226 requisition
+    Send email uses: the phone's share sheet, carrying a
+    FILE — here the email itself as a plain-text file (see
+    emailShareFile) — with the subject as the share's title
+    and the message as the share's text, whose first line
+    names the recipient ("To: …"), exactly as the 226 share
+    text's first line names tfsqm@toronto.ca. The tap opens
+    the sheet; the sheet offers the Mail button tied to the
+    user's own email account; choosing Mail opens the mail
+    composer with this email already in it and the text file
+    attached, as the form PDF is in 226. Two earlier routes
+    died silently on Derek's phone: the mailto anchor
+    (through two rounds of fixes — a script-driven
+    navigation, then an encoded recipient) and a text-only
+    share payload ({ title, text }, no file), which never
+    opened anything either; every share his phone has ever
+    opened carried a file, so this control's payload does
+    too. The mailto remains only where file sharing doesn't
+    exist (a browser without it), rendered as the real
+    anchor it always was there; if a share attempt reports
+    itself unavailable after the availability check passed,
+    the control swaps to that anchor for the next tap. When
+    `blocked` is set (an incomplete email — an empty
+    recipient, or ordered items with no supplier recorded),
+    the tap runs `onBlocked` instead of sending: the
+    composer's own warning or pre-send popup, the same
+    checks the mailto version enforced. */
+function ShareSheetEmailButton({
+  to,
+  subject,
+  body,
+  mailto,
+  label,
+  ariaLabel,
+  blocked,
+  onBlocked,
+  onOpened,
+}: {
+  /** The recipient named on the shared text's first line,
+      mirroring the 226 share text's "Send to:" line. Empty
+      means no recipient line. */
+  to: string;
+  subject: string;
+  body: string;
+  /** The fallback href where the share sheet doesn't
+      exist. */
+  mailto: string;
+  label: string;
+  ariaLabel?: string;
+  blocked?: boolean;
+  onBlocked?: () => void;
+  /** Bookkeeping after the email left through the sheet or
+      the fallback anchor (dismiss a popup) — never called
+      when the user backed out of the sheet. */
+  onOpened?: () => void;
+}) {
+  const [handedOff, setHandedOff] = useState(false);
+  const [fellBack, setFellBack] = useState(false);
+  const shareText = to.trim() ? `To: ${to.trim()}\n\n${body}` : body;
+  const shareFile = emailShareFile(to, subject, body);
+  const shareAvailable = canShareEmailFile(shareFile);
+  const className = "rounded-full px-4 py-2 text-sm font-bold";
+  const style = {
+    backgroundColor: "var(--accent)",
+    color: "var(--accent-text)",
+  };
+
+  if (!blocked && (!shareAvailable || fellBack)) {
+    return (
+      <a
+        href={mailto}
+        aria-label={ariaLabel}
+        className={className}
+        style={style}
+        onClick={onOpened}
+      >
+        {label}
+      </a>
+    );
+  }
+  return (
+    <>
+      <button
+        type="button"
+        aria-label={ariaLabel}
+        className={className}
+        style={style}
+        onClick={() => {
+          if (blocked) {
+            onBlocked?.();
+            return;
+          }
+          void (async () => {
+            const outcome = await shareEmailViaSheet(
+              shareFile,
+              subject,
+              shareText,
+            );
+            if (outcome === "shared") {
+              setHandedOff(true);
+              onOpened?.();
+            } else if (outcome === "unavailable") {
+              // Sharing reported itself gone after the
+              // availability check passed — swap this
+              // control to the mailto anchor for the next
+              // tap rather than navigating from script.
+              setFellBack(true);
+            }
+            // "cancelled" — the user backed out of the
+            // sheet; silent, like the 226 flow.
+          })();
+        }}
+      >
+        {label}
+      </button>
+      {handedOff && (
+        <span className="text-sm font-bold text-[var(--ok-text)]">
+          Opened in the app you picked ✓
+        </span>
+      )}
+    </>
+  );
+}
+
 /** Where a requisition's saved form was put on this device
     (Derek's request): when the form is saved — through the
     desktop Save As dialog, Save to Files, or a plain
@@ -2077,7 +2312,14 @@ function reqEmailSubject(parts: {
     before the mail app opens. The app never sends mail
     itself. There is deliberately no JS mailto helper. */
 
-type BitTab = "rounds" | "inventory" | "order" | "analytics";
+type BitTab =
+  | "dashboard"
+  | "rounds"
+  | "inventory"
+  | "analytics"
+  | "suppliers"
+  | "staff"
+  | "diagnostics";
 
 /**
  * A category's colour from the ONE unified category palette
@@ -2579,6 +2821,7 @@ function ShiftRotationEditor({
 }
 
 type BitWasteEntry = BitState["wasteLog"][number];
+type BitProductionEntry = BitState["productionLog"][number];
 type BitStockEvent = BitState["stockEvents"][number];
 type BitManifestImport = BitState["manifestImports"][number];
 
@@ -2598,10 +2841,19 @@ function fmtMoney(n: number): string {
   return `${n < 0 ? "-" : ""}$${abs}`;
 }
 
-/** Compact axis money: $55k. */
+/** Compact axis money: $55k; negatives read -$3k, never $-3k
+    (the old form put the minus after the $, which made the
+    loss-side axis numbers hard to parse at a glance). Under
+    $10k the figure keeps one decimal ($3.4k): on a narrow
+    range like the inventory value's, whole-$k rounding made
+    neighbouring axis ticks read identically ($3k, $3k, $4k,
+    $4k), which marked the axis without saying anything. */
 function fmtMoneyShort(n: number): string {
-  if (Math.abs(n) >= 1000) return `$${Math.round(n / 1000)}k`;
-  return `$${Math.round(n)}`;
+  const sign = n < 0 ? "-" : "";
+  const a = Math.abs(n);
+  if (a >= 10000) return `${sign}$${Math.round(a / 1000)}k`;
+  if (a >= 1000) return `${sign}$${(a / 1000).toFixed(1)}k`;
+  return `${sign}$${Math.round(a)}`;
 }
 
 type BitAnalytics = ApiResponse<typeof api, "getBitAnalytics">;
@@ -2714,6 +2966,7 @@ type BitGlyphKind =
   | "receipt"
   | "trash"
   | "building"
+  | "mail"
   | "list";
 
 /** One line glyph in the template's icon language (the same
@@ -2818,6 +3071,13 @@ function BitGlyph({ kind, size = 22 }: { kind: BitGlyphKind; size?: number }) {
           <path d="M4.5 20.5v-12L12 3.8l7.5 4.7v12" />
           <path d="M2.8 20.5h18.4" />
           <path d="M10 20.5v-5.5h4v5.5" />
+        </svg>
+      );
+    case "mail":
+      return (
+        <svg {...common}>
+          <rect x="3" y="5.5" width="18" height="13" rx="2" />
+          <path d="M3.8 7.2L12 13l8.2-5.8" />
         </svg>
       );
     case "list":
@@ -4926,27 +5186,149 @@ function VarianceFollowUp({
   );
 }
 
-// ---- Trends view (Alpha 0.79) -----------------------------------------
-// Reached from the Inventory Checks tab. Everything shown comes
-// from getBitTrends: the per-item snapshots finishBitRound has
-// written since Alpha 0.79 plus the stock events logged outside
-// checks. Until the first check is finished there is no history,
-// and the view says so honestly — nothing is backfilled.
+// ---- Analytics: count history (Alpha 0.79 as Trends; renamed
+// Analytics and moved to its own header tab, Derek, 2026-12-07)
+// Everything shown comes from getBitTrends: the per-item
+// snapshots finishBitRound has written since Alpha 0.79 plus the
+// stock events logged outside checks. Until the first check is
+// finished there is no history, and the view says so honestly —
+// nothing is backfilled. This is the stock-trends half of
+// the Analytics tab; the sales & budget half (businesses with a
+// stored monthly dataset) renders above it in AnalyticsHubTab.
+
+// Ed's Real Scoop curation constants (Derek, 2026-12-07): the
+// profile's two made-in-house categories (the tubs the shop
+// itself produces, as opposed to everything it buys in), and
+// the standard flavours the shop's own site says are on at
+// every location all the time — the always-on list the
+// production snapshot checks availability against. Both come
+// straight from EDS_REAL_SCOOP_PROFILE's researched facts in
+// bitPacks.ts; a flavour counts as standard when a tub item's
+// name starts with it ("Burnt Marshmallow — 11 L tub").
+const EDS_MADE_IN_HOUSE_CATEGORIES: string[] = [
+  "Ice Cream — Made In-House",
+  "Gelato & Sorbet — Made In-House",
+];
+const EDS_STANDARD_FLAVOURS: string[] = [
+  "Burnt Marshmallow",
+  "Tahitian Vanilla Bean",
+  "Chocolate",
+  "Strawberry",
+  "Cookies and Cream",
+  "French Mint",
+  "Tanzanian Dark Chocolate Gelato",
+  "Pistachio Gelato",
+  "Mango Sorbet",
+  "Lemon Sorbet",
+];
 
 type BitTrends = ApiResponse<typeof api, "getBitTrends">;
+
+/** One item's count history as a bare line chart (Derek,
+    2026-12-08): the counted line across its finished checks
+    and nothing else on the plot — the variance / below-par
+    reading that used to print as text under the series lives
+    in the ⓘ beside the item's name. */
+function TrendCountItem({
+  it,
+  showCategory,
+}: {
+  it: BitTrends["items"][number];
+  showCategory: boolean;
+}) {
+  const points = it.checks.map((c) => ({
+    label: roundDate(c.at),
+    counted: c.counted,
+  }));
+  const varianceText =
+    (it.varianceCount > 0
+      ? `Varied from book in ${it.varianceCount} of ${it.checks.length} check${it.checks.length === 1 ? "" : "s"}.`
+      : "Matched book every check.") +
+    (it.belowParCount > 0
+      ? ` At or below par in ${it.belowParCount} check${it.belowParCount === 1 ? "" : "s"}.`
+      : "");
+  return (
+    <div
+      className="border-b py-2 last:border-b-0"
+      style={{ borderColor: "var(--border)" }}
+    >
+      <p className="flex items-center gap-1.5 text-sm font-semibold">
+        <span className="min-w-0">
+          {it.name}
+          <span className="font-normal text-[var(--dim)]">
+            {" "}
+            · {showCategory ? `${it.category} · ` : ""}par{" "}
+            {it.currentPar}
+          </span>
+        </span>
+        <BitInfoTextButton
+          ariaLabel={`About counts for ${it.name}`}
+          text={varianceText}
+        />
+      </p>
+      {points.length > 0 && (
+        <div style={{ width: "100%", height: 76 }}>
+          <ResponsiveContainer>
+            <LineChart
+              data={points}
+              margin={{ top: 6, right: 6, bottom: 0, left: 6 }}
+            >
+              <CartesianGrid
+                stroke="var(--border)"
+                strokeDasharray="3 3"
+                vertical={false}
+              />
+              <XAxis
+                dataKey="label"
+                tick={{ fontSize: 10, fill: "var(--dim)" }}
+                tickLine={false}
+                axisLine={{ stroke: "var(--border)" }}
+                interval="preserveStartEnd"
+              />
+              <YAxis hide domain={["auto", "auto"]} />
+              <Tooltip
+                formatter={(v) => [
+                  fmtCount(typeof v === "number" ? v : 0),
+                  "Counted",
+                ]}
+              />
+              <Line
+                type="monotone"
+                dataKey="counted"
+                name="Counted"
+                stroke="var(--accent)"
+                strokeWidth={2}
+                dot={points.length < 3}
+              />
+            </LineChart>
+          </ResponsiveContainer>
+        </div>
+      )}
+    </div>
+  );
+}
 
 function TrendsView({
   business,
   onBack,
+  sampleMode = false,
 }: {
   business: BitBusiness;
-  onBack: () => void;
+  onBack?: () => void;
+  sampleMode?: boolean;
 }) {
   const trends = useQuery({
     queryKey: ["bit-trends", business.id],
     queryFn: async () =>
       await api.getBitTrends({ businessId: business.id }),
   });
+  // Ed's Real Scoop curation (Derek, 2026-12-07): on Ed's the
+  // history reads in the shop's own terms — flavours and tubs
+  // first, grouped by the profile's made-in-house categories,
+  // with tub usage (what was scooped) split from ingredient
+  // usage (what went into making). Every other business keeps
+  // the generic wording and flat lists exactly as they were.
+  const eds = isEdsRealScoop(business);
   const data: BitTrends | undefined = trends.data;
   const withUsage = (data?.items ?? []).filter((i) => i.intervals > 0);
   const suggestions = (data?.items ?? []).filter(
@@ -4961,31 +5343,99 @@ function TrendsView({
   return (
     <div className="flex flex-col gap-2 pt-2">
       <div className="flex items-center justify-between gap-2">
-        <h3 className="text-lg font-bold">Trends</h3>
-        <button
-          type="button"
-          onClick={onBack}
-          className="shrink-0 rounded-full px-3 py-1.5 text-xs font-bold"
-          style={{
-            backgroundColor: "var(--surface-alt)",
-            color: "var(--text)",
-          }}
-        >
-          ← Back to checks
-        </button>
+        <h3 className="text-lg font-bold">
+          {eds ? "Flavour & stock history" : "Count history"}
+        </h3>
+        {onBack && (
+          <button
+            type="button"
+            onClick={onBack}
+            className="shrink-0 rounded-full px-3 py-1.5 text-xs font-bold"
+            style={{
+              backgroundColor: "var(--surface-alt)",
+              color: "var(--text)",
+            }}
+          >
+            ← Back to checks
+          </button>
+        )}
       </div>
 
-      {trends.isPending && (
+      {sampleMode && (
+        <>
+          <section
+            aria-label="Sample count history"
+            className="rounded-3xl border p-4"
+            style={{
+              borderColor: "var(--border)",
+              backgroundColor: "var(--surface)",
+            }}
+          >
+            <h4 className="flex items-center gap-1.5 text-base font-bold">
+              Running low — sample year
+              <BitInfoTextButton
+                ariaLabel="About the sample running-low list"
+                text="From the simulated 12-month sample: the flavours with the tightest typical days of cover, sampled weekly the way BIT derives it (on-hand ÷ average daily usage, pars at 2 tubs). Everything else in the sample year ran heavier — the full cover table is in Days of cover above."
+              />
+            </h4>
+            <ul className="mt-1 flex flex-col gap-1 text-sm">
+              {[...EDS_SAMPLE_COVER]
+                .sort((a, b) => a.cover - b.cover)
+                .slice(0, 6)
+                .map((f) => (
+                  <li
+                    key={f.name}
+                    className="flex items-baseline justify-between gap-2"
+                  >
+                    <span className="min-w-0">{f.name}</span>
+                    <span className="shrink-0 font-semibold">
+                      {f.cover.toFixed(1)} days of cover
+                    </span>
+                  </li>
+                ))}
+            </ul>
+          </section>
+          <section
+            aria-label="Sample tubs scooped by month"
+            className="rounded-3xl border p-4"
+            style={{
+              borderColor: "var(--border)",
+              backgroundColor: "var(--surface)",
+            }}
+          >
+            <h4 className="text-base font-bold">
+              Tubs scooped by month — sample year
+            </h4>
+            <p className="mt-0.5 text-sm text-[var(--dim)]">
+              874 tubs scooped across the sample year, counted weekly
+              in the test the way finished checks count them here.
+            </p>
+            <EdsSampleLine
+              label="Line chart: sample tubs scooped per month — July highest at 114"
+              points={EDS_SAMPLE_MONTHLY.map((m) => ({
+                label: m.label,
+                scooped: m.scooped,
+              }))}
+              series={[
+                { key: "scooped", name: "Tubs scooped", stroke: "var(--accent)" },
+              ]}
+              format={(v) => fmtCount(v)}
+            />
+          </section>
+        </>
+      )}
+
+      {!sampleMode && trends.isPending && (
         <p className="py-4 text-center text-sm text-[var(--dim)]">
-          Loading trends…
+          Loading analytics…
         </p>
       )}
-      {trends.isError && (
+      {!sampleMode && trends.isError && (
         <p role="alert" className="text-sm font-semibold text-[var(--red)]">
-          Trends couldn't load. Please try again.
+          Analytics couldn&rsquo;t load. Please try again.
         </p>
       )}
-      {data && !data.hasHistory && (
+      {!sampleMode && data && !data.hasHistory && (
         <div
           className="rounded-3xl border p-4 text-center"
           style={{
@@ -4993,16 +5443,25 @@ function TrendsView({
             backgroundColor: "var(--surface)",
           }}
         >
-          <p className="text-base font-bold">No count history yet</p>
+          <p className="flex items-center justify-center gap-1.5 text-base font-bold">
+            No count history yet
+            <BitInfoTextButton
+              ariaLabel="About count history"
+              text={
+                eds
+                  ? "Analytics build from your finished inventory checks — finish a check and tub counts over time, what was scooped between checks, what went into making, and running-low forecasts for flavours and base ingredients start appearing here. For the stock on hand right now — flavours on and the standard list — see the Dashboard."
+                  : "Analytics build from your finished inventory checks — finish a check and counts over time, usage between checks, and running-low forecasts start appearing here."
+              }
+            />
+          </p>
           <p className="mt-1 text-sm text-[var(--dim)]">
-            Trends build from your finished inventory checks — finish
-            a check and counts over time, usage between checks, and
-            running-low forecasts start appearing here.
+            Finish a check and the count charts start appearing
+            here.
           </p>
         </div>
       )}
 
-      {data && data.hasHistory && (
+      {!sampleMode && data && data.hasHistory && (
         <>
           {(runningLow.length > 0 || data.notEnoughHistory > 0) && (
             <section
@@ -5017,7 +5476,11 @@ function TrendsView({
                 Running low
                 <BitInfoTextButton
                   ariaLabel="About Running low"
-                  text="Stockout forecasts from your count history: on-hand ÷ average daily usage between checks."
+                  text={
+                    eds
+                      ? "Stockout forecasts from your count history: on-hand ÷ average daily usage between checks. For a made-in-house tub this is when to schedule the next batch, not when to order — the base ingredients below it are what need ordering in time."
+                      : "Stockout forecasts from your count history: on-hand ÷ average daily usage between checks."
+                  }
                 />
               </h4>
               {runningLow.length > 0 && (
@@ -5062,40 +5525,53 @@ function TrendsView({
               backgroundColor: "var(--surface)",
             }}
           >
-            <h4 className="text-base font-bold">Counts over time</h4>
-            <div className="mt-1 flex flex-col">
-              {data.items.map((it) => (
-                <div
-                  key={it.name}
-                  className="border-b py-2 last:border-b-0"
-                  style={{ borderColor: "var(--border)" }}
-                >
-                  <p className="text-sm font-semibold">
-                    {it.name}
-                    <span className="font-normal text-[var(--dim)]">
-                      {" "}
-                      · {it.category} · par {it.currentPar}
-                    </span>
-                  </p>
-                  <p className="text-xs text-[var(--dim)]">
-                    {it.checks
-                      .map(
-                        (c) =>
-                          `${roundDate(c.at)}: ${fmtCount(c.counted)}`,
-                      )
-                      .join(" · ")}
-                  </p>
-                  <p className="text-xs text-[var(--dim)]">
-                    {it.varianceCount > 0
-                      ? `Varied from book in ${it.varianceCount} of ${it.checks.length} check${it.checks.length === 1 ? "" : "s"}`
-                      : "Matched book every check"}
-                    {it.belowParCount > 0
-                      ? ` · at or below par in ${it.belowParCount} check${it.belowParCount === 1 ? "" : "s"}`
-                      : ""}
-                  </p>
-                </div>
-              ))}
-            </div>
+            <h4 className="text-base font-bold">
+              {eds ? "Tub & stock counts over time" : "Counts over time"}
+            </h4>
+            {eds ? (
+              // Ed's: the same per-item history, grouped under
+              // the profile's categories in profile order —
+              // made-in-house tubs first, then what goes into
+              // making them, then cones, take-home and counter.
+              <div className="mt-1 flex flex-col">
+                {[
+                  ...EDS_REAL_SCOOP_PROFILE.categories
+                    .map((cat) => ({
+                      cat,
+                      items: data.items.filter((i) => i.category === cat),
+                    }))
+                    .filter((g) => g.items.length > 0),
+                  ...[...new Set(data.items.map((i) => i.category))]
+                    .filter(
+                      (cat) =>
+                        !EDS_REAL_SCOOP_PROFILE.categories.includes(cat),
+                    )
+                    .map((cat) => ({
+                      cat,
+                      items: data.items.filter((i) => i.category === cat),
+                    })),
+                ].map((g) => (
+                  <div key={g.cat} className="mt-2 first:mt-0">
+                    <p className="text-xs font-bold uppercase tracking-wide text-[var(--dim)]">
+                      {g.cat}
+                    </p>
+                    {g.items.map((it) => (
+                      <TrendCountItem
+                        key={it.name}
+                        it={it}
+                        showCategory={false}
+                      />
+                    ))}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="mt-1 flex flex-col">
+                {data.items.map((it) => (
+                  <TrendCountItem key={it.name} it={it} showCategory />
+                ))}
+              </div>
+            )}
           </section>
 
           {withUsage.length > 0 && (
@@ -5111,20 +5587,66 @@ function TrendsView({
                 Usage between checks
                 <BitInfoTextButton
                   ariaLabel="About Usage between checks"
-                  text="Previous count + stock received − next count, from the checks and receipts on record."
+                  text={
+                    eds
+                      ? "Previous count + stock received − next count, from the checks and receipts on record. On Ed's the tubs read as what was scooped and served; the ingredients read as what went into making — the two sides of a production shop."
+                      : "Previous count + stock received − next count, from the checks and receipts on record."
+                  }
                 />
               </h4>
-              <ul className="mt-1 flex flex-col gap-0.5 text-sm">
-                {withUsage.map((it) => (
-                  <li key={it.name} className="flex justify-between gap-2">
-                    <span className="min-w-0">{it.name}</span>
-                    <span className="shrink-0 font-semibold">
-                      {fmtCount(it.usageTotal)} used over {it.intervals}{" "}
-                      interval{it.intervals === 1 ? "" : "s"}
-                    </span>
-                  </li>
-                ))}
-              </ul>
+              {eds ? (
+                <>
+                  {[
+                    {
+                      label: "Tubs — scooped & served",
+                      rows: withUsage.filter((i) =>
+                        EDS_MADE_IN_HOUSE_CATEGORIES.includes(i.category),
+                      ),
+                    },
+                    {
+                      label: "Ingredients & supplies — used in making & serving",
+                      rows: withUsage.filter(
+                        (i) => !EDS_MADE_IN_HOUSE_CATEGORIES.includes(i.category),
+                      ),
+                    },
+                  ]
+                    .filter((g) => g.rows.length > 0)
+                    .map((g) => (
+                      <div key={g.label} className="mt-2 first:mt-1">
+                        <p className="text-xs font-bold uppercase tracking-wide text-[var(--dim)]">
+                          {g.label}
+                        </p>
+                        <ul className="mt-1 flex flex-col gap-0.5 text-sm">
+                          {g.rows.map((it) => (
+                            <li
+                              key={it.name}
+                              className="flex justify-between gap-2"
+                            >
+                              <span className="min-w-0">{it.name}</span>
+                              <span className="shrink-0 font-semibold">
+                                {fmtCount(it.usageTotal)} used over{" "}
+                                {it.intervals} interval
+                                {it.intervals === 1 ? "" : "s"}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    ))}
+                </>
+              ) : (
+                <ul className="mt-1 flex flex-col gap-0.5 text-sm">
+                  {withUsage.map((it) => (
+                    <li key={it.name} className="flex justify-between gap-2">
+                      <span className="min-w-0">{it.name}</span>
+                      <span className="shrink-0 font-semibold">
+                        {fmtCount(it.usageTotal)} used over {it.intervals}{" "}
+                        interval{it.intervals === 1 ? "" : "s"}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </section>
           )}
 
@@ -5200,10 +5722,16 @@ function TrendsView({
               }}
             >
               <h4 className="flex items-center gap-1.5 text-base font-bold">
-                Par suggestions — suggestions only
+                {eds
+                  ? "Batch & par suggestions — suggestions only"
+                  : "Par suggestions — suggestions only"}
                 <BitInfoTextButton
                   ariaLabel="About par suggestions"
-                  text="Based on the heaviest usage seen between two checks. Nothing is changed automatically — set a par from a check's Finish summary or the Inventory tab when a suggestion looks right."
+                  text={
+                    eds
+                      ? "Based on the heaviest usage seen between two checks. For a made-in-house tub the par is a batch trigger — when the count falls to it, the next batch goes on — so a suggestion here is a suggestion for when to make, not when to order. Nothing is changed automatically."
+                      : "Based on the heaviest usage seen between two checks. Nothing is changed automatically — set a par from a check's Finish summary or the Inventory tab when a suggestion looks right."
+                  }
                 />
               </h4>
               <ul className="mt-1 flex flex-col gap-0.5 text-sm">
@@ -5410,13 +5938,21 @@ function SwipeToDeleteRow({
     the stock-status dots, the Checks counted / not-counted
     chips, and the Requisitions Outstanding pill. Only
     groups the business actually uses are shown (no shift
-    row for a business with no shifts in play). It sits
-    under the BIT home dashboard counters AND beneath the
-    Checks calendar (Derek, 2026-11-28), and it is
-    collapsible in both places: the header row is a toggle
-    that folds the whole key away; it starts collapsed
-    (Derek, 2026-12-06: collapsed at app opening). Each
-    placement keeps its own open state. */
+    row for a business with no shifts in play). It is
+    collapsible: the header row is a toggle that folds the
+    whole key away; it starts collapsed (Derek, 2026-12-06:
+    collapsed at app opening).
+
+    Placement (Derek's legend review, 2026-12-07): the card
+    used to sit under the BIT home dashboard counters AND
+    beneath the Checks calendar. The home copy was removed —
+    the counters use no colours, and because that header
+    rides above every tab, the key repeated on screens it
+    explained nothing on. The card now lives only beneath
+    the Checks calendar, and its one caller there passes
+    showShifts={false}: the dedicated shift-colour row
+    directly above the card already maps the shift colours,
+    so the card's own Shifts group was a duplicate. */
 function BitLegendCard({
   business,
   items,
@@ -5430,17 +5966,19 @@ function BitLegendCard({
 }) {
   const [open, setOpen] = useState(false);
                 {/* Legend (Derek, 2026-11-28): the BIT side's
-                    colour key, at the bottom of the BIT home —
-                    every coloured distinguisher the BIT screens
-                    use, swatch first, then what it means: this
-                    business's category dots (the colours the
-                    Inventory and Checks rows and chips carry,
-                    from the business's own category→colour
-                    map), the A–D shift colours (the Checks and
-                    Requisitions shift pickers and the Checks
-                    calendar), the stock-status dots (in stock,
-                    need ordering, out), the
-                    Checks counted / not-counted chips, and the
+                    colour key — every coloured distinguisher
+                    the BIT screens use, swatch first, then what
+                    it means: this business's category dots (the
+                    colours the Inventory and Checks rows and
+                    chips carry, from the business's own
+                    category→colour map), the A–D shift colours
+                    (the Checks and Requisitions shift pickers
+                    and the Checks calendar — only rendered when
+                    a caller asks for them; the Checks-calendar
+                    caller doesn't, since its own shift row sits
+                    directly above), the stock-status dots (in
+                    stock, need ordering, out), the Checks
+                    counted / not-counted chips, and the
                     Requisitions Outstanding pill. Small, and
                     only groups this business actually uses are
                     shown (no shift row for a business with no
@@ -5634,7 +6172,7 @@ function BitLegendCard({
                   );
 }
 
-function RoundsTab({
+export function RoundsTab({
   business,
   items,
   manifestItems,
@@ -5643,6 +6181,7 @@ function RoundsTab({
   draftExtras,
   requisition,
   requisitionHistory,
+  productionLog,
   enterDayRequest,
 }: {
   business: BitBusiness;
@@ -5653,6 +6192,7 @@ function RoundsTab({
   draftExtras: BitState["draftExtras"];
   requisition: BitState["requisition"];
   requisitionHistory: BitState["requisitionHistory"];
+  productionLog: BitProductionEntry[];
   /** A request from outside the tab to open a given calendar
       day (the Requisitions tab's Edit button on a saved
       requisition): the nonce makes each request distinct, so
@@ -6157,7 +6697,6 @@ function RoundsTab({
   // note says so where the summary would have appeared.
   const [finishBusy, setFinishBusy] = useState(false);
   const [checkSavedNote, setCheckSavedNote] = useState(false);
-  const [showTrends, setShowTrends] = useState(false);
   // Requisition-day calendar (TFS only): the tab STARTS on a
   // month calendar showing the days the requisition is due
   // (see isRequisitionDay below), labelled REQ DAY. EVERY day
@@ -6185,6 +6724,51 @@ function RoundsTab({
   const [weeklyOpen, setWeeklyOpen] = useState(false);
   const [freezerOpen, setFreezerOpen] = useState(false);
   const [recentOpen, setRecentOpen] = useState(false);
+  // Suppliers in Inventory Checks (Derek, 2026-12-10): the
+  // business's supplier profiles are listed on this tab too,
+  // in a Suppliers section under the check's working area,
+  // and the ORDER email lives here now — the section's Orders
+  // email button and each card's Order email button open the
+  // order-specific composer (OrderEmailTab, rendered inside
+  // the section). The Email button on a supplier's card in
+  // the Suppliers & Orders tab is the lesser email instead: a
+  // short general message with no order list. Requisition
+  // businesses have no order email, so the query stays off
+  // and the section never renders for them.
+  const [checksComposerOpen, setChecksComposerOpen] = useState(false);
+  const [checksSupplierTarget, setChecksSupplierTarget] =
+    useState<BitSupplierProfile | null>(null);
+  const [checksNoEmailSupplier, setChecksNoEmailSupplier] =
+    useState<BitSupplierProfile | null>(null);
+  const checksSuppliersQuery = useQuery({
+    queryKey: ["bit-suppliers", business.id],
+    queryFn: async () =>
+      await api.getBitSuppliers({ businessId: business.id }),
+    enabled: !isTfs,
+  });
+  const checksSuppliers = checksSuppliersQuery.data?.suppliers ?? [];
+  // Per-supplier item counts for the Checks section's cards:
+  // how many items each supplier supplies, and how many of
+  // them are at or below par (the same par rule OrderEmailTab
+  // builds its order groups from).
+  const checksItemsBySupplier = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const it of items) {
+      const key = it.supplier?.trim().toLowerCase();
+      if (key) map.set(key, (map.get(key) ?? 0) + 1);
+    }
+    return map;
+  }, [items]);
+  const checksNeedBySupplier = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const it of items) {
+      if (it.par > 0 && it.onHand <= it.par) {
+        const key = it.supplier?.trim().toLowerCase();
+        if (key) map.set(key, (map.get(key) ?? 0) + 1);
+      }
+    }
+    return map;
+  }, [items]);
   // The day's saved requisition forms sit under ONE
   // collapsible "Saved requisition form" header (Derek,
   // 2026-11-19). It starts OPEN — on a completed day the
@@ -7374,12 +7958,6 @@ function RoundsTab({
   const dayKey = (d: Date) =>
     `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
 
-  if (showTrends) {
-    return (
-      <TrendsView business={business} onBack={() => setShowTrends(false)} />
-    );
-  }
-
   // Entering a day from outside the tab (the Requisitions
   // tab's Edit button on a saved requisition, Derek,
   // 2026-11-19): land in Inventory Checks on that
@@ -7896,20 +8474,23 @@ function RoundsTab({
             );
           })}
         </div>
-        {/* The full BIT legend beneath the calendar too
-            (Derek, 2026-11-28): the same collapsible
-            colour-key card as under the BIT home dashboard
-            counters — Categories, Shifts, Stock, Checks,
-            Requisitions — so every colour on this screen
-            reads from the calendar itself. It keeps its own
-            open state, independent of the home one. */}
+        {/* The full BIT legend beneath the calendar
+            (Derek, 2026-11-28; trimmed at Derek's legend
+            review, 2026-12-07): the same collapsible
+            colour-key card — Categories, Stock, Checks,
+            Requisitions — so the colours on this screen read
+            from the calendar itself. Its Shifts group is NOT
+            shown here anymore: the dedicated shift-colour row
+            directly above already maps the shift colours, and
+            the card repeating them was the redundancy Derek
+            flagged. This calendar placement is now the legend's
+            only home — the copy that sat under the home
+            counters (and so at the top of every tab) was
+            removed the same day. */}
         <BitLegendCard
           business={business}
           items={items}
-          showShifts={
-            business.shiftRotation != null ||
-            (requisition?.shift ?? null) !== null
-          }
+          showShifts={false}
           idPrefix="bit-checks-calendar"
         />
         </div>
@@ -8223,17 +8804,9 @@ function RoundsTab({
         ) : (
           <span />
         )}
-        <button
-          type="button"
-          onClick={() => setShowTrends(true)}
-          className="shrink-0 rounded-full px-3 py-1.5 text-xs font-bold"
-          style={{
-            backgroundColor: "var(--surface-alt)",
-            color: "var(--text)",
-          }}
-        >
-          📈 Trends
-        </button>
+        {/* The Trends button that sat here is gone (Derek,
+            2026-12-07): that history lives in the Analytics
+            header tab now, beside Inventory. */}
       </div>
       {/* The TFS "doesn't use par levels" explanation that
           stood here is removed (Derek's direction) — the
@@ -8532,8 +9105,8 @@ function RoundsTab({
               </p>
               <p className="text-xs text-[var(--dim)]">
                 Par is the threshold that puts an item on the{" "}
-                {business.usesRequisition ? "Requisition" : "Order Email"}{" "}
-                build when a count lands at or below it. Set them here,
+                {business.usesRequisition ? "Requisition" : "order list"}{" "}
+                when a count lands at or below it. Set them here,
                 with the real counts in front of you.
               </p>
               {countedGroups.map((g) => {
@@ -8603,9 +9176,9 @@ function RoundsTab({
           {!isTfs && summary.belowPar.length > 0 && (
             <p className="mt-2 text-sm">
               <strong>At or below par ({summary.belowPar.length}):</strong>{" "}
-              {summary.belowPar.map((b) => b.name).join(", ")} — see the{" "}
-              {business.usesRequisition ? "Requisition" : "Order Email"}{" "}
-              tab.
+              {summary.belowPar.map((b) => b.name).join(", ")} —
+              they&rsquo;re on the order list in the Suppliers
+              section below.
             </p>
           )}
           {showFreezerCheck && summary.freezerReadings.length > 0 && (
@@ -10475,6 +11048,178 @@ function RoundsTab({
         </>
       )}
 
+      {/* Suppliers in Inventory Checks (Derek, 2026-12-10):
+          the supplier profiles live on this tab as well as in
+          Suppliers & Orders — and this is where the ORDER
+          email lives now. The Orders email button and each
+          card's Order email button open the order-specific
+          composer (OrderEmailTab, at the bottom of this
+          section): the full order list with quantities,
+          on-hand and par on every line. The Email button on a
+          supplier's card in the Suppliers & Orders tab is the
+          lesser email — a short general message with no order
+          list in it. Profiles are still managed (add / edit /
+          delete) in Suppliers & Orders; this section reads the
+          same profiles. Requisition businesses never see it —
+          they order by requisition, not email. */}
+      {!isTfs && (
+        <section
+          aria-label="Suppliers"
+          className="rounded-3xl border p-4"
+          style={{
+            borderColor: "var(--border)",
+            backgroundColor: "var(--surface)",
+          }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="min-w-0 flex-1 text-base font-bold">
+              Suppliers
+            </h3>
+            <button
+              type="button"
+              onClick={() => setChecksComposerOpen(true)}
+              className="shrink-0 rounded-full px-4 py-2 text-sm font-bold"
+              style={{
+                backgroundColor: "var(--accent)",
+                color: "var(--accent-text)",
+              }}
+            >
+              Orders email
+            </button>
+          </div>
+          <p className="mt-0.5 text-sm text-[var(--dim)]">
+            The same suppliers as the Suppliers &amp; Orders tab.
+            Order email from here is order-specific — it carries
+            the order list below, quantities included. (The Email
+            button over in Suppliers &amp; Orders sends a short
+            general message instead.)
+          </p>
+          {checksSuppliersQuery.isPending && (
+            <p className="py-3 text-sm text-[var(--dim)]">
+              Loading suppliers…
+            </p>
+          )}
+          {checksSuppliersQuery.isError && (
+            <p
+              role="alert"
+              className="mt-2 text-sm font-semibold text-[var(--red)]"
+            >
+              Suppliers couldn&rsquo;t load. Please try again.
+            </p>
+          )}
+          {checksSuppliersQuery.data && checksSuppliers.length === 0 && (
+            <p className="mt-2 text-sm text-[var(--dim)]">
+              No suppliers on file yet — add them in the Suppliers
+              &amp; Orders tab and they&rsquo;ll show up here too.
+            </p>
+          )}
+          <div className="mt-2 flex flex-col gap-2">
+            {checksSuppliers.map((s) => {
+              const key = s.name.trim().toLowerCase();
+              const supplied = checksItemsBySupplier.get(key) ?? 0;
+              const toOrder = checksNeedBySupplier.get(key) ?? 0;
+              return (
+                <div
+                  key={s.id}
+                  className="rounded-2xl px-3 py-2.5"
+                  style={{ backgroundColor: "var(--surface-alt)" }}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-sm font-bold">{s.name}</p>
+                      <p className="text-xs text-[var(--dim)]">
+                        {supplied} item{supplied === 1 ? "" : "s"}{" "}
+                        supplied
+                        {toOrder > 0 ? ` · ${toOrder} to order` : ""}
+                      </p>
+                      {(s.contactName || s.email) && (
+                        <p className="text-xs text-[var(--dim)]">
+                          {[s.contactName, s.email]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </p>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      aria-label={`Order email for ${s.name}`}
+                      onClick={() => {
+                        if (s.email?.trim()) setChecksSupplierTarget(s);
+                        else setChecksNoEmailSupplier(s);
+                      }}
+                      className="shrink-0 rounded-full px-3 py-1.5 text-xs font-bold"
+                      style={{
+                        backgroundColor: "var(--surface)",
+                        color: "var(--text)",
+                      }}
+                    >
+                      Order email
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          <OrderEmailTab
+            business={business}
+            items={items}
+            rounds={rounds}
+            composerOpen={checksComposerOpen}
+            onComposerOpenChange={setChecksComposerOpen}
+            supplierEmailTarget={checksSupplierTarget}
+            onSupplierEmailClose={() => setChecksSupplierTarget(null)}
+          />
+          {/* No-email prompt, Checks edition: the address lives
+              on the profile in Suppliers & Orders, so this
+              prompt points there instead of opening an edit
+              form that lives on another tab. */}
+          {checksNoEmailSupplier && (
+            <TopPopupShell
+              zIndex={60}
+              onBackdropClick={() => setChecksNoEmailSupplier(null)}
+            >
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-label={`No email address for ${checksNoEmailSupplier.name}`}
+                className="w-full max-w-md rounded-2xl border p-4"
+                style={{
+                  borderColor: "var(--border)",
+                  backgroundColor: "var(--surface)",
+                }}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <h3 className="text-base font-bold">
+                  No email address yet
+                </h3>
+                <p className="mt-1 text-sm text-[var(--dim)]">
+                  {checksNoEmailSupplier.name} doesn&rsquo;t have an
+                  email address on their profile yet, so there&rsquo;s
+                  nowhere to send their order email. Add one to their
+                  profile in the Suppliers &amp; Orders tab and this
+                  button will open a ready-to-send order email
+                  addressed to them, listing only their items that
+                  need ordering.
+                </p>
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    className="rounded-full px-4 py-2 text-sm font-bold"
+                    style={{
+                      backgroundColor: "var(--accent)",
+                      color: "var(--accent-text)",
+                    }}
+                    onClick={() => setChecksNoEmailSupplier(null)}
+                  >
+                    Got it
+                  </button>
+                </div>
+              </div>
+            </TopPopupShell>
+          )}
+        </section>
+      )}
+
       {rounds.length > 0 && (
         <section aria-label="Recent inventory checks" className="mt-2">
           <button
@@ -10540,6 +11285,18 @@ function RoundsTab({
           </div>
           )}
         </section>
+      )}
+
+      {/* Production & batch log (Derek, 2026-12-08): moved here
+          from the Inventory tab — make-in-house needs profiles
+          only (Ice Cream Shop, Bakery). The panel itself is
+          collapsible and starts collapsed when the app opens. */}
+      {business.needs.productionLog && (
+        <ProductionLogPanel
+          business={business}
+          items={items}
+          productionLog={productionLog}
+        />
       )}
     </div>
   );
@@ -12003,13 +12760,34 @@ function BitItemExpiryRow({
 }
 
 const WASTE_REASONS = ["Spoilage", "Expired", "Breakage", "Other"] as const;
-type WasteReason = (typeof WASTE_REASONS)[number];
+// Ice-cream waste reasons (Derek, 2026-12-09): the reasons a
+// make-in-house ice cream shop actually throws tubs away for,
+// offered by the waste log on Ice Cream Shop businesses instead
+// of the generic list — overproduction first, since it's the
+// biggest controllable waste cost in the shop — with Spoilage,
+// Expired and Other kept from the generic list.
+const ICE_CREAM_WASTE_REASONS = [
+  "Overproduction",
+  "Past its best",
+  "Melted",
+  "Dropped/damaged",
+  "Freezer failure",
+  "Spoilage",
+  "Expired",
+  "Other",
+] as const;
+type WasteReason =
+  | (typeof WASTE_REASONS)[number]
+  | (typeof ICE_CREAM_WASTE_REASONS)[number];
 
 /**
- * The waste log (Alpha 0.75, Restaurant needs profile only):
+ * The waste log (Alpha 0.75, needs profiles with a waste log —
+ * Restaurant, Independent Restaurant and Ice Cream Shop):
  * record an item, a quantity and a reason — logging deducts the
  * quantity from the item's on-hand count — and the business's
- * waste history below it.
+ * waste history below it. Ice Cream Shop businesses pick from
+ * the ice-cream reason list (ICE_CREAM_WASTE_REASONS) instead of
+ * the generic one.
  */
 function WasteLogPanel({
   business,
@@ -12024,6 +12802,16 @@ function WasteLogPanel({
   const [itemId, setItemId] = useState<number | null>(null);
   const [qty, setQty] = useState("");
   const [reason, setReason] = useState<WasteReason>("Spoilage");
+  // Ice Cream Shop businesses pick from the ice-cream reason list;
+  // every other waste-log business keeps the generic one.
+  const reasons: readonly WasteReason[] =
+    business.type === "Ice Cream Shop" ? ICE_CREAM_WASTE_REASONS : WASTE_REASONS;
+  // If the picked reason isn't on this business's list (e.g. the
+  // panel was showing another business's list), fall back to the
+  // list's first reason so the select and the save always agree.
+  const effectiveReason: WasteReason = reasons.includes(reason)
+    ? reason
+    : (reasons[0] ?? "Other");
   const [msg, setMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const selectedId = itemId ?? items[0]?.id ?? null;
@@ -12035,7 +12823,7 @@ function WasteLogPanel({
         businessId: business.id,
         itemId: selectedId ?? 0,
         quantity: Math.max(1, Math.floor(Number(qty) || 0)),
-        reason,
+        reason: effectiveReason,
       }),
     onSuccess: (res) => {
       if (res.ok) {
@@ -12076,7 +12864,7 @@ function WasteLogPanel({
         Waste log
         <BitInfoTextButton
           ariaLabel="About the waste log"
-          text="Log spoiled, expired or broken stock — the quantity comes off the item's on-hand count and the entry is kept in the history below."
+          text="Log wasted stock and pick the reason it was thrown out — the quantity comes off the item's on-hand count and the entry is kept in the history below."
         />
       </h3>
       <div className="mt-2 grid grid-cols-2 gap-2">
@@ -12113,12 +12901,12 @@ function WasteLogPanel({
           Reason
           <select
             aria-label="Waste reason"
-            value={reason}
+            value={effectiveReason}
             onChange={(e) => setReason(e.target.value as WasteReason)}
             className={fieldCls}
             style={fieldStyle}
           >
-            {WASTE_REASONS.map((r) => (
+            {reasons.map((r) => (
               <option key={r} value={r}>
                 {r}
               </option>
@@ -12178,6 +12966,305 @@ function WasteLogPanel({
             ))}
           </div>
         </div>
+      )}
+    </section>
+  );
+}
+
+/**
+ * The production & batch log (Derek, 2026-12-08; make-in-house
+ * needs profiles — Ice Cream Shop, Bakery): record a batch per
+ * item — the date it was made, its size, the ingredients used and
+ * what it yielded — and logging ADDS the yield to the item's
+ * on-hand count. The batch history below is the record the
+ * production charts in Analytics read from. Moved from the
+ * Inventory tab to the Inventory Checks tab (Derek, 2026-12-08)
+ * as a collapsible section that starts collapsed when the app
+ * opens.
+ */
+function ProductionLogPanel({
+  business,
+  items,
+  productionLog,
+}: {
+  business: BitBusiness;
+  items: BitItem[];
+  productionLog: BitProductionEntry[];
+}) {
+  const queryClient = useQueryClient();
+  const [itemId, setItemId] = useState<number | null>(null);
+  const [madeOn, setMadeOn] = useState(() => todayKeyInZone());
+  const [yieldQty, setYieldQty] = useState("");
+  const [batchCost, setBatchCost] = useState("");
+  const [batchSize, setBatchSize] = useState("");
+  const [ingredients, setIngredients] = useState("");
+  const [notes, setNotes] = useState("");
+  const [msg, setMsg] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  // Collapsible, collapsed when the app opens (Derek,
+  // 2026-12-08): the panel starts closed every time it mounts.
+  const [open, setOpen] = useState(false);
+  const selectedId = itemId ?? items[0]?.id ?? null;
+  const selectedItem = items.find((i) => i.id === selectedId) ?? null;
+  const fractional = business.needs.fractionalCounting;
+
+  const logBatch = useMutation({
+    mutationFn: async () =>
+      await api.logBitProduction({
+        businessId: business.id,
+        itemId: selectedId ?? 0,
+        madeOn,
+        yieldQty: Number(yieldQty) || 0,
+        batchCost: batchCost.trim() ? Number(batchCost) : null,
+        batchSize: batchSize.trim() ? batchSize.trim() : null,
+        ingredients: ingredients.trim() ? ingredients.trim() : null,
+        notes: notes.trim() ? notes.trim() : null,
+      }),
+    onSuccess: (res) => {
+      if (res.ok) {
+        setError(null);
+        setMsg(
+          `Logged — ${selectedItem?.name ?? "item"} is up to ${fmtCount(res.onHand ?? 0)} on hand.`,
+        );
+        setYieldQty("");
+        setBatchCost("");
+        setBatchSize("");
+        setIngredients("");
+        setNotes("");
+        void queryClient.invalidateQueries({ queryKey: ["bit"] });
+      } else {
+        setMsg(null);
+        setError(res.error ?? "That batch couldn't be logged.");
+      }
+    },
+    onError: () => {
+      setMsg(null);
+      setError("That batch couldn't be logged. Try again.");
+    },
+  });
+
+  // This week's production at a glance, from the entries on
+  // record (the log keeps the newest 50): batches logged in the
+  // last 7 days and the yield they added, undone entries aside.
+  const weekCutoff = (() => {
+    const [y = 1970, m = 1, d = 1] = todayKeyInZone()
+      .split("-")
+      .map(Number);
+    return new Date(y, m - 1, d - 6).getTime();
+  })();
+  const weekEntries = productionLog.filter((p) => {
+    if (p.undone) return false;
+    const [y = 1970, m = 1, d = 1] = p.madeOn.split("-").map(Number);
+    return new Date(y, m - 1, d).getTime() >= weekCutoff;
+  });
+  const weekYield = weekEntries.reduce((sum, p) => sum + p.yieldQty, 0);
+
+  const fieldCls =
+    "rounded-lg border px-2 py-1.5 text-sm font-normal text-[var(--text)]";
+  const fieldStyle = {
+    borderColor: "var(--border)",
+    backgroundColor: "var(--surface)",
+  } as const;
+
+  return (
+    <section
+      aria-label="Production and batch log"
+      className="rounded-3xl border p-4"
+      style={{
+        borderColor: "var(--border)",
+        backgroundColor: "var(--surface)",
+      }}
+    >
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-label="Production and batch log"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center gap-2 text-left"
+      >
+        <Chevron collapsed={!open} />
+        <span className="min-w-0 flex-1 text-base font-bold">
+          Production &amp; batch log
+        </span>
+        <span className="shrink-0 text-xs font-bold text-[var(--dim)]">
+          {open ? "Hide" : "Show"}
+        </span>
+      </button>
+      {open && (
+        <>
+          <p className="mt-1">
+            <BitInfoTextButton
+              ariaLabel="About the production and batch log"
+              text="Log every batch you make: pick what was made, the date, the batch size and the ingredients used — the yield is added to the item's on-hand count and the batch is kept in the history below. Add the batch cost when you know it: cost divided by yield is what the Cost per tub chart in Analytics draws."
+            />
+          </p>
+      {weekEntries.length > 0 && (
+        <p className="mt-1 text-sm text-[var(--dim)]">
+          {weekEntries.length} batch{weekEntries.length === 1 ? "" : "es"}{" "}
+          in the last 7 days · {fmtCount(weekYield)} made
+        </p>
+      )}
+      <div className="mt-2 grid grid-cols-2 gap-2">
+        <label className="col-span-2 flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
+          What was made
+          <select
+            aria-label="Batch item"
+            value={selectedId ?? ""}
+            onChange={(e) => setItemId(Number(e.target.value))}
+            className={fieldCls}
+            style={fieldStyle}
+          >
+            {items.map((i) => (
+              <option key={i.id} value={i.id}>
+                {i.name} ({fmtCount(i.onHand)} {i.unit} on hand)
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
+          Date made
+          <input
+            {...FIELDS.logBitProduction.madeOn}
+            type="date"
+            value={madeOn}
+            aria-label="Date batch was made"
+            onChange={(e) => setMadeOn(e.target.value)}
+            className={fieldCls}
+            style={fieldStyle}
+          />
+        </label>
+        <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
+          Yield{selectedItem ? ` (${selectedItem.unit})` : ""}
+          <input
+            {...FIELDS.logBitProduction.yieldQty}
+            type="number"
+            step={fractional ? 0.1 : 1}
+            value={yieldQty}
+            aria-label="Batch yield"
+            onChange={(e) => setYieldQty(e.target.value)}
+            className={fieldCls}
+            style={fieldStyle}
+          />
+        </label>
+        <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
+          Batch cost ($)
+          <input
+            {...FIELDS.logBitProduction.batchCost}
+            type="number"
+            step="0.01"
+            value={batchCost}
+            aria-label="Batch cost in dollars"
+            placeholder="Optional"
+            onChange={(e) => setBatchCost(e.target.value)}
+            className={fieldCls}
+            style={fieldStyle}
+          />
+        </label>
+        <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
+          Batch size
+          <input
+            {...FIELDS.logBitProduction.batchSize}
+            type="text"
+            value={batchSize}
+            aria-label="Batch size"
+            placeholder="e.g. 12 L batch"
+            onChange={(e) => setBatchSize(e.target.value)}
+            className={fieldCls}
+            style={fieldStyle}
+          />
+        </label>
+        <label className="col-span-2 flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
+          Ingredients used
+          <input
+            {...FIELDS.logBitProduction.ingredients}
+            type="text"
+            value={ingredients}
+            aria-label="Ingredients used"
+            placeholder="e.g. cream, sugar, cocoa, vanilla"
+            onChange={(e) => setIngredients(e.target.value)}
+            className={fieldCls}
+            style={fieldStyle}
+          />
+        </label>
+        <label className="col-span-2 flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
+          Notes
+          <input
+            {...FIELDS.logBitProduction.notes}
+            type="text"
+            value={notes}
+            aria-label="Batch notes"
+            placeholder="Optional"
+            onChange={(e) => setNotes(e.target.value)}
+            className={fieldCls}
+            style={fieldStyle}
+          />
+        </label>
+      </div>
+      {error && (
+        <p role="alert" className="mt-2 text-sm font-semibold text-[var(--red)]">
+          {error}
+        </p>
+      )}
+      {msg && <p className="mt-2 text-sm font-semibold">{msg}</p>}
+      <button
+        type="button"
+        className="mt-3 rounded-full px-4 py-2 text-sm font-bold"
+        style={{
+          backgroundColor: "var(--accent)",
+          color: "var(--accent-text)",
+          opacity: selectedId == null || !(Number(yieldQty) > 0) ? 0.5 : 1,
+        }}
+        disabled={
+          logBatch.isPending || selectedId == null || !(Number(yieldQty) > 0)
+        }
+        onClick={() => logBatch.mutate()}
+      >
+        {logBatch.isPending ? "Logging…" : "Log batch"}
+      </button>
+      {productionLog.length > 0 && (
+        <div className="mt-3">
+          <p className="text-sm font-bold">Batch history</p>
+          <div className="mt-1 flex flex-col">
+            {productionLog.map((p) => (
+              <div
+                key={p.id}
+                className={`border-b py-1.5 last:border-b-0 ${p.undone ? "opacity-55" : ""}`}
+                style={{ borderColor: "var(--border)" }}
+              >
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <span className="min-w-0 text-sm font-semibold">
+                    {p.itemName}{" "}
+                    <span className="font-normal text-[var(--dim)]">
+                      — {fmtCount(p.yieldQty)} {p.unit} made
+                      {p.batchSize ? ` · batch ${p.batchSize}` : ""}
+                      {p.batchCost != null
+                        ? ` · cost ${fmtMoney(p.batchCost)}`
+                        : ""}
+                      <ActorTag actor={p.actor} permanent={p.permanent} />
+                    </span>
+                    {p.undone && (
+                      <span className="ml-1 text-xs font-bold text-[var(--dim)]">
+                        Undone
+                      </span>
+                    )}
+                  </span>
+                  <span className="shrink-0 text-xs text-[var(--dim)]">
+                    {formatExpiryDate(p.madeOn)}
+                  </span>
+                </div>
+                {(p.ingredients || p.notes) && (
+                  <p className="mt-0.5 text-xs text-[var(--dim)]">
+                    {p.ingredients}
+                    {p.ingredients && p.notes ? " · " : ""}
+                    {p.notes}
+                  </p>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+        </>
       )}
     </section>
   );
@@ -15366,7 +16453,7 @@ function InventoryTab({
         </section>
       )}
 
-      {/* Waste log (Alpha 0.75): Restaurant needs profile only. */}
+      {/* Waste log (Alpha 0.75): needs profiles with a waste log. */}
       {business.needs.wasteLog && (
         <WasteLogPanel
           business={business}
@@ -18591,10 +19678,34 @@ function OrderEmailTab({
   business,
   items,
   rounds,
+  composerOpen,
+  onComposerOpenChange,
+  supplierEmailTarget,
+  onSupplierEmailClose,
 }: {
   business: BitBusiness;
   items: BitItem[];
   rounds: BitState["rounds"];
+  /** The orders email composer is a pop-up window (Derek,
+      2026-12-08), opened by the Orders email button in the
+      Suppliers section of the Inventory Checks tab — the open
+      state lives with that button (RoundsTab owns both
+      buttons since the order email moved to Checks, Derek,
+      2026-12-10). The typed fields stay in this component's
+      state, so closing and reopening the pop-up keeps what
+      was typed. */
+  composerOpen: boolean;
+  onComposerOpenChange: (open: boolean) => void;
+  /** The supplier whose own Order email button (on their
+      card in the Checks Suppliers section) was tapped, or
+      null. That button opens a second composer pop-up
+      pre-populated for THIS supplier only — addressed to the
+      profile's email, greeted by the profile's contact name,
+      listing only their need-ordering items at the quantities
+      set in the groups below (Derek, 2026-12-10). The open
+      state lives in RoundsTab, which owns both buttons. */
+  supplierEmailTarget?: BitSupplierProfile | null;
+  onSupplierEmailClose?: () => void;
 }) {
   // ONE par definition app-wide (Beta 0.02, audit #3): an item
   // needs ordering when it is at or below par AND a par is set
@@ -18611,11 +19722,45 @@ function OrderEmailTab({
   // email app" when the To field is empty or any item being
   // ordered has no supplier recorded.
   const [emailPopupOpen, setEmailPopupOpen] = useState(false);
+  // Per-supplier composer fields (Derek, 2026-12-10): the same
+  // To / Subject / Message editing as the all-suppliers
+  // composer, held separately and re-seeded from the tapped
+  // supplier's profile whenever a different supplier's button
+  // is tapped.
+  const [supplierTo, setSupplierTo] = useState("");
+  const [supplierSubjectEdit, setSupplierSubjectEdit] = useState<string | null>(null);
+  const [supplierBodyOverride, setSupplierBodyOverride] = useState<string | null>(null);
+  const [supplierCopied, setSupplierCopied] = useState(false);
+  const [supplierSendWarn, setSupplierSendWarn] = useState(false);
+  useEffect(() => {
+    if (supplierEmailTarget) {
+      setSupplierTo(supplierEmailTarget.email ?? "");
+      setSupplierSubjectEdit(null);
+      setSupplierBodyOverride(null);
+      setSupplierCopied(false);
+      setSupplierSendWarn(false);
+    }
+    // Re-seed only when a different supplier is targeted.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [supplierEmailTarget?.id]);
   // Supplier groups collapse exactly like the category groups on
   // the Inventory tab: a set of the expanded group names, empty
-  // (all collapsed) by default. View-only — the email body below
-  // is computed from every group regardless of collapse state.
+  // (all collapsed) by default. View-only — the email body is
+  // computed from every group regardless of collapse state.
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  // Supplier profiles for this business — the same query the
+  // Suppliers tab runs (shared cache key), read here only for
+  // the contact names the email greeting uses (Derek,
+  // 2026-12-08).
+  const suppliersQuery = useQuery({
+    queryKey: ["bit-suppliers", business.id],
+    queryFn: async () =>
+      await api.getBitSuppliers({ businessId: business.id }),
+  });
+  const suppliers = suppliersQuery.data?.suppliers ?? [];
+  // The composer itself is a pop-up now (Derek, 2026-12-08):
+  // its open state arrives via props from the Orders email
+  // button in the Inventory Checks Suppliers section.
 
   function toggleGroup(supplier: string) {
     setExpanded((prev) => {
@@ -18629,6 +19774,19 @@ function OrderEmailTab({
   const today = fmtDateDMY(new Date());
   const defaultSubject = `Inventory order — ${business.name} — ${today}`;
   const subject = subjectEdit ?? defaultSubject;
+
+  // One email-body line for an item at its current order
+  // quantity (the stepper value, or the suggested quantity when
+  // untouched) — shared by the all-suppliers body below and the
+  // per-supplier body, so both always agree on quantities and
+  // wording. A line whose order quantity is 0 returns null
+  // (Beta 0.02, audit #3): an item sitting exactly at par needs
+  // nothing ordered.
+  const lineFor = (it: BitItem): string | null => {
+    const qty = qtyEdits[it.id] ?? suggestedOrderQty(it);
+    if (qty <= 0) return null;
+    return `  • ${it.name} — order ${qty} ${it.unit} (on hand: ${it.onHand}, par: ${it.par}${it.sku ? `, SKU ${it.sku}` : ""})`;
+  };
 
   const groups = useMemo(() => {
     const map = new Map<string, BitItem[]>();
@@ -18645,27 +19803,62 @@ function OrderEmailTab({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [items]);
 
+  // Whether the all-suppliers email actually lists any items:
+  // at least one below-par item whose order quantity is above
+  // 0. When it lists none — nothing below par at all, or every
+  // quantity stepped down to 0 — the email still sends (Derek,
+  // 2026-12-10: "send an email even if theres nothing below
+  // par"): the auto-written body says so instead of presenting
+  // an empty order list, and the composer stays fully usable.
+  const anyOrderLines = groups.some((g) =>
+    g.items.some((it) => lineFor(it) != null),
+  );
+
   // Freezer alerts only exist for food & beverage businesses.
   const latestAlerts = isFoodAndBeverageType(business.type)
     ? (rounds[0]?.freezerReadings ?? []).filter((f) => f.alert)
     : [];
 
   const computedBody = useMemo(() => {
-    const lines: string[] = [
-      "Hi team,",
-      "",
-      `Here's the inventory order list for ${business.name} (${today}) — everything at or below par after the latest count:`,
-      "",
-    ];
-    // A line whose order quantity is 0 is omitted from the email
-    // body (Beta 0.02, audit #3) — an item sitting exactly at par
-    // needs nothing ordered. A group left with no lines is
-    // omitted entirely, heading included.
-    const lineFor = (it: BitItem): string | null => {
-      const qty = qtyEdits[it.id] ?? suggestedOrderQty(it);
-      if (qty <= 0) return null;
-      return `  • ${it.name} — order ${qty} ${it.unit} (on hand: ${it.onHand}, par: ${it.par}${it.sku ? `, SKU ${it.sku}` : ""})`;
-    };
+    // Greeting (Derek, 2026-12-08): this email goes to
+    // suppliers, so it opens "Hello," — never "Hi team,". When
+    // everything actually being ordered (quantity above 0)
+    // belongs to ONE supplier whose profile carries a contact
+    // name, the greeting names that person: "Hello <name>,".
+    // No contact name on file — or more than one supplier in
+    // the order — and it stays just "Hello,".
+    const orderedSupplierNames = new Set<string>();
+    for (const g of groups) {
+      if (g.supplier === NO_SUPPLIER_LABEL) continue;
+      if (
+        g.items.some(
+          (it) => (qtyEdits[it.id] ?? suggestedOrderQty(it)) > 0,
+        )
+      ) {
+        orderedSupplierNames.add(g.supplier);
+      }
+    }
+    let greeting = "Hello,";
+    if (orderedSupplierNames.size === 1) {
+      const [onlySupplier] = orderedSupplierNames;
+      const profile = suppliers.find(
+        (s) => s.name.trim().toLowerCase() === onlySupplier?.trim().toLowerCase(),
+      );
+      const contactName = profile?.contactName?.trim();
+      if (contactName) greeting = `Hello ${contactName},`;
+    }
+    // The opening line: with items to list it introduces the
+    // order list as before; with none it says plainly why the
+    // email carries no list — the email still sends either way
+    // (Derek, 2026-12-10).
+    const intro = anyOrderLines
+      ? `Here's the inventory order list for ${business.name} (${today}) — everything at or below par after the latest count:`
+      : needItems.length > 0
+        ? `Update from ${business.name} (${today}): every item on the order list has its order quantity set to 0 right now, so no items are listed with this email.`
+        : `Update from ${business.name} (${today}): nothing is at or below par right now, so there's no order list to include with this email.`;
+    const lines: string[] = [greeting, "", intro, ""];
+    // A group left with no lines is omitted entirely, heading
+    // included.
     for (const g of groups) {
       if (g.supplier === NO_SUPPLIER_LABEL) {
         // "No supplier recorded" is an in-app grouping ONLY
@@ -18704,10 +19897,88 @@ function OrderEmailTab({
     lines.push("Thanks,", `${business.name} · sent from BIT — Business Inventory Tracker`);
     return lines.join("\n");
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [groups, qtyEdits, business.name]);
+  }, [groups, qtyEdits, business.name, suppliers]);
 
   const body = bodyOverride ?? computedBody;
-  const mailto = `mailto:${encodeURIComponent(to.trim())}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+  // The recipient goes into the mailto LITERALLY — never
+  // encodeURIComponent'd (Derek, 2026-12-10: "there is an
+  // email in the email field… the button doesn't open
+  // anything"). Encoding turns the address's @ into %40,
+  // which is not a valid mailto address, and the phone's
+  // mail handoff silently does nothing with it — the tap
+  // opens nothing at all. The 226 requisition href, the one
+  // that works on Derek's phone, keeps its address literal
+  // for the same reason; only the subject and body are
+  // encoded. Every supplier composer in this file follows
+  // that pattern.
+  const mailto = `mailto:${to.trim()}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+
+  // ---- Per-supplier composer (Derek, 2026-12-10) ----
+  // The same live computation as the all-suppliers body above,
+  // narrowed to the targeted supplier's group: the greeting
+  // names the profile's contact ("Hello <name>," — the same
+  // rule the all-suppliers body uses when one supplier is being
+  // ordered from), and the lines are that group's lines at the
+  // quantities set in the steppers below, via the shared
+  // lineFor. No supplier heading (the email is only to them)
+  // and no freezer-alert block (that is the business's own
+  // note, not part of a supplier's items).
+  const supplierTarget = supplierEmailTarget ?? null;
+  const supplierGroup = supplierTarget
+    ? groups.find(
+        (g) =>
+          g.supplier.trim().toLowerCase() ===
+          supplierTarget.name.trim().toLowerCase(),
+      )
+    : undefined;
+  const supplierLines = supplierGroup
+    ? supplierGroup.items
+        .map(lineFor)
+        .filter((l): l is string => l != null)
+    : [];
+  const supplierSubject = supplierSubjectEdit ?? defaultSubject;
+  // The per-supplier opening line mirrors the all-suppliers
+  // one: with items it introduces their order list; with none
+  // (nothing of theirs below par, or every quantity at 0) it
+  // says so — the email still sends either way (Derek,
+  // 2026-12-10).
+  const supplierIntro = !supplierTarget
+    ? ""
+    : supplierLines.length > 0
+      ? `Here's the inventory order list for ${business.name} (${today}) — everything at or below par after the latest count:`
+      : supplierGroup
+        ? `Update from ${business.name} (${today}): the order quantities for your items are all set to 0 in our order list right now, so no items are listed with this email.`
+        : `Update from ${business.name} (${today}): nothing you supply is at or below par right now, so there's no order list to include with this email.`;
+  const supplierComputedBody = supplierTarget
+    ? [
+        supplierTarget.contactName?.trim()
+          ? `Hello ${supplierTarget.contactName.trim()},`
+          : "Hello,",
+        "",
+        supplierIntro,
+        "",
+        ...supplierLines,
+        ...(supplierLines.length > 0 ? [""] : []),
+        "Thanks,",
+        `${business.name} · sent from BIT — Business Inventory Tracker`,
+      ].join("\n")
+    : "";
+  const supplierBody = supplierBodyOverride ?? supplierComputedBody;
+  const supplierMailto = supplierTarget
+    ? `mailto:${supplierTo.trim()}?subject=${encodeURIComponent(supplierSubject)}&body=${encodeURIComponent(supplierBody)}`
+    : "";
+
+  async function copySupplierBody() {
+    try {
+      await navigator.clipboard.writeText(
+        `To: ${supplierTo}\nSubject: ${supplierSubject}\n\n${supplierBody}`,
+      );
+      setSupplierCopied(true);
+      window.setTimeout(() => setSupplierCopied(false), 2500);
+    } catch {
+      setSupplierCopied(false);
+    }
+  }
 
   // What the pre-send popup checks (audit #8): an empty recipient
   // and the items actually being ordered (quantity above 0) that
@@ -18720,11 +19991,14 @@ function OrderEmailTab({
   );
   const emailIncomplete = missingTo || supplierlessOrdered.length > 0;
 
-  /** The popup's "Send anyway": go ahead and open the email app
-      with the mailto exactly as composed. */
-  function sendEmailAnyway() {
+  /** Bookkeeping for the popup's "Send anyway" tap — the
+      send itself goes through the share sheet, the 226
+      connection (see ShareSheetEmailButton); this handler
+      only dismisses the popup once the email has left,
+      whether by the sheet or by the mailto fallback anchor
+      where no sheet exists. */
+  function noteSendAnyway() {
     setEmailPopupOpen(false);
-    window.location.href = mailto;
   }
 
   async function copyBody() {
@@ -18741,12 +20015,291 @@ function OrderEmailTab({
 
   return (
     <div className="flex flex-col gap-2 pt-2">
-      <p>
-        <BitInfoTextButton
-          ariaLabel="About the order list"
-          text="Everything at or below par, grouped by supplier. Suggested quantities bring each item back up to par, rounded up to whole packs — adjust any of them before sending."
-        />
-      </p>
+      {/* ---- Orders email (a pop-up window) ----
+          Derek, 2026-12-08: the composer is a pop-up window in
+          the shared shell, not a dropdown on the page — the
+          Orders email button in the Inventory Checks Suppliers
+          section header opens it. The message still recomputes
+          live from the quantities set in the groups below,
+          whether or not the pop-up is open. The shell is
+          position:fixed, so rendering it here in the flow is
+          fine. */}
+      {composerOpen && (
+        <TopPopupShell
+          onBackdropClick={() => onComposerOpenChange(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Orders email"
+            className="w-full max-w-md rounded-2xl border p-4"
+            style={{
+              borderColor: "var(--border)",
+              backgroundColor: "var(--surface)",
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-3 flex items-start justify-between gap-2">
+              <h3 className="text-base font-bold">Orders email</h3>
+              <button
+                type="button"
+                aria-label="Close orders email"
+                onClick={() => onComposerOpenChange(false)}
+                className="-mr-2 -mt-2 flex h-12 w-12 shrink-0 items-center justify-center rounded-full text-xl leading-none"
+                style={{ color: "var(--dim)" }}
+              >
+                ✕
+              </button>
+            </div>
+            {!anyOrderLines && (
+              <p className="mb-3 text-sm text-[var(--dim)]">
+                {needItems.length > 0
+                  ? "Every item on the order list has its quantity set to 0 right now — you can still send an email. Edit the message below to say whatever you need."
+                  : "Nothing is at or below par right now — you can still send an email. The message below starts by saying there's no order list, and you can edit it to say whatever you need."}
+              </p>
+            )}
+            <div className="flex flex-col gap-2">
+              <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
+                To
+                <input
+                  type="email"
+                  value={to}
+                  aria-label="Order email recipient"
+                  onChange={(e) => setTo(e.target.value)}
+                  placeholder="supervisor@example.com"
+                  className="rounded-lg border px-2 py-1.5 text-sm font-normal text-[var(--text)]"
+                  style={{
+                    borderColor: "var(--border)",
+                    backgroundColor: "var(--surface)",
+                  }}
+                  autoComplete="off"
+                />
+              </label>
+              <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
+                Subject
+                <input
+                  value={subject}
+                  aria-label="Order email subject"
+                  onChange={(e) => setSubjectEdit(e.target.value)}
+                  className="rounded-lg border px-2 py-1.5 text-sm font-normal text-[var(--text)]"
+                  style={{
+                    borderColor: "var(--border)",
+                    backgroundColor: "var(--surface)",
+                  }}
+                  autoComplete="off"
+                />
+              </label>
+              <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
+                Message
+                <textarea
+                  value={body}
+                  aria-label="Order email message"
+                  onChange={(e) => setBodyOverride(e.target.value)}
+                  rows={12}
+                  className="rounded-lg border px-2 py-1.5 text-sm font-normal text-[var(--text)]"
+                  style={{
+                    borderColor: "var(--border)",
+                    backgroundColor: "var(--surface)",
+                  }}
+                />
+              </label>
+              {bodyOverride != null && (
+                <button
+                  type="button"
+                  className="self-start text-xs font-bold"
+                  style={{ color: "var(--accent)" }}
+                  onClick={() => setBodyOverride(null)}
+                >
+                  Reset message to the auto-written version
+                </button>
+              )}
+            </div>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              {/* The send goes through the phone's share
+                  sheet — the 226 connection (see
+                  ShareSheetEmailButton): the sheet's Mail
+                  button opens the mail composer with this
+                  email in it. Pre-send completeness (audit
+                  #8): anything unfilled, the tap opens the
+                  popup listing it instead. */}
+              <ShareSheetEmailButton
+                to={to}
+                subject={subject}
+                body={body}
+                mailto={mailto}
+                label="Open in email app"
+                blocked={emailIncomplete}
+                onBlocked={() => setEmailPopupOpen(true)}
+              />
+              <button
+                type="button"
+                className="rounded-full px-4 py-2 text-sm font-bold"
+                style={{
+                  backgroundColor: "var(--surface-alt)",
+                  color: "var(--text)",
+                }}
+                onClick={() => void copyBody()}
+              >
+                Copy email text
+              </button>
+              {copied && (
+                <span className="text-sm font-bold text-[var(--ok-text)]">
+                  Copied ✓
+                </span>
+              )}
+            </div>
+          </div>
+        </TopPopupShell>
+      )}
+
+      {/* ---- Per-supplier order email (a pop-up window) ----
+          Opened by the Order email button on a supplier's
+          card in the Checks Suppliers section (Derek,
+          2026-12-10). Same shell
+          and fields as the Orders email pop-up, pre-populated
+          for that supplier only. A supplier with nothing at or
+          below par still gets the full composer (Derek,
+          2026-12-10: send an email even if there's nothing
+          below par) — a note above the fields says the order
+          list is empty, and the auto-written message says the
+          same and stays editable. */}
+      {supplierTarget && (
+        <TopPopupShell
+          onBackdropClick={() => onSupplierEmailClose?.()}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Order email to ${supplierTarget.name}`}
+            className="w-full max-w-md rounded-2xl border p-4"
+            style={{
+              borderColor: "var(--border)",
+              backgroundColor: "var(--surface)",
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-3 flex items-start justify-between gap-2">
+              <h3 className="text-base font-bold">
+                Order email — {supplierTarget.name}
+              </h3>
+              <button
+                type="button"
+                aria-label="Close supplier order email"
+                onClick={() => onSupplierEmailClose?.()}
+                className="-mr-2 -mt-2 flex h-12 w-12 shrink-0 items-center justify-center rounded-full text-xl leading-none"
+                style={{ color: "var(--dim)" }}
+              >
+                ✕
+              </button>
+            </div>
+            {supplierLines.length === 0 && (
+              <p className="mb-3 text-sm text-[var(--dim)]">
+                {supplierGroup
+                  ? `Every item from ${supplierTarget.name} on the order list has its quantity set to 0 right now — you can still send them an email. Edit the message below to say whatever you need.`
+                  : `Nothing from ${supplierTarget.name} is at or below par right now — you can still send them an email. The message below starts by saying there's no order list, and you can edit it to say whatever you need.`}
+              </p>
+            )}
+            <>
+                <div className="flex flex-col gap-2">
+                  <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
+                    To
+                    <input
+                      type="email"
+                      value={supplierTo}
+                      aria-label={`Order email recipient for ${supplierTarget.name}`}
+                      onChange={(e) => {
+                        setSupplierTo(e.target.value);
+                        setSupplierSendWarn(false);
+                      }}
+                      className="rounded-lg border px-2 py-1.5 text-sm font-normal text-[var(--text)]"
+                      style={{
+                        borderColor: "var(--border)",
+                        backgroundColor: "var(--surface)",
+                      }}
+                      autoComplete="off"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
+                    Subject
+                    <input
+                      value={supplierSubject}
+                      aria-label={`Order email subject for ${supplierTarget.name}`}
+                      onChange={(e) => setSupplierSubjectEdit(e.target.value)}
+                      className="rounded-lg border px-2 py-1.5 text-sm font-normal text-[var(--text)]"
+                      style={{
+                        borderColor: "var(--border)",
+                        backgroundColor: "var(--surface)",
+                      }}
+                      autoComplete="off"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
+                    Message
+                    <textarea
+                      value={supplierBody}
+                      aria-label={`Order email message for ${supplierTarget.name}`}
+                      onChange={(e) => setSupplierBodyOverride(e.target.value)}
+                      rows={12}
+                      className="rounded-lg border px-2 py-1.5 text-sm font-normal text-[var(--text)]"
+                      style={{
+                        borderColor: "var(--border)",
+                        backgroundColor: "var(--surface)",
+                      }}
+                    />
+                  </label>
+                  {supplierBodyOverride != null && (
+                    <button
+                      type="button"
+                      className="self-start text-xs font-bold"
+                      style={{ color: "var(--accent)" }}
+                      onClick={() => setSupplierBodyOverride(null)}
+                    >
+                      Reset message to the auto-written version
+                    </button>
+                  )}
+                </div>
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  {/* The share-sheet send — the 226
+                      connection (see ShareSheetEmailButton);
+                      an empty recipient warns instead of
+                      sending, as the mailto version did. */}
+                  <ShareSheetEmailButton
+                    to={supplierTo}
+                    subject={supplierSubject}
+                    body={supplierBody}
+                    mailto={supplierMailto}
+                    label="Open in email app"
+                    blocked={supplierTo.trim() === ""}
+                    onBlocked={() => setSupplierSendWarn(true)}
+                  />
+                  <button
+                    type="button"
+                    className="rounded-full px-4 py-2 text-sm font-bold"
+                    style={{
+                      backgroundColor: "var(--surface-alt)",
+                      color: "var(--text)",
+                    }}
+                    onClick={() => void copySupplierBody()}
+                  >
+                    Copy email text
+                  </button>
+                  {supplierCopied && (
+                    <span className="text-sm font-bold text-[var(--ok-text)]">
+                      Copied ✓
+                    </span>
+                  )}
+                </div>
+                {supplierSendWarn && (
+                  <p role="alert" className="mt-2 text-sm font-semibold text-[var(--red)]">
+                    The recipient (To) field is empty — add the email
+                    address to send to first.
+                  </p>
+                )}
+            </>
+          </div>
+        </TopPopupShell>
+      )}
+
       {groups.length === 0 ? (
         <p
           className="rounded-3xl px-3 py-3 text-sm font-semibold"
@@ -18755,7 +20308,9 @@ function OrderEmailTab({
             color: "var(--ok-text)",
           }}
         >
-          Nothing to order — every item is above par.
+          Nothing to order — every item is above par. You can still
+          send an email with the Orders email button above, or the
+          Order email button on any supplier&rsquo;s card.
         </p>
       ) : (
         groups.map((g) => {
@@ -18870,120 +20425,23 @@ function OrderEmailTab({
           {latestAlerts
             .map((f) => `${f.freezer} at ${f.tempC}°C`)
             .join(", ")}{" "}
-          — included in the email below.
+          — included in the orders email.
         </p>
       )}
-
-      <div
-        className="rounded-3xl border p-4"
-        style={{
-          borderColor: "var(--border)",
-          backgroundColor: "var(--surface)",
-        }}
-      >
-        <h3 className="text-base font-bold">Order email</h3>
-        <div className="mt-2 flex flex-col gap-2">
-          <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
-            To
-            <input
-              type="email"
-              value={to}
-              aria-label="Order email recipient"
-              onChange={(e) => setTo(e.target.value)}
-              placeholder="supervisor@example.com"
-              className="rounded-lg border px-2 py-1.5 text-sm font-normal text-[var(--text)]"
-              style={{
-                borderColor: "var(--border)",
-                backgroundColor: "var(--surface)",
-              }}
-              autoComplete="off"
-            />
-          </label>
-          <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
-            Subject
-            <input
-              value={subject}
-              aria-label="Order email subject"
-              onChange={(e) => setSubjectEdit(e.target.value)}
-              className="rounded-lg border px-2 py-1.5 text-sm font-normal text-[var(--text)]"
-              style={{
-                borderColor: "var(--border)",
-                backgroundColor: "var(--surface)",
-              }}
-              autoComplete="off"
-            />
-          </label>
-          <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
-            Message
-            <textarea
-              value={body}
-              aria-label="Order email message"
-              onChange={(e) => setBodyOverride(e.target.value)}
-              rows={12}
-              className="rounded-lg border px-2 py-1.5 text-sm font-normal text-[var(--text)]"
-              style={{
-                borderColor: "var(--border)",
-                backgroundColor: "var(--surface)",
-              }}
-            />
-          </label>
-          {bodyOverride != null && (
-            <button
-              type="button"
-              className="self-start text-xs font-bold"
-              style={{ color: "var(--accent)" }}
-              onClick={() => setBodyOverride(null)}
-            >
-              Reset message to the auto-written version
-            </button>
-          )}
-        </div>
-        <div className="mt-3 flex flex-wrap items-center gap-2">
-          <a
-            href={mailto}
-            className="rounded-full px-4 py-2 text-sm font-bold"
-            style={{
-              backgroundColor: "var(--accent)",
-              color: "var(--accent-text)",
-            }}
-            onClick={(e) => {
-              // Pre-send completeness (audit #8): anything
-              // unfilled, the popup lists it before the email
-              // app opens.
-              if (emailIncomplete) {
-                e.preventDefault();
-                setEmailPopupOpen(true);
-              }
-            }}
-          >
-            Open in email app
-          </a>
-          <button
-            type="button"
-            className="rounded-full px-4 py-2 text-sm font-bold"
-            style={{
-              backgroundColor: "var(--surface-alt)",
-              color: "var(--text)",
-            }}
-            onClick={() => void copyBody()}
-          >
-            Copy email text
-          </button>
-          {copied && (
-            <span className="text-sm font-bold text-[var(--ok-text)]">
-              Copied ✓
-            </span>
-          )}
-        </div>
-      </div>
 
       {/* Pre-send completeness popup (audit #8): an empty To field
           and any items with no supplier recorded are listed
           before the email goes out; both can be waived with
-          "Send anyway". The popup holds no typed input, so its
-          backdrop closes it freely. */}
+          "Send anyway" — the same share-sheet send as the
+          composer's own button (the 226 connection; see
+          ShareSheetEmailButton), with the mailto anchor as
+          its fallback where no sheet exists. The popup holds
+          no typed input, so its backdrop closes it freely. */}
       {emailPopupOpen && (
-        <TopPopupShell onBackdropClick={() => setEmailPopupOpen(false)}>
+        <TopPopupShell
+          zIndex={60}
+          onBackdropClick={() => setEmailPopupOpen(false)}
+        >
           <div
             role="dialog"
             aria-modal="true"
@@ -19023,17 +20481,20 @@ function OrderEmailTab({
               >
                 Go back
               </button>
-              <button
-                type="button"
-                className="rounded-full px-4 py-2 text-sm font-bold"
-                style={{
-                  backgroundColor: "var(--accent)",
-                  color: "var(--accent-text)",
-                }}
-                onClick={sendEmailAnyway}
-              >
-                Send anyway
-              </button>
+              {/* The same share-sheet send as the composer's
+                  own button (see ShareSheetEmailButton) —
+                  the 226 connection; onOpened dismisses the
+                  popup as bookkeeping once the email has
+                  left. */}
+              <ShareSheetEmailButton
+                to={to}
+                subject={subject}
+                body={body}
+                mailto={mailto}
+                label="Send anyway"
+                ariaLabel="Send anyway — open in email app"
+                onOpened={noteSendAnyway}
+              />
             </div>
           </div>
         </TopPopupShell>
@@ -19043,19 +20504,44 @@ function OrderEmailTab({
 }
 
 // ---- Analytics screen (Alpha 0.77) ----------------------------------
-// Shown only for businesses with a stored analytics dataset
-// (business.hasAnalytics — today The Daily Scoop's BIT Sim 01
-// results), opened from the "Analytics" button beside Business
-// setup. A timeframe showcase: exactly one timeframe is selected
-// at a time, and every statistic, observation and suggestion is
-// computed live from the stored monthly rows for that timeframe's
-// months; nothing is hard-coded copy.
+// The sales & budget half of the Analytics tab (Derek,
+// 2026-12-07: Analytics is the charts page — sales and trends
+// charted, plus the budget breakdown; the production snapshot
+// that used to lead the tab is Dashboard content and lives
+// there now). Driven by the business's stored monthly dataset
+// (getBitAnalytics), or — in the hub's sample mode — by the
+// simulated Ed's 12-month dataset (EDS_SAMPLE_ANALYTICS); with
+// no dataset on file the section says so and
+// names the charts that will appear. A timeframe showcase:
+// exactly one timeframe is selected at a time, and every
+// statistic, chart, budget figure, observation and suggestion
+// is computed live from the stored monthly rows for that
+// timeframe's months (the menu chart is the dataset's annual
+// results and is labelled with its period); nothing is
+// hard-coded copy. Bare-charts pass (Derek, 2026-12-08):
+// every chart on the tab is a bare line chart, and panel
+// explanations live in ⓘ info buttons beside the headings
+// instead of printed on the tab. The observations and
+// suggestions write-ups lead the tab instead (Derek,
+// 2026-12-08): a prominent button at the top opens them as
+// a bullet-pointed pop-up.
 
 function AnalyticsPanel({
   title,
+  info,
+  headerAction,
   children,
 }: {
   title: string;
+  /** Explanatory prose for the panel, carried by the ⓘ
+      beside the title instead of printed on the tab
+      (Derek, 2026-12-08: bare charts on the tab, extensive
+      text in an info button). */
+  info?: string;
+  /** A control sitting in the title row, at its right end —
+      the per-chart By month / By week toggle (Derek,
+      2026-12-08). */
+  headerAction?: ReactNode;
   children: ReactNode;
 }) {
   return (
@@ -19065,9 +20551,112 @@ function AnalyticsPanel({
         backgroundColor: "var(--surface)",
       }}
     >
-      <h3 className="text-base font-bold">{title}</h3>
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-2">
+        <h3 className="flex min-w-0 items-center gap-1.5 text-base font-bold">
+          {title}
+          {info && (
+            <BitInfoTextButton ariaLabel={`About ${title}`} text={info} />
+          )}
+        </h3>
+        {headerAction && <div className="ml-auto">{headerAction}</div>}
+      </div>
       <div className="mt-2">{children}</div>
     </section>
+  );
+}
+
+/** Horizontal scroller for a chart in week view (Derek,
+    2026-12-08): the panel shows only about 3 months of
+    weeks at a time and the rest is reached by scrolling /
+    swiping sideways. `widthPct` is the inner chart's width
+    as a percentage of the visible panel — 100% means no
+    scrolling (month view, or a timeframe of 3 months or
+    fewer in week view); e.g. a 12-month timeframe in week
+    view is 400%, so exactly a quarter (3 months) is visible
+    at once. The outer box scrolls; the inner box carries
+    the fixed chart height Recharts needs. */
+function WeekChartScroller({
+  widthPct,
+  height,
+  label,
+  children,
+}: {
+  widthPct: number;
+  height: number;
+  /** Accessible name for the scroll region. */
+  label: string;
+  children: ReactNode;
+}) {
+  const scrollable = widthPct > 100;
+  return (
+    <div
+      role={scrollable ? "region" : undefined}
+      aria-label={scrollable ? label : undefined}
+      tabIndex={scrollable ? 0 : undefined}
+      style={{
+        width: "100%",
+        overflowX: scrollable ? "auto" : "visible",
+        overflowY: "hidden",
+        WebkitOverflowScrolling: "touch",
+      }}
+    >
+      <div style={{ width: `${widthPct}%`, minWidth: "100%", height }}>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+/** One chart's own By month / By week toggle (Derek,
+    2026-12-08): sits in the chart's title row so each time
+    chart switches on its own — Month and Week as compact
+    segments, the active one filled with the accent. */
+function ChartGranularityToggle({
+  chartLabel,
+  value,
+  onChange,
+}: {
+  /** The chart's name, for the toggle's accessible label. */
+  chartLabel: string;
+  value: BitGranularity;
+  onChange: (g: BitGranularity) => void;
+}) {
+  return (
+    <div
+      className="flex items-center gap-0.5 rounded-full p-0.5"
+      role="group"
+      aria-label={`View ${chartLabel} by month or by week`}
+      style={{ backgroundColor: "var(--surface-alt)" }}
+    >
+      {(
+        [
+          { id: "month", label: "Month" },
+          { id: "week", label: "Week" },
+        ] as { id: BitGranularity; label: string }[]
+      ).map((g) => {
+        const selected = value === g.id;
+        return (
+          <button
+            key={g.id}
+            type="button"
+            aria-pressed={selected}
+            aria-label={`View ${chartLabel} by ${g.id}`}
+            onClick={() => onChange(g.id)}
+            className="rounded-full px-3 py-1 text-xs font-bold"
+            style={
+              selected
+                ? {
+                    backgroundColor: "var(--accent)",
+                    color: "var(--on-accent)",
+                  }
+                : { color: "var(--dim)" }
+            }
+          >
+            {g.label}
+          </button>
+        );
+      })}
+    </div>
   );
 }
 
@@ -19091,12 +20680,281 @@ function monthRangeLabel(months: BitAnalyticsMonth[]): string {
     : `${first.label} – ${last.label}`;
 }
 
-function AnalyticsTab({ business }: { business: BitBusiness }) {
+// ---- Sales chart colours & the weekly view (Derek, 2026-12-08) --
+// Fixed series colours for the sales & budget charts. They are
+// deliberately NOT the theme accent: in the BIT skin the accent
+// IS the teal (#2ec4a6) that Net profit already used, so Revenue
+// (drawn in the accent) and Net profit rendered in the exact
+// same colour and the Sales & profit chart read as one line.
+// Every series now owns a colour, the same in every chart it
+// appears in: Revenue blue, Gross profit purple, Net profit
+// teal — red-orange in any period that ran at a loss — Cost of
+// goods orange, Waste pink, Operating & other yellow.
+const REVENUE_COLOR = "#7db1ff";
+const GROSS_PROFIT_COLOR = "#b18cff";
+const NET_PROFIT_COLOR = "#2ec4a6";
+const LOSS_COLOR = "#f2764f";
+const COGS_COLOR = "#ff9f68";
+const WASTE_COLOR = "#f0839d";
+const OPERATING_COLOR = "#eec95e";
+
+type BitGranularity = "month" | "week";
+
+/** The time charts that each carry their own Month / Week
+    toggle in their title row (Derek, 2026-12-08). */
+type BitChartKey = "salesProfit" | "revenueCosts" | "transactions" | "inventory";
+
+/** The calendar weeks (Monday-start) a month splits into, each
+    with its share of the month: the days that fall in that week
+    over the days in the month. The weekly chart view splits
+    every monthly flow figure (revenue, profit, costs,
+    transactions, units) by these shares, so the weeks of a
+    month always add back to that month's stored total — the
+    dataset on file is monthly, and the weekly view is that
+    same data at a finer grain, never new figures. */
+function monthWeekSplits(m: BitAnalyticsMonth): {
+  axis: string;
+  full: string;
+  share: number;
+}[] {
+  const [y = 1970, mo = 1] = m.monthKey.split("-").map(Number);
+  const daysInMonth = new Date(Date.UTC(y, mo, 0)).getUTCDate();
+  const firstDow = new Date(Date.UTC(y, mo - 1, 1)).getUTCDay();
+  const offset = (firstDow + 6) % 7;
+  const short = monthShortName(m.label);
+  const splits: { axis: string; full: string; share: number }[] = [];
+  for (let w = 0; ; w += 1) {
+    const rawStart = w * 7 - offset + 1;
+    const startDay = Math.max(1, rawStart);
+    if (startDay > daysInMonth) break;
+    const endDay = Math.min(rawStart + 6, daysInMonth);
+    splits.push({
+      axis: `${short} W${w + 1}`,
+      full: `${m.label} — week ${w + 1} (${short} ${startDay}–${endDay})`,
+      share: (endDay - startDay + 1) / daysInMonth,
+    });
+  }
+  return splits;
+}
+
+// ---- Ed's 12-month sample (Derek, 2026-12-08) -------------------
+// The simulated forward-test dataset behind the Analytics
+// tab's "View 12-month sample" toggle: the figures from the
+// Ed's Real Scoop 12-month test report (Dec 2025 – Nov 2026,
+// prepared for Mark) — NOT the business's live data, never
+// written to the server. Monthly sales rows reconcile to the
+// report's headlines exactly: revenue $352,873 across 29,447
+// transactions and 43,382 units; COGS $91,704 (batch ingredient
+// spend $72,296 + packaging/cones $19,408 — the flavour cost
+// table below sums to that $72,296); waste $4,211; monthly
+// labour hours derived from the report's revenue ÷ sales-per-
+// labour-hour (8,068 hours for the year), costed at $20/hr
+// plus $4,500/month fixed operating costs to reach net profit.
+// The report's gross margin (74.0%) is before waste; the
+// monthly dataset deducts waste from gross, so its gross reads
+// 72.8% after waste.
+const EDS_SAMPLE_ANALYTICS: BitAnalytics = {
+  available: true,
+  label: "Simulated sample — 12-month forward test",
+  periodLabel: "Dec 2025 – Nov 2026",
+  months: [
+    { monthKey: "2025-12", label: "Dec 2025", daysOpen: 27, transactions: 1916, unitsSold: 2823, revenue: 23757, cogs: 6174, wasteCost: 380, grossProfit: 17203, netProfit: -97, ordersPlaced: 5, stockoutEvents: 0, endingInventoryValue: 3400 },
+    { monthKey: "2026-01", label: "Jan 2026", daysOpen: 27, transactions: 1232, unitsSold: 1815, revenue: 14168, cogs: 3682, wasteCost: 420, grossProfit: 10066, netProfit: -2754, ordersPlaced: 4, stockoutEvents: 0, endingInventoryValue: 3100 },
+    { monthKey: "2026-02", label: "Feb 2026", daysOpen: 24, transactions: 1164, unitsSold: 1714, revenue: 13272, cogs: 3449, wasteCost: 410, grossProfit: 9413, netProfit: -3247, ordersPlaced: 4, stockoutEvents: 0, endingInventoryValue: 2950 },
+    { monthKey: "2026-03", label: "Mar 2026", daysOpen: 27, transactions: 1630, unitsSold: 2401, revenue: 18906, cogs: 4913, wasteCost: 360, grossProfit: 13633, netProfit: -2667, ordersPlaced: 5, stockoutEvents: 0, endingInventoryValue: 3200 },
+    { monthKey: "2026-04", label: "Apr 2026", daysOpen: 26, transactions: 2101, unitsSold: 3095, revenue: 24999, cogs: 6497, wasteCost: 300, grossProfit: 18202, netProfit: 2662, ordersPlaced: 5, stockoutEvents: 0, endingInventoryValue: 3350 },
+    { monthKey: "2026-05", label: "May 2026", daysOpen: 27, transactions: 2763, unitsSold: 4070, revenue: 32877, cogs: 8544, wasteCost: 320, grossProfit: 24013, netProfit: 6073, ordersPlaced: 6, stockoutEvents: 0, endingInventoryValue: 3600 },
+    { monthKey: "2026-06", label: "Jun 2026", daysOpen: 26, transactions: 3574, unitsSold: 5265, revenue: 42891, cogs: 11146, wasteCost: 340, grossProfit: 31405, netProfit: 7705, ordersPlaced: 6, stockoutEvents: 1, endingInventoryValue: 3900 },
+    { monthKey: "2026-07", label: "Jul 2026", daysOpen: 27, transactions: 4217, unitsSold: 6212, revenue: 51453, cogs: 13372, wasteCost: 380, grossProfit: 37701, netProfit: 15761, ordersPlaced: 6, stockoutEvents: 6, endingInventoryValue: 3400 },
+    { monthKey: "2026-08", label: "Aug 2026", daysOpen: 27, transactions: 4004, unitsSold: 5898, revenue: 48845, cogs: 12694, wasteCost: 360, grossProfit: 35791, netProfit: 10091, ordersPlaced: 6, stockoutEvents: 20, endingInventoryValue: 3300 },
+    { monthKey: "2026-09", label: "Sep 2026", daysOpen: 26, transactions: 3000, unitsSold: 4419, revenue: 36001, cogs: 9356, wasteCost: 320, grossProfit: 26325, netProfit: 7745, ordersPlaced: 5, stockoutEvents: 1, endingInventoryValue: 3550 },
+    { monthKey: "2026-10", label: "Oct 2026", daysOpen: 27, transactions: 2163, unitsSold: 3186, revenue: 25734, cogs: 6688, wasteCost: 300, grossProfit: 18746, netProfit: 2566, ordersPlaced: 5, stockoutEvents: 0, endingInventoryValue: 3300 },
+    { monthKey: "2026-11", label: "Nov 2026", daysOpen: 26, transactions: 1683, unitsSold: 2484, revenue: 19970, cogs: 5189, wasteCost: 321, grossProfit: 14460, netProfit: -2240, ordersPlaced: 5, stockoutEvents: 0, endingInventoryValue: 3450 },
+  ],
+  // The report's sales mix by product line (units split so the
+  // lines sum to the year's 43,382 units sold).
+  menu: [
+    { name: "Scoops", units: 31471, revenue: 211746 },
+    { name: "Pints", units: 4445, revenue: 48895 },
+    { name: "Cakes", units: 643, revenue: 24432 },
+    { name: "Chocolates", units: 1390, revenue: 20887 },
+    { name: "Drinks", units: 2742, revenue: 19195 },
+    { name: "Sandwiches", units: 1989, revenue: 17897 },
+    { name: "Pies", units: 702, revenue: 9821 },
+  ],
+  lostRevenue: 4250,
+  lostUnits: 599,
+  stockoutEvents: 28,
+  tubWaste: [
+    { name: "French Mint", tubs: 7.9 },
+    { name: "Burnt Marshmallow", tubs: 5.2 },
+    { name: "Cookies and Cream", tubs: 4.3 },
+    { name: "Sweet Cream", tubs: 4.0 },
+    { name: "Strawberry", tubs: 3.7 },
+  ],
+  itemCosts: {
+    "Burnt Marshmallow — 11 L tub": 73.5,
+    "Tahitian Vanilla Bean — 11 L tub": 86.36,
+    "Chocolate — 11 L tub": 77.97,
+    "Strawberry — 11 L tub": 68.23,
+    "Cookies and Cream — 11 L tub": 80.42,
+    "French Mint — 11 L tub": 78.24,
+    "Tanzanian Dark Chocolate Gelato — 11 L tub": 97.76,
+    "Pistachio Gelato — 11 L tub": 118.73,
+    "Mango Sorbet — 11 L tub": 50.88,
+    "Lemon Sorbet — 11 L tub": 45.79,
+  },
+};
+
+/** Sample year by month: tubs produced / scooped, seasonality
+    index (100 = average month; Jul 176 peak, Feb 46 trough) and
+    sales per labour hour — all straight from the report. */
+const EDS_SAMPLE_MONTHLY = [
+  { label: "Dec", produced: 70, scooped: 67, seasonality: 81, labour: 37.12, stockouts: 0 },
+  { label: "Jan", produced: 36, scooped: 30, seasonality: 48, labour: 34.06, stockouts: 0 },
+  { label: "Feb", produced: 34, scooped: 28, seasonality: 46, labour: 32.53, stockouts: 0 },
+  { label: "Mar", produced: 56, scooped: 51, seasonality: 64, labour: 32.04, stockouts: 0 },
+  { label: "Apr", produced: 56, scooped: 56, seasonality: 85, labour: 45.29, stockouts: 0 },
+  { label: "May", produced: 92, scooped: 83, seasonality: 112, labour: 48.92, stockouts: 0 },
+  { label: "Jun", produced: 128, scooped: 128, seasonality: 146, labour: 44.68, stockouts: 1 },
+  { label: "Jul", produced: 104, scooped: 114, seasonality: 176, labour: 59.01, stockouts: 6 },
+  { label: "Aug", produced: 130, scooped: 126, seasonality: 166, labour: 46.08, stockouts: 20 },
+  { label: "Sep", produced: 104, scooped: 82, seasonality: 122, labour: 51.14, stockouts: 1 },
+  { label: "Oct", produced: 52, scooped: 57, seasonality: 88, labour: 44.06, stockouts: 0 },
+  { label: "Nov", produced: 58, scooped: 52, seasonality: 68, labour: 32.74, stockouts: 0 },
+];
+
+/** Cost per 11 L tub by flavour (report table, cost order):
+    batch ingredient cost ÷ tubs yielded; shop average $78.78. */
+const EDS_SAMPLE_COSTS = [
+  { name: "Pistachio Gelato", cost: 118.73, produced: 60, scooped: 58 },
+  { name: "Tanzanian Dark Chocolate Gelato", cost: 97.76, produced: 64, scooped: 61 },
+  { name: "Bacio", cost: 93.29, produced: 24, scooped: 23 },
+  { name: "Baileys & Cream", cost: 91.58, produced: 4, scooped: 3 },
+  { name: "Tahitian Vanilla Bean", cost: 86.36, produced: 86, scooped: 84 },
+  { name: "S'mores", cost: 85.14, produced: 28, scooped: 25 },
+  { name: "Chocolate Candy Cane Gelato", cost: 82.22, produced: 4, scooped: 3 },
+  { name: "Hazelnut", cost: 80.82, produced: 22, scooped: 22 },
+  { name: "Cookies and Cream", cost: 80.42, produced: 100, scooped: 99 },
+  { name: "Gingerbread Gelato", cost: 79.92, produced: 2, scooped: 2 },
+  { name: "Toasted Almond", cost: 79.71, produced: 24, scooped: 22 },
+  { name: "Rum Raisin", cost: 79.61, produced: 8, scooped: 6 },
+  { name: "French Mint", cost: 78.24, produced: 64, scooped: 57 },
+  { name: "Chocolate", cost: 77.97, produced: 82, scooped: 80 },
+  { name: "Eggnog", cost: 75.4, produced: 4, scooped: 3 },
+  // (The report's flavour table lists Coffee Toffee at 9 scooped
+  // against 8 produced — an opening-stock scoop — which makes its
+  // per-flavour scooped total 875 against the monthly series'
+  // 874; shown as 8 here so the sample reconciles to 874.)
+  { name: "Coffee Toffee", cost: 74.44, produced: 8, scooped: 8 },
+  { name: "Burnt Marshmallow", cost: 73.5, produced: 114, scooped: 108 },
+  { name: "Strawberry", cost: 68.23, produced: 72, scooped: 69 },
+  { name: "Coconut", cost: 67.76, produced: 22, scooped: 22 },
+  { name: "Sweet Cream", cost: 65.49, produced: 20, scooped: 16 },
+  { name: "Mango Sorbet", cost: 50.88, produced: 60, scooped: 57 },
+  { name: "Lemon Sorbet", cost: 45.79, produced: 48, scooped: 46 },
+];
+
+/** Typical days of cover by flavour (report table). */
+const EDS_SAMPLE_COVER = [
+  { name: "Burnt Marshmallow", cover: 10.4 },
+  { name: "Cookies and Cream", cover: 10.5 },
+  { name: "Tahitian Vanilla Bean", cover: 12.1 },
+  { name: "Chocolate", cover: 13.6 },
+  { name: "Strawberry", cover: 14.5 },
+  { name: "French Mint", cover: 16.9 },
+  { name: "Pistachio Gelato", cover: 17.0 },
+  { name: "Tanzanian Dark Chocolate Gelato", cover: 18.1 },
+  { name: "Coconut", cover: 18.3 },
+  { name: "Toasted Almond", cover: 18.7 },
+  { name: "Mango Sorbet", cover: 19.0 },
+  { name: "S'mores", cover: 20.4 },
+  { name: "Hazelnut", cover: 21.2 },
+  { name: "Bacio", cover: 22.8 },
+  { name: "Lemon Sorbet", cover: 23.5 },
+  { name: "Sweet Cream", cover: 36.0 },
+  { name: "Coffee Toffee", cover: 51.4 },
+];
+
+/** Waste by flavour, top 8 (report): $4,211 across 121 entries. */
+const EDS_SAMPLE_WASTE_FLAVOURS = [
+  { name: "French Mint", dollars: 603, tubs: 7.9, entries: 18 },
+  { name: "Burnt Marshmallow", dollars: 381, tubs: 5.2, entries: 12 },
+  { name: "Cookies and Cream", dollars: 330, tubs: 4.3, entries: 11 },
+  { name: "Pistachio Gelato", dollars: 292, tubs: 2.5, entries: 6 },
+  { name: "Tahitian Vanilla Bean", dollars: 276, tubs: 3.2, entries: 8 },
+  { name: "Sweet Cream", dollars: 254, tubs: 4.0, entries: 8 },
+  { name: "Strawberry", dollars: 248, tubs: 3.7, entries: 8 },
+  { name: "S'mores", dollars: 226, tubs: 2.6, entries: 5 },
+];
+
+/** Waste by reason (report): overproduction leads. */
+const EDS_SAMPLE_WASTE_REASONS = [
+  { name: "Overproduction", dollars: 1740, tubs: 21.8, entries: 47 },
+  { name: "Past its best", dollars: 1193, tubs: 16.7, entries: 37 },
+  { name: "Freezer burn", dollars: 933, tubs: 12.4, entries: 26 },
+  { name: "Dropped tub", dollars: 345, tubs: 4.6, entries: 11 },
+];
+
+/** Sales mix by product line (report): share of revenue. */
+const EDS_SAMPLE_MIX = [
+  { name: "Scoops", share: 60.0, revenue: 211746 },
+  { name: "Pints", share: 13.9, revenue: 48895 },
+  { name: "Cakes", share: 6.9, revenue: 24432 },
+  { name: "Chocolates", share: 5.9, revenue: 20887 },
+  { name: "Drinks", share: 5.4, revenue: 19195 },
+  { name: "Sandwiches", share: 5.1, revenue: 17897 },
+  { name: "Pies", share: 2.8, revenue: 9821 },
+];
+
+/** Ingredient price pressure (report): cost per tub, Dec–Feb
+    average → Sep–Nov average, after the year's four supplier
+    increases (cocoa +12% Mar, cream +8% Apr, pistachio paste
+    +15% Jun, vanilla bean +10% Sep). */
+const EDS_SAMPLE_PRICE_PRESSURE = [
+  { name: "Pistachio Gelato", before: 117.02, after: 123.9 },
+  { name: "Tanzanian Dark Chocolate Gelato", before: 93.76, after: 98.84 },
+  { name: "Tahitian Vanilla Bean", before: 84.74, after: 92.85 },
+  { name: "Chocolate", before: 74.09, after: 79.34 },
+  { name: "Burnt Marshmallow", before: 72.24, after: 74.3 },
+];
+
+function AnalyticsTab({
+  business,
+  sampleMode = false,
+}: {
+  business: BitBusiness;
+  sampleMode?: boolean;
+}) {
   const analytics = useQuery({
     queryKey: ["bit-analytics", business.id],
     queryFn: () => api.getBitAnalytics({ businessId: business.id }),
   });
-  const [timeframe, setTimeframe] = useState<BitTimeframe>("quarter");
+  // Sample mode (Derek, 2026-12-08): the hub's toggle swaps the
+  // live query result for the simulated 12-month forward-test
+  // dataset below — same layout, same computations, no server
+  // data touched.
+  const analyticsData = sampleMode ? EDS_SAMPLE_ANALYTICS : analytics.data;
+  // Charts open on the full 12 months (Derek, 2026-12-08:
+  // the year view instead of the past quarter's 3 months);
+  // the picker still offers the shorter windows.
+  const [timeframe, setTimeframe] = useState<BitTimeframe>("year");
+  // Charts by month or by week (Derek, 2026-12-08): each
+  // time chart carries its OWN granularity, switched by the
+  // Month / Week toggle in that chart's title row, so one
+  // chart can sit by week while the rest stay by month. All
+  // four start on month.
+  const [granularities, setGranularities] = useState<
+    Partial<Record<BitChartKey, BitGranularity>>
+  >({});
+  const granOf = (key: BitChartKey): BitGranularity =>
+    granularities[key] ?? "month";
+  const setGranOf = (key: BitChartKey, g: BitGranularity) =>
+    setGranularities((prev) => ({ ...prev, [key]: g }));
+  // Observations & suggestions (Derek, 2026-12-08): the
+  // write-ups lead the tab behind one prominent button that
+  // opens them as a bullet-pointed pop-up.
+  const [insightsOpen, setInsightsOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   // Chart colours come from the app's theme tokens (the BIT blue
   // accent, axis greys), read off the rendered scope so the chart
@@ -19104,9 +20962,10 @@ function AnalyticsTab({ business }: { business: BitBusiness }) {
   const [colors, setColors] = useState({
     accent: "#1e4f8a",
     dim: "#46564c",
+    text: "#211a10",
     border: "#c9cfc9",
   });
-  const available = analytics.data?.available ?? false;
+  const available = analyticsData?.available ?? false;
   useEffect(() => {
     const el = rootRef.current;
     if (!el) return;
@@ -19116,12 +20975,19 @@ function AnalyticsTab({ business }: { business: BitBusiness }) {
     setColors({
       accent: pick("--accent", "#1e4f8a"),
       dim: pick("--dim", "#46564c"),
+      text: pick("--text", "#211a10"),
       border: pick("--border", "#c9cfc9"),
     });
   }, [available]);
 
   const view = useMemo(() => {
-    const data = analytics.data;
+    const data = analyticsData;
+    // Ed's Real Scoop curation (Derek, 2026-12-07): when this
+    // dataset belongs to Ed's, the observations and suggestions
+    // speak the shop's language — summer peaks and winter
+    // troughs, small batches, the always-on standard flavours —
+    // gated on exactly the same figures as the generic wording.
+    const eds = isEdsRealScoop(business);
     if (!data || !data.available || data.months.length === 0) return null;
     const months = data.months;
     const latest = months[months.length - 1];
@@ -19182,6 +21048,33 @@ function AnalyticsTab({ business }: { business: BitBusiness }) {
     const units = sum((m) => m.unitsSold);
     const waste = sum((m) => m.wasteCost);
     const stockouts = sum((m) => m.stockoutEvents);
+    // Budget figures (Derek, 2026-12-07): where the period's
+    // revenue actually went, from the dataset's own columns.
+    // The dataset stores no separate operating-cost line, so
+    // operating & other costs are derived exactly: gross
+    // profit minus net profit (everything between the two —
+    // labour, rent and the rest). Revenue = COGS + waste +
+    // gross profit in this dataset, so the four rows below
+    // always add back to revenue.
+    const cogs = sum((m) => m.cogs);
+    const operating = grossProfit - netProfit;
+    const budgetRows = [
+      { label: "Cost of goods sold", value: cogs, color: COGS_COLOR },
+      { label: "Waste", value: waste, color: WASTE_COLOR },
+      {
+        label: "Operating & other costs",
+        value: operating,
+        color: OPERATING_COLOR,
+      },
+      { label: "Net profit", value: netProfit, color: NET_PROFIT_COLOR },
+    ].map((r) => ({
+      ...r,
+      pctOfRevenue: revenue > 0 ? (r.value / revenue) * 100 : 0,
+      perMonth: tf.length > 0 ? r.value / tf.length : 0,
+    }));
+    // The dataset's annual menu results, best revenue first —
+    // the menu chart's rows (dataset-wide, not the timeframe's).
+    const menuRows = [...data.menu].sort((a, b) => b.revenue - a.revenue);
     const netMarginPct = revenue > 0 ? (netProfit / revenue) * 100 : 0;
     const grossMarginPct = revenue > 0 ? (grossProfit / revenue) * 100 : 0;
     const avgTicket = transactions > 0 ? revenue / transactions : 0;
@@ -19235,6 +21128,20 @@ function AnalyticsTab({ business }: { business: BitBusiness }) {
     observations.push(
       `Gross margin held in a narrow band (${pct(Math.min(...grossMargins))}–${pct(Math.max(...grossMargins))}) while net margin swung from ${pct(Math.min(...netMargins))} to ${pct(Math.max(...netMargins))} — profit here is volume-driven: the same product margins, spread over fixed costs.`,
     );
+    // c2. Ed's seasonality (Ed's only): a summer peak against a
+    // winter trough is the ice-cream year in one line.
+    if (eds) {
+      const bestMonthNo = Number(best.monthKey.slice(5));
+      const weakestMonthNo = Number(weakest.monthKey.slice(5));
+      const summerPeak = bestMonthNo >= 6 && bestMonthNo <= 8;
+      const winterTrough =
+        weakestMonthNo === 12 || weakestMonthNo <= 2;
+      if (summerPeak && winterTrough) {
+        observations.push(
+          `The Ed's year in one line: the peak is a summer month (${best.label}, ${fmtMoney(best.revenue)}) and the trough a winter one (${weakest.label}, ${fmtMoney(weakest.revenue)}) — batch sizes, pars and hours that fit July will swamp January, and the other way round starves the patio season.`,
+        );
+      }
+    }
     // d. Waste.
     observations.push(
       `Waste cost ${fmtMoney(waste)} (${pct2(wastePct)} of revenue), worst in ${worstWaste.label} at ${fmtMoney(worstWaste.wasteCost)}.`,
@@ -19271,7 +21178,9 @@ function AnalyticsTab({ business }: { business: BitBusiness }) {
     // a. Slow-month plan.
     if (lossMonths.length > 0) {
       suggestions.push(
-        `Plan for the slow months: ${monthNames(lossMonths)} lost a combined ${fmtMoney(lossTotal)}. Lower pars, shorter hours or a trimmed slow-season menu in those months would cut the fixed-cost bleed.`,
+        eds
+          ? `Plan for the winter months: ${monthNames(lossMonths)} lost a combined ${fmtMoney(lossTotal)}. Smaller, less frequent batches, lower pars on the rotating flavours, and leaning on pints, cakes and hot drinks (affogatos, hot chocolate) while scoops are slow would cut the fixed-cost bleed — the ten standard flavours stay on regardless.`
+          : `Plan for the slow months: ${monthNames(lossMonths)} lost a combined ${fmtMoney(lossTotal)}. Lower pars, shorter hours or a trimmed slow-season menu in those months would cut the fixed-cost bleed.`,
       );
     }
     // b. Stockout pars. The timeframe count and the dataset-wide
@@ -19279,7 +21188,9 @@ function AnalyticsTab({ business }: { business: BitBusiness }) {
     // dataset figure labelled as dataset-wide (Beta 0.05, #11).
     if (stockouts > 0) {
       suggestions.push(
-        `Raise pars on the peak-season sellers before the rush: ${stockouts} stockout event${stockouts === 1 ? "" : "s"} in ${monthNames(stockoutMonths)}. Across the full dataset, stockouts cost an estimated ${fmtMoney(data.lostRevenue)} in lost sales (${data.lostUnits.toLocaleString("en-CA")} units).`,
+        eds
+          ? `Batch ahead on the standard flavours before the rush — Burnt Marshmallow first: a stockout on the always-on list is the one a regular notices. ${stockouts} stockout event${stockouts === 1 ? "" : "s"} in ${monthNames(stockoutMonths)}. Across the full dataset, stockouts cost an estimated ${fmtMoney(data.lostRevenue)} in lost sales (${data.lostUnits.toLocaleString("en-CA")} units).`
+          : `Raise pars on the peak-season sellers before the rush: ${stockouts} stockout event${stockouts === 1 ? "" : "s"} in ${monthNames(stockoutMonths)}. Across the full dataset, stockouts cost an estimated ${fmtMoney(data.lostRevenue)} in lost sales (${data.lostUnits.toLocaleString("en-CA")} units).`,
       );
     }
     // c. Waste tightening.
@@ -19326,7 +21237,33 @@ function AnalyticsTab({ business }: { business: BitBusiness }) {
     const chartMonths = tf.map((m) => ({
       ...m,
       short: monthShortName(m.label),
+      // Per-month operating & other costs, derived the same
+      // way as the budget total above — the costs chart's
+      // third stack segment.
+      operating: m.grossProfit - m.netProfit,
     }));
+
+    // The weekly grain of the same months (Derek, 2026-12-08):
+    // each month split across its calendar weeks by the days
+    // in each week (see monthWeekSplits), so a month's weeks
+    // add back to its stored monthly figures. The ending
+    // inventory value is a month-end snapshot, not a flow, so
+    // every week of a month carries that month's figure.
+    const chartWeeks = chartMonths.flatMap((m) =>
+      monthWeekSplits(m).map((w) => ({
+        ...m,
+        short: w.axis,
+        weekLabel: w.full,
+        revenue: Math.round(m.revenue * w.share),
+        grossProfit: Math.round(m.grossProfit * w.share),
+        netProfit: Math.round(m.netProfit * w.share),
+        cogs: Math.round(m.cogs * w.share),
+        wasteCost: Math.round(m.wasteCost * w.share),
+        transactions: Math.round(m.transactions * w.share),
+        unitsSold: Math.round(m.unitsSold * w.share),
+        operating: Math.round(m.operating * w.share),
+      })),
+    );
 
     return {
       data,
@@ -19339,6 +21276,8 @@ function AnalyticsTab({ business }: { business: BitBusiness }) {
       units,
       waste,
       stockouts,
+      budgetRows,
+      menuRows,
       netMarginPct,
       grossMarginPct,
       avgTicket,
@@ -19348,33 +21287,151 @@ function AnalyticsTab({ business }: { business: BitBusiness }) {
       observations: observations.slice(0, 5),
       suggestions: suggestions.slice(0, 5),
       chartMonths,
+      chartWeeks,
       bestKey: best.monthKey,
     };
-  }, [analytics.data, timeframe]);
+  }, [analyticsData, timeframe, business]);
+
+  // Per-chart grain (Derek, 2026-12-08): each time chart
+  // reads its own toggle — its data rows follow that
+  // chart's Month / Week choice alone.
+  const weekOf = (key: BitChartKey) => granOf(key) === "week";
+  const dataOf = (key: BitChartKey) =>
+    view ? (weekOf(key) ? view.chartWeeks : view.chartMonths) : [];
+  // Week view shows only 3 months at a time (Derek,
+  // 2026-12-08): the chart is widened in proportion to the
+  // timeframe — months ÷ 3 — inside a sideways scroller, so
+  // the visible window is always ~3 months of weeks however
+  // long the timeframe is. Month view, and week view on a
+  // timeframe of 3 months or fewer, stay at panel width with
+  // no scrolling.
+  const chartWidthPct = (key: BitChartKey): number => {
+    if (!view || !weekOf(key)) return 100;
+    const months = view.chartMonths.length;
+    if (months <= 3) return 100;
+    return (months / 3) * 100;
+  };
+  const toggleFor = (key: BitChartKey, chartLabel: string) => (
+    <ChartGranularityToggle
+      chartLabel={chartLabel}
+      value={granOf(key)}
+      onChange={(g) => setGranOf(key, g)}
+    />
+  );
+  // Both axes labeled and marked on the time charts
+  // (Derek, 2026-12-08): numbers up the Y axis and dates
+  // along the X axis — month names in month view, week
+  // labels in week view, tilted so they keep their own
+  // space instead of running together (the crowding that
+  // sank the earlier attempt) — plus a small title on each
+  // axis saying what its marks are. The tick text keeps the
+  // readable cut settled earlier: 13px, bold, full-strength
+  // colour, never the small muted grey. A period's exact
+  // figures still live in the tap tooltip as well.
+  const timeAxisTick = {
+    fontSize: 13,
+    fontWeight: 700,
+    fill: colors.text,
+  } as const;
+  const timeAxisTitle = {
+    fontSize: 12,
+    fontWeight: 600,
+    fill: colors.dim,
+  } as const;
+  const chartTooltipProps = {
+    contentStyle: {
+      fontSize: 14,
+      fontWeight: 600,
+      borderRadius: 12,
+      color: colors.text,
+    },
+    labelStyle: { fontWeight: 800, color: colors.text },
+  };
+  // Remount key for a time chart's scroller + chart: it
+  // changes whenever that chart's grain or the timeframe
+  // changes, so the chart MOUNTS with its final data at its
+  // final width instead of Recharts animating in place
+  // between the two shapes. That in-place animation matched
+  // the ~53 weekly points to the 12 monthly points by index
+  // while the scroller's width jumped between 400% and
+  // 100%, and the chart could be left unpopulated — bars
+  // missing, the profit line flattened — until some later
+  // resize happened to repaint it (reported 2026-12-08:
+  // Sales & profit would not populate when switched back
+  // from Week to Month). A fresh mount measures the real
+  // container and draws the real data, and resets the week
+  // scroller to its start.
+  const chartMountKey = (key: BitChartKey) =>
+    `${key}-${granOf(key)}-${view?.active.id ?? timeframe}`;
 
   return (
     <div ref={rootRef} className="flex flex-col gap-3 pt-3">
-      {analytics.isPending && (
+      {!sampleMode && analytics.isPending && (
         <p className="py-6 text-center text-sm text-[var(--dim)]">
           Loading analytics…
         </p>
       )}
-      {analytics.isError && (
+      {!sampleMode && analytics.isError && (
         <p className="py-6 text-center text-sm font-semibold text-[var(--red)]">
           The analytics couldn't load.
         </p>
       )}
-      {analytics.data && !analytics.data.available && (
-        <p className="py-6 text-center text-sm text-[var(--dim)]">
-          No analytics for this business yet. Analytics are built
-          from a business&rsquo;s monthly sales results — revenue,
-          profit, waste, and stockouts. Once a month of results is
-          on file, the charts, observations, and suggestions appear
-          here.
-        </p>
+      {analyticsData && !analyticsData.available && (
+        <div
+          className="rounded-3xl p-4"
+          style={{ backgroundColor: "var(--surface)" }}
+        >
+          <h4 className="flex items-center gap-1.5 text-base font-bold">
+            No sales results on file yet
+            <BitInfoTextButton
+              ariaLabel="About sales results"
+              text="Sales and budget charts are built from a business's monthly sales results — revenue, cost of goods, waste, gross and net profit, transactions and units. Once a month of results is on file, this section fills with the sales & profit trend, the budget breakdown of where the money went, cost and transaction trends, and menu performance. The stock trends below build from finished inventory checks in the meantime, and the manager charts further down draw from their own feeds — the production log already feeds the production panels; the rest wait on per-flavour sales and waste records."
+            />
+          </h4>
+          <p className="mt-1 text-sm text-[var(--dim)]">
+            The sales &amp; budget charts appear here once a month
+            of results is on file.
+          </p>
+        </div>
       )}
       {view && (
         <>
+          {/* Observations & suggestions lead the tab (Derek,
+              2026-12-08): one prominent full-width button at
+              the very top, opening the computed write-ups as
+              a bullet-pointed pop-up — they used to sit at
+              the bottom of the tab behind two small ⓘ
+              buttons, easy to miss. Styled like the selected
+              timeframe cards just below it (Derek, 2026-12-08):
+              faded accent fill (--accent-soft) with a 2px
+              accent outline, not a solid accent block. */}
+          <button
+            type="button"
+            aria-haspopup="dialog"
+            onClick={() => setInsightsOpen(true)}
+            className="flex w-full items-center gap-3 rounded-3xl p-4 text-left"
+            style={{
+              backgroundColor: "var(--accent-soft)",
+              boxShadow: "inset 0 0 0 2px var(--accent)",
+              color: "var(--text)",
+            }}
+          >
+            <span className="min-w-0 flex-1">
+              <span className="block text-base font-extrabold leading-tight">
+                Observations &amp; suggestions
+              </span>
+              <span className="mt-0.5 block text-xs font-semibold opacity-90">
+                {view.observations.length} observation
+                {view.observations.length === 1 ? "" : "s"} ·{" "}
+                {view.suggestions.length} suggestion
+                {view.suggestions.length === 1 ? "" : "s"} for{" "}
+                {view.active.title.toLowerCase()} — tap to read
+              </span>
+            </span>
+            <span aria-hidden className="shrink-0 text-xl leading-none">
+              ›
+            </span>
+          </button>
           {/* Timeframe picker: single-select, one timeframe at a time */}
           <div
             className="grid grid-cols-2 gap-2"
@@ -19409,6 +21466,11 @@ function AnalyticsTab({ business }: { business: BitBusiness }) {
               );
             })}
           </div>
+          {/* By month / by week (Derek, 2026-12-08): no
+              section-wide toggle any more — each time chart
+              carries its own Month / Week toggle in its title
+              row (see ChartGranularityToggle), and each
+              chart's ⓘ explains the weekly split. */}
           <p className="text-sm text-[var(--dim)]">
             {view.data.label ?? "Analytics"}
             {view.data.periodLabel ? ` · ${view.data.periodLabel}` : ""}
@@ -19480,8 +21542,13 @@ function AnalyticsTab({ business }: { business: BitBusiness }) {
               >
                 <BitIconChip tint={card.tint} kind={card.kind} round size={36} />
                 <div className="min-w-0">
+                  {/* Value sized to stay on ONE row (Derek,
+                      2026-12-08): text-base with nowrap — the
+                      old text-xl wrapped longer money figures
+                      onto a second line inside the half-width
+                      cards. */}
                   <p
-                    className="text-xl font-extrabold leading-tight"
+                    className="whitespace-nowrap text-base font-extrabold leading-tight"
                     style={
                       "alert" in card && card.alert
                         ? { color: "var(--red)" }
@@ -19503,13 +21570,105 @@ function AnalyticsTab({ business }: { business: BitBusiness }) {
             ))}
           </div>
 
-          {/* Monthly revenue for the selected timeframe */}
-          <AnalyticsPanel title="Revenue by month">
-            <div style={{ width: "100%", height: 180 }}>
+          {/* Budget breakdown: where the selected period's
+              revenue actually went. Actuals from the dataset's
+              own figures — the dataset holds no separate
+              budget target, and the panel says so. */}
+          <AnalyticsPanel
+            title="Budget breakdown — where the money went"
+            info="Actuals for the selected period, from the dataset's own figures — no separate budget target is stored for this business. Operating & other costs are everything between gross and net profit (labour, rent and the rest). The four rows add back to the period's revenue."
+          >
+            <div className="flex flex-col gap-3">
+              {view.budgetRows.map((r) => (
+                <div key={r.label}>
+                  <div className="flex items-baseline justify-between gap-2 text-sm">
+                    <span className="min-w-0 font-semibold">{r.label}</span>
+                    <span className="shrink-0 text-right">
+                      <span
+                        className="font-bold"
+                        style={
+                          r.label === "Net profit" && r.value < 0
+                            ? { color: "var(--red)" }
+                            : undefined
+                        }
+                      >
+                        {fmtMoney(r.value)}
+                      </span>
+                      <span className="text-[var(--dim)]">
+                        {" "}
+                        · {view.pct(r.pctOfRevenue)} of revenue ·{" "}
+                        {fmtMoney(r.perMonth)}/mo
+                      </span>
+                    </span>
+                  </div>
+                  <div
+                    className="mt-1 h-2 overflow-hidden rounded-full"
+                    style={{ backgroundColor: "var(--surface-alt)" }}
+                    aria-hidden
+                  >
+                    <div
+                      className="h-full rounded-full"
+                      style={{
+                        width: `${Math.max(0, Math.min(100, r.pctOfRevenue))}%`,
+                        backgroundColor: r.color,
+                      }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+            <p className="mt-3 text-sm text-[var(--dim)]">
+              Revenue for the period: {fmtMoney(view.revenue)}
+            </p>
+          </AnalyticsPanel>
+
+          {/* Sales & profit, colour-coded (Derek, 2026-12-08):
+              Revenue bars in blue and Net profit bars in teal —
+              red-orange in any period that ran at a loss — with
+              Gross profit as a purple line over the top, so the
+              three figures never share a colour (Revenue used to
+              be drawn in the theme accent, which in this skin IS
+              Net profit's teal) and a loss period reads at a
+              glance. The Net profit Bar also carries
+              fill={NET_PROFIT_COLOR} as a base colour (the Cells
+              still override it per period): Recharts takes the
+              built-in legend's swatch and label colour from the
+              Bar's fill, and with no fill set they fell back to
+              black, near-invisible against the UI backdrop
+              (Derek, 2026-12-08). Its own Month / Week toggle
+              sits in the title row.
+              This is also the only chart with NEGATIVE data,
+              which is behind its run of hiccups (Derek,
+              2026-12-08): the losses are a few hundred to a few
+              thousand dollars against revenue in the tens of
+              thousands, so on the shared axis a true-to-scale
+              loss bar is a 0–6px stub under the axis (a $97
+              loss is a third of a pixel) and the orange data
+              read as missing even though it was drawn. The Y
+              axis domain stays pinned to the data with
+              headroom below the deepest loss instead of
+              Recharts' nice-tick expansion (which stretched
+              the axis to −$20k for a −$3.2k loss), so the
+              loss stubs stay as visible as the scale allows.
+              Both axes are labeled and marked like the other
+              time charts (Derek, 2026-12-08): dollar numbers
+              up the side, dates along the bottom. */}
+          <AnalyticsPanel
+            title={weekOf("salesProfit") ? "Sales & profit by week" : "Sales & profit by month"}
+            info="Revenue (blue bars) against profit for each period: Gross profit (purple line) and Net profit (teal bars — red-orange in a period that ran at a loss). Dollar figures are marked up the left axis and each period is dated along the bottom; tap a period for its exact figures. In the weekly view each month is split across its calendar weeks by the days in each week, so the weeks add back to the monthly totals on file. The weekly view shows 3 months at a time — scroll or swipe the chart sideways for the rest."
+            headerAction={toggleFor("salesProfit", "Sales and profit")}
+          >
+            <WeekChartScroller
+              key={chartMountKey("salesProfit")}
+              widthPct={chartWidthPct("salesProfit")}
+              height={weekOf("salesProfit") ? 302 : 284}
+              label="Sales and profit by week — scroll sideways to see more weeks"
+            >
               <ResponsiveContainer>
-                <BarChart
-                  data={view.chartMonths}
-                  margin={{ top: 8, right: 4, bottom: 0, left: 4 }}
+                <ComposedChart
+                  data={dataOf("salesProfit")}
+                  margin={{ top: 8, right: 14, bottom: 0, left: 4 }}
+                  barCategoryGap="20%"
                 >
                   <CartesianGrid
                     stroke={colors.border}
@@ -19518,58 +21677,3838 @@ function AnalyticsTab({ business }: { business: BitBusiness }) {
                   />
                   <XAxis
                     dataKey="short"
-                    tick={{ fontSize: 12, fill: colors.dim }}
-                    tickLine={{ stroke: colors.border }}
+                    tick={timeAxisTick}
+                    tickLine={false}
                     axisLine={{ stroke: colors.border }}
                     interval={0}
+                    angle={weekOf("salesProfit") ? -35 : 0}
+                    textAnchor={weekOf("salesProfit") ? "end" : "middle"}
+                    height={weekOf("salesProfit") ? 64 : 46}
+                    label={{
+                      value: weekOf("salesProfit") ? "Week" : "Month",
+                      position: "insideBottomLeft",
+                      offset: -2,
+                      ...timeAxisTitle,
+                    }}
                   />
                   <YAxis
-                    domain={[0, "dataMax"]}
-                    tick={{ fontSize: 12, fill: colors.dim }}
+                    domain={[
+                      (dataMin: number) =>
+                        dataMin < 0 ? Math.round(dataMin * 2.6) : 0,
+                      (dataMax: number) => dataMax,
+                    ]}
+                    tick={timeAxisTick}
                     tickLine={false}
                     axisLine={false}
+                    width={66}
                     tickFormatter={(v: number) => fmtMoneyShort(v)}
-                    width={46}
+                    label={{
+                      value: "Dollars",
+                      angle: -90,
+                      position: "insideLeft",
+                      ...timeAxisTitle,
+                    }}
                   />
                   <Tooltip
-                    cursor={{ fill: "#888888", fillOpacity: 0.12 }}
-                    formatter={(v) => [
+                    {...chartTooltipProps}
+                    formatter={(v, name) => [
                       fmtMoney(typeof v === "number" ? v : 0),
-                      "Revenue",
+                      String(name ?? ""),
                     ]}
+                    labelFormatter={(_label, payload) => {
+                      const p = payload?.[0]?.payload as
+                        | { weekLabel?: string; label?: string }
+                        | undefined;
+                      return p?.weekLabel ?? p?.label ?? String(_label ?? "");
+                    }}
                   />
-                  <Bar dataKey="revenue" radius={[3, 3, 0, 0]}>
-                    {view.chartMonths.map((m) => (
+                  <Legend wrapperStyle={{ fontSize: 14, fontWeight: 700 }} />
+                  <ReferenceLine y={0} stroke={colors.border} />
+                  <Bar
+                    dataKey="revenue"
+                    name="Revenue"
+                    fill={REVENUE_COLOR}
+                    maxBarSize={weekOf("salesProfit") ? 14 : 26}
+                  />
+                  <Bar
+                    dataKey="netProfit"
+                    name="Net profit"
+                    fill={NET_PROFIT_COLOR}
+                    maxBarSize={weekOf("salesProfit") ? 14 : 26}
+                  >
+                    {dataOf("salesProfit").map((d) => (
                       <Cell
-                        key={m.monthKey}
-                        fill={colors.accent}
-                        fillOpacity={m.monthKey === view.bestKey ? 1 : 0.45}
+                        key={`${d.monthKey}-${d.short}`}
+                        fill={d.netProfit >= 0 ? NET_PROFIT_COLOR : LOSS_COLOR}
                       />
                     ))}
                   </Bar>
-                </BarChart>
+                  <Line
+                    type="monotone"
+                    dataKey="grossProfit"
+                    name="Gross profit"
+                    stroke={GROSS_PROFIT_COLOR}
+                    strokeWidth={2}
+                    dot={false}
+                  />
+                </ComposedChart>
               </ResponsiveContainer>
-            </div>
+            </WeekChartScroller>
+            {chartWidthPct("salesProfit") > 100 && (
+              <p className="mt-1 text-right text-xs text-[var(--dim)]">
+                Showing 3 months — scroll sideways for more →
+              </p>
+            )}
+            {/* No second colour key under this chart (Derek,
+                2026-12-08): it carried both the built-in Recharts
+                legend and a hand-rolled key below it, so the
+                duplicate key was removed — this chart now uses
+                the same uniform built-in legend as every other
+                chart. The loss-period colour is still explained
+                in the panel's ⓘ. */}
           </AnalyticsPanel>
 
-          {/* Observations */}
-          <AnalyticsPanel title="Observations">
-            <ul className="flex list-disc flex-col gap-1.5 pl-5 text-sm">
-              {view.observations.map((o) => (
-                <li key={o}>{o}</li>
-              ))}
-            </ul>
+          {/* Revenue vs costs: a bare line chart (Derek,
+              2026-12-08) — revenue against each cost line, each
+              in its own colour (Revenue blue, the same blue as
+              the Sales & profit bars; Cost of goods orange so
+              the two never clash); the reading note lives in
+              the panel's ⓘ. Its own Month / Week toggle sits
+              in the title row. */}
+          <AnalyticsPanel
+            title={weekOf("revenueCosts") ? "Revenue vs costs by week" : "Revenue vs costs by month"}
+            info="Revenue (blue) against each period's cost lines — cost of goods (orange), waste (pink), and operating & other costs (yellow). Where the cost lines together climb past the revenue line, the period ran at a loss. In the weekly view each month is split across its calendar weeks by the days in each week, so the weeks add back to the monthly totals on file. The weekly view shows 3 months at a time — scroll or swipe the chart sideways for the rest."
+            headerAction={toggleFor("revenueCosts", "Revenue vs costs")}
+          >
+            <WeekChartScroller
+              key={chartMountKey("revenueCosts")}
+              widthPct={chartWidthPct("revenueCosts")}
+              height={weekOf("revenueCosts") ? 282 : 264}
+              label="Revenue vs costs by week — scroll sideways to see more weeks"
+            >
+              <ResponsiveContainer>
+                <LineChart
+                  data={dataOf("revenueCosts")}
+                  margin={{ top: 8, right: 14, bottom: 0, left: 4 }}
+                >
+                  <CartesianGrid
+                    stroke={colors.border}
+                    strokeDasharray="3 3"
+                    vertical={false}
+                  />
+                  <XAxis
+                    dataKey="short"
+                    tick={timeAxisTick}
+                    tickLine={false}
+                    axisLine={{ stroke: colors.border }}
+                    interval={0}
+                    angle={weekOf("revenueCosts") ? -35 : 0}
+                    textAnchor={weekOf("revenueCosts") ? "end" : "middle"}
+                    height={weekOf("revenueCosts") ? 64 : 46}
+                    label={{
+                      value: weekOf("revenueCosts") ? "Week" : "Month",
+                      position: "insideBottomLeft",
+                      offset: -2,
+                      ...timeAxisTitle,
+                    }}
+                  />
+                  <YAxis
+                    domain={[0, "dataMax"]}
+                    tick={timeAxisTick}
+                    tickLine={false}
+                    axisLine={false}
+                    width={66}
+                    tickFormatter={(v: number) => fmtMoneyShort(v)}
+                    label={{
+                      value: "Dollars",
+                      angle: -90,
+                      position: "insideLeft",
+                      ...timeAxisTitle,
+                    }}
+                  />
+                  <Tooltip
+                    {...chartTooltipProps}
+                    formatter={(v, name) => [
+                      fmtMoney(typeof v === "number" ? v : 0),
+                      String(name ?? ""),
+                    ]}
+                    labelFormatter={(_label, payload) => {
+                      const p = payload?.[0]?.payload as
+                        | { weekLabel?: string; label?: string }
+                        | undefined;
+                      return p?.weekLabel ?? p?.label ?? String(_label ?? "");
+                    }}
+                  />
+                  <Legend wrapperStyle={{ fontSize: 14, fontWeight: 700 }} />
+                  <Line
+                    type="monotone"
+                    dataKey="revenue"
+                    name="Revenue"
+                    stroke={REVENUE_COLOR}
+                    strokeWidth={2}
+                    dot={false}
+                  />
+                  <Line
+                    type="monotone"
+                    dataKey="cogs"
+                    name="Cost of goods"
+                    stroke={COGS_COLOR}
+                    strokeWidth={2}
+                    dot={false}
+                  />
+                  <Line
+                    type="monotone"
+                    dataKey="wasteCost"
+                    name="Waste"
+                    stroke={WASTE_COLOR}
+                    strokeWidth={2}
+                    dot={false}
+                  />
+                  <Line
+                    type="monotone"
+                    dataKey="operating"
+                    name="Operating & other"
+                    stroke={OPERATING_COLOR}
+                    strokeWidth={2}
+                    dot={false}
+                  />
+                </LineChart>
+              </ResponsiveContainer>
+            </WeekChartScroller>
+            {chartWidthPct("revenueCosts") > 100 && (
+              <p className="mt-1 text-right text-xs text-[var(--dim)]">
+                Showing 3 months — scroll sideways for more →
+              </p>
+            )}
           </AnalyticsPanel>
 
-          {/* Suggestions */}
-          <AnalyticsPanel title="Suggestions">
-            <ul className="flex list-disc flex-col gap-1.5 pl-5 text-sm">
-              {view.suggestions.map((s) => (
-                <li key={s}>{s}</li>
-              ))}
-            </ul>
+          {/* Transactions & units trend — its own Month /
+              Week toggle sits in the title row. */}
+          <AnalyticsPanel
+            title={weekOf("transactions") ? "Transactions & units sold by week" : "Transactions & units sold"}
+            info="Transactions (purple) and units sold (teal) per period. In the weekly view each month is split across its calendar weeks by the days in each week, so the weeks add back to the monthly totals on file. The weekly view shows 3 months at a time — scroll or swipe the chart sideways for the rest."
+            headerAction={toggleFor("transactions", "Transactions and units sold")}
+          >
+            <WeekChartScroller
+              key={chartMountKey("transactions")}
+              widthPct={chartWidthPct("transactions")}
+              height={weekOf("transactions") ? 262 : 244}
+              label="Transactions and units sold by week — scroll sideways to see more weeks"
+            >
+              <ResponsiveContainer>
+                <LineChart
+                  data={dataOf("transactions")}
+                  margin={{ top: 8, right: 14, bottom: 0, left: 4 }}
+                >
+                  <CartesianGrid
+                    stroke={colors.border}
+                    strokeDasharray="3 3"
+                    vertical={false}
+                  />
+                  <XAxis
+                    dataKey="short"
+                    tick={timeAxisTick}
+                    tickLine={false}
+                    axisLine={{ stroke: colors.border }}
+                    interval={0}
+                    angle={weekOf("transactions") ? -35 : 0}
+                    textAnchor={weekOf("transactions") ? "end" : "middle"}
+                    height={weekOf("transactions") ? 64 : 46}
+                    label={{
+                      value: weekOf("transactions") ? "Week" : "Month",
+                      position: "insideBottomLeft",
+                      offset: -2,
+                      ...timeAxisTitle,
+                    }}
+                  />
+                  <YAxis
+                    domain={[0, "dataMax"]}
+                    tick={timeAxisTick}
+                    tickLine={false}
+                    axisLine={false}
+                    width={60}
+                    tickFormatter={(v: number) => fmtCount(v)}
+                    label={{
+                      value: "Count",
+                      angle: -90,
+                      position: "insideLeft",
+                      ...timeAxisTitle,
+                    }}
+                  />
+                  <Tooltip
+                    {...chartTooltipProps}
+                    formatter={(v, name) => [
+                      (typeof v === "number" ? v : 0).toLocaleString("en-CA"),
+                      String(name ?? ""),
+                    ]}
+                    labelFormatter={(_label, payload) => {
+                      const p = payload?.[0]?.payload as
+                        | { weekLabel?: string; label?: string }
+                        | undefined;
+                      return p?.weekLabel ?? p?.label ?? String(_label ?? "");
+                    }}
+                  />
+                  <Legend wrapperStyle={{ fontSize: 14, fontWeight: 700 }} />
+                  <Line
+                    type="monotone"
+                    dataKey="transactions"
+                    name="Transactions"
+                    stroke={GROSS_PROFIT_COLOR}
+                    strokeWidth={2}
+                    dot={false}
+                  />
+                  <Line
+                    type="monotone"
+                    dataKey="unitsSold"
+                    name="Units sold"
+                    stroke={NET_PROFIT_COLOR}
+                    strokeWidth={2}
+                    dot={false}
+                  />
+                </LineChart>
+              </ResponsiveContainer>
+            </WeekChartScroller>
+            {chartWidthPct("transactions") > 100 && (
+              <p className="mt-1 text-right text-xs text-[var(--dim)]">
+                Showing 3 months — scroll sideways for more →
+              </p>
+            )}
           </AnalyticsPanel>
+
+          {/* Money tied up in stock at each period end —
+              its own Month / Week toggle sits in the title
+              row (the weekly points carry the month-end
+              figure; it is a snapshot, not a flow). */}
+          <AnalyticsPanel
+            title={weekOf("inventory") ? "Inventory value by week" : "Inventory value at month end"}
+            info="The value of stock on hand at each period end. In the weekly view every week of a month carries that month's month-end figure — the value is a snapshot, not a flow, so it is not split across weeks. The weekly view shows 3 months at a time — scroll or swipe the chart sideways for the rest."
+            headerAction={toggleFor("inventory", "Inventory value")}
+          >
+            <WeekChartScroller
+              key={chartMountKey("inventory")}
+              widthPct={chartWidthPct("inventory")}
+              height={weekOf("inventory") ? 232 : 214}
+              label="Inventory value by week — scroll sideways to see more weeks"
+            >
+              <ResponsiveContainer>
+                <LineChart
+                  data={dataOf("inventory")}
+                  margin={{ top: 8, right: 14, bottom: 0, left: 4 }}
+                >
+                  <CartesianGrid
+                    stroke={colors.border}
+                    strokeDasharray="3 3"
+                    vertical={false}
+                  />
+                  <XAxis
+                    dataKey="short"
+                    tick={timeAxisTick}
+                    tickLine={false}
+                    axisLine={{ stroke: colors.border }}
+                    interval={0}
+                    angle={weekOf("inventory") ? -35 : 0}
+                    textAnchor={weekOf("inventory") ? "end" : "middle"}
+                    height={weekOf("inventory") ? 64 : 46}
+                    label={{
+                      value: weekOf("inventory") ? "Week" : "Month",
+                      position: "insideBottomLeft",
+                      offset: -2,
+                      ...timeAxisTitle,
+                    }}
+                  />
+                  <YAxis
+                    domain={["auto", "auto"]}
+                    tick={timeAxisTick}
+                    tickLine={false}
+                    axisLine={false}
+                    width={66}
+                    tickFormatter={(v: number) => fmtMoneyShort(v)}
+                    label={{
+                      value: "Dollars",
+                      angle: -90,
+                      position: "insideLeft",
+                      ...timeAxisTitle,
+                    }}
+                  />
+                  <Tooltip
+                    {...chartTooltipProps}
+                    formatter={(v) => [
+                      fmtMoney(typeof v === "number" ? v : 0),
+                      "Inventory value",
+                    ]}
+                    labelFormatter={(_label, payload) => {
+                      const p = payload?.[0]?.payload as
+                        | { weekLabel?: string; label?: string }
+                        | undefined;
+                      return p?.weekLabel ?? p?.label ?? String(_label ?? "");
+                    }}
+                  />
+                  <Line
+                    type="monotone"
+                    dataKey="endingInventoryValue"
+                    name="Inventory value"
+                    stroke={OPERATING_COLOR}
+                    strokeWidth={2}
+                    dot={false}
+                  />
+                </LineChart>
+              </ResponsiveContainer>
+            </WeekChartScroller>
+            {chartWidthPct("inventory") > 100 && (
+              <p className="mt-1 text-right text-xs text-[var(--dim)]">
+                Showing 3 months — scroll sideways for more →
+              </p>
+            )}
+          </AnalyticsPanel>
+
+          {/* Menu performance: the dataset's annual menu
+              results as a bare line chart (Derek, 2026-12-08)
+              — items in revenue order, dataset-wide, so the
+              period note and the top seller live in the
+              panel's ⓘ instead of printed above the chart. */}
+          {view.menuRows.length > 0 && (
+            <AnalyticsPanel
+              title="Menu — revenue by item"
+              info={`Full dataset period${view.data.periodLabel ? ` (${view.data.periodLabel})` : ""} — the dataset's annual menu results, items in revenue order. Top seller by units: ${view.menuRows.reduce((a, m) => (m.units > a.units ? m : a)).name} (${view.menuRows.reduce((a, m) => (m.units > a.units ? m : a)).units.toLocaleString("en-CA")} units).`}
+            >
+              <div style={{ width: "100%", height: 210 }}>
+                <ResponsiveContainer>
+                  <LineChart
+                    data={view.menuRows}
+                    margin={{ top: 8, right: 8, bottom: 0, left: 4 }}
+                  >
+                    <CartesianGrid
+                      stroke={colors.border}
+                      strokeDasharray="3 3"
+                      vertical={false}
+                    />
+                    <XAxis
+                      dataKey="name"
+                      tick={{ fontSize: 11, fill: colors.dim }}
+                      tickLine={{ stroke: colors.border }}
+                      axisLine={{ stroke: colors.border }}
+                      interval={0}
+                      angle={-35}
+                      textAnchor="end"
+                      height={64}
+                    />
+                    <YAxis
+                      tick={{ fontSize: 12, fill: colors.dim }}
+                      tickLine={false}
+                      axisLine={false}
+                      tickFormatter={(v: number) => fmtMoneyShort(v)}
+                      width={46}
+                    />
+                    <Tooltip
+                      formatter={(v) => [
+                        fmtMoney(typeof v === "number" ? v : 0),
+                        "Revenue",
+                      ]}
+                    />
+                    <Line
+                      type="monotone"
+                      dataKey="revenue"
+                      name="Revenue"
+                      stroke={colors.accent}
+                      strokeWidth={2}
+                      dot={{ r: 3 }}
+                    />
+                  </LineChart>
+                </ResponsiveContainer>
+              </div>
+            </AnalyticsPanel>
+          )}
+
+          {/* Observations & suggestions pop-up (Derek,
+              2026-12-08): opened by the prominent button at
+              the top of the tab; both write-ups read as
+              bullet points under their own headings. The
+              pop-up holds no typed input, so its backdrop
+              closes it freely. */}
+          {insightsOpen && (
+            <TopPopupShell
+              zIndex={60}
+              onBackdropClick={() => setInsightsOpen(false)}
+            >
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-label="Observations and suggestions"
+                className="w-full max-w-md rounded-2xl border p-4"
+                style={{
+                  borderColor: "var(--border)",
+                  backgroundColor: "var(--surface)",
+                }}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <h3 className="text-base font-extrabold">
+                  Observations &amp; suggestions
+                </h3>
+                <p className="mt-0.5 text-xs font-semibold text-[var(--dim)]">
+                  For {view.active.title.toLowerCase()}
+                  {view.data.periodLabel
+                    ? ` · ${view.data.periodLabel}`
+                    : ""}
+                </p>
+                <h4 className="mt-4 text-sm font-extrabold">
+                  Observations
+                </h4>
+                <ul className="mt-1.5 flex list-disc flex-col gap-1.5 pl-5 text-sm">
+                  {view.observations.map((o) => (
+                    <li key={o}>{o}</li>
+                  ))}
+                </ul>
+                <h4 className="mt-4 text-sm font-extrabold">
+                  Suggestions
+                </h4>
+                <ul className="mt-1.5 flex list-disc flex-col gap-1.5 pl-5 text-sm">
+                  {view.suggestions.map((s) => (
+                    <li key={s}>{s}</li>
+                  ))}
+                </ul>
+                <div className="mt-4 flex justify-end">
+                  <button
+                    type="button"
+                    className="rounded-full px-4 py-2 text-sm font-bold"
+                    style={{
+                      backgroundColor: "var(--accent)",
+                      color: "var(--on-accent)",
+                    }}
+                    onClick={() => setInsightsOpen(false)}
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
+            </TopPopupShell>
+          )}
         </>
+      )}
+    </div>
+  );
+}
+
+// ---- Ed's Real Scoop: production snapshot (Derek, 2026-12-07) --
+// Ed's production picture for today, on the Dashboard tab
+// (built for the top of the Analytics tab, Derek, 2026-12-07;
+// Derek moved it the same day — the snapshot is dashboard
+// content, and Analytics is the charts page: sales, trends and
+// budget — and settled its pieces one by one: flavours on by
+// family and the always-on standard flavours checklist KEEP
+// and live here; Ready to make and the By-category roll-up
+// were dropped entirely, and the summary tile grid went with
+// them — the two kept pieces carry the same figures).
+// Everything here is computed live from the business's own
+// inventory (the items BitApp already loaded) — no stored
+// dataset, no invented figures; a flavour the shop doesn't
+// track simply doesn't appear.
+function EdsProductionOverview({ items }: { items: BitItem[] }) {
+  const tubItems = items.filter((i) =>
+    EDS_MADE_IN_HOUSE_CATEGORIES.includes(i.category),
+  );
+  const sumHand = (list: BitItem[]) =>
+    list.reduce((a, i) => a + i.onHand, 0);
+
+  // The four families the shop makes, split the way its own
+  // menu splits them: gelato and sorbet tubs are named for
+  // their family; everything else in the made-in-house tubs is
+  // ice cream. (No frozen-yogurt tub is tracked yet — when one
+  // is added under a made-in-house category it reads as ice
+  // cream here until its name says otherwise.)
+  const familyOf = (name: string): string =>
+    name.includes("Gelato")
+      ? "Gelato"
+      : name.includes("Sorbet")
+        ? "Sorbet"
+        : "Ice Cream";
+  const families = ["Ice Cream", "Gelato", "Sorbet"]
+    .map((fam) => {
+      const rows = tubItems.filter((i) => familyOf(i.name) === fam);
+      return {
+        fam,
+        flavours: rows.length,
+        on: rows.filter((i) => i.onHand > 0).length,
+        tubs: sumHand(rows),
+      };
+    })
+    .filter((f) => f.flavours > 0);
+
+  // The always-on standard list, checked flavour by flavour
+  // against the tubs actually tracked.
+  const standard = EDS_STANDARD_FLAVOURS.map((flavour) => ({
+    flavour,
+    item: tubItems.find((i) => i.name.startsWith(flavour)) ?? null,
+  }));
+  const rotating = tubItems.filter(
+    (i) => !EDS_STANDARD_FLAVOURS.some((f) => i.name.startsWith(f)),
+  );
+
+  const cardStyle = {
+    borderColor: "var(--border)",
+    backgroundColor: "var(--surface)",
+  } as const;
+  const statusOf = (item: BitItem): { label: string; tone: "red" | "amber" | "ok" } =>
+    item.onHand <= 0
+      ? { label: "Out", tone: "red" }
+      : item.par > 0 && item.onHand <= item.par
+        ? { label: "Low", tone: "amber" }
+        : { label: "On", tone: "ok" };
+
+  if (items.length === 0) return null;
+
+  return (
+    <div className="flex flex-col gap-2 pt-2">
+      <section
+        aria-label="Ed's Real Scoop production snapshot"
+        className="rounded-3xl border p-4"
+        style={cardStyle}
+      >
+        <h3 className="flex items-center gap-1.5 text-lg font-bold">
+          Ed&rsquo;s Real Scoop — production snapshot
+          <BitInfoTextButton
+            ariaLabel="About the production snapshot"
+            text="Every flavour here is made in house at this location, in small batches from the shop's 150+ recipes. This is the day's production at a glance: what's on, and whether the always-on standard flavours are covered."
+          />
+        </h3>
+        {families.length > 0 && (
+          <ul className="mt-2 flex flex-col gap-0.5 text-sm">
+            {families.map((f) => (
+              <li key={f.fam} className="flex justify-between gap-2">
+                <span className="min-w-0">{f.fam}</span>
+                <span className="shrink-0 font-semibold">
+                  {f.on} of {f.flavours} flavours on · {fmtCount(f.tubs)}{" "}
+                  tubs
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <section
+        aria-label="Always-on standard flavours"
+        className="rounded-3xl border p-4"
+        style={cardStyle}
+      >
+        <h4 className="flex items-center gap-1.5 text-base font-bold">
+          Always-on standard flavours
+          <BitInfoTextButton
+            ariaLabel="About the always-on standard flavours"
+            text="The ten flavours Ed's keeps on at every location, all the time — Burnt Marshmallow, the signature scoop, first."
+          />
+        </h4>
+        <ul className="mt-1 flex flex-col">
+          {standard.map((s) => {
+            const st = s.item ? statusOf(s.item) : null;
+            return (
+              <li
+                key={s.flavour}
+                className="flex items-baseline justify-between gap-2 border-b py-1.5 last:border-b-0"
+                style={{ borderColor: "var(--border)" }}
+              >
+                <span className="min-w-0 text-sm font-semibold">
+                  {s.flavour}
+                  {s.flavour === "Burnt Marshmallow" && (
+                    <span className="font-normal text-[var(--dim)]">
+                      {" "}
+                      · signature
+                    </span>
+                  )}
+                </span>
+                {s.item && st ? (
+                  <span className="shrink-0 text-right text-sm">
+                    <span
+                      className="font-bold"
+                      style={{
+                        color:
+                          st.tone === "red"
+                            ? "var(--red)"
+                            : st.tone === "amber"
+                              ? "var(--amber)"
+                              : "var(--ok-text)",
+                      }}
+                    >
+                      {st.label}
+                    </span>
+                    <span className="text-[var(--dim)]">
+                      {" "}
+                      · {fmtCount(s.item.onHand)} tubs · par{" "}
+                      {fmtCount(s.item.par)}
+                    </span>
+                  </span>
+                ) : (
+                  <span className="shrink-0 text-sm text-[var(--dim)]">
+                    Not tracked
+                  </span>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+        {rotating.length > 0 && (
+          <p className="mt-2 text-sm text-[var(--dim)]">
+            Rotating alongside them:{" "}
+            {rotating
+              .map(
+                (i) =>
+                  `${i.name.replace(/ — .*$/, "")} (${fmtCount(i.onHand)} tubs)`,
+              )
+              .join(", ")}
+            .
+          </p>
+        )}
+      </section>
+
+    </div>
+  );
+}
+
+// ---- Ed's manager charts (Derek, 2026-12-08) -----------------
+// Derek asked for the manager's chart set from the Ed's
+// curation discussion built into the Analytics tab. Ed's is a
+// manufacture-what-you-sell shop, so the set is grouped the way
+// a manager thinks about it: what it costs to make, what
+// actually sells, and whether production and staffing match
+// the two. Each panel is a bare line chart (Derek, 2026-12-08:
+// every subject shows as a line chart, and the prose — the
+// question it answers and the feed it waits on — lives in the
+// panel's ⓘ, not on the tab) with NO invented series or
+// placeholder figures: a panel starts drawing only when its
+// feed has real rows. The production & batch log is wired in
+// (Derek, 2026-12-08): getBitTrends' production block feeds
+// Produced vs scooped (tubs made per week from the log, tubs
+// scooped per week once finished checks measure the usage
+// between them), Days of cover, by flavour (on hand over
+// the sell-through those same checks measure) and Cost per
+// tub, by flavour (the batch costs recorded in the log divided
+// by the yield of the batches that carried one). The remaining
+// panels still wait on their own feeds (per-flavour sales, the
+// waste log, supplier prices, the schedule) and their bare
+// axes say "No data yet" until then.
+type EdsManagerChart = {
+  title: string;
+  kind: string;
+  answers: string;
+  waitsFor: string;
+};
+const EDS_MANAGER_CHART_GROUPS: {
+  heading: string;
+  blurb: string;
+  charts: EdsManagerChart[];
+}[] = [
+  {
+    heading: "Lowering costs",
+    blurb:
+      "What it costs to make each flavour — and where tubs and ingredients leak away before they can be sold.",
+    charts: [
+      {
+        title: "Cost per tub, by flavour",
+        kind: "Line chart",
+        answers:
+          "Ingredient cost per batch against its yield, flavour by flavour — with 150+ recipes, the quietly expensive ones only show up here.",
+        waitsFor: "The batch costs recorded in the production & batch log, divided by each batch's yield — a flavour appears once one of its batches carries a cost.",
+      },
+      {
+        title: "Waste by flavour & reason",
+        kind: "Line chart",
+        answers:
+          "Tubs lost to freshness windows, melt and spoilage, and overproduction — waste share per flavour is the biggest controllable cost in a make-in-house shop.",
+        waitsFor: "Waste log entries with a flavour and a reason.",
+      },
+      {
+        title: "Produced vs scooped",
+        kind: "Line chart, per week",
+        answers:
+          "Tubs made per flavour against tubs actually sold. A persistent gap is overproduction — waste scheduled in advance.",
+        waitsFor: "Production records from the batch log, with scooped measured by the usage counted between finished checks.",
+      },
+      {
+        title: "Ingredient price pressure",
+        kind: "Line chart",
+        answers:
+          "When cream, sugar or fruit prices move, which flavours' margins get squeezed — so price or recipe calls happen before the margin is gone.",
+        waitsFor: "Supplier price history (already tracked in Suppliers & Orders) joined to flavour recipes.",
+      },
+    ],
+  },
+  {
+    heading: "Improving sales",
+    blurb:
+      "What actually sells, what runs out, and how the year bends — the evidence behind the flavour rotation.",
+    charts: [
+      {
+        title: "Flavour leaderboard & trends",
+        kind: "Line chart",
+        answers:
+          "Sales by flavour over time — which rotating flavours earn a permanent spot, which standards no longer pull their weight, and which to retire.",
+        waitsFor: "Per-flavour sales from the POS results.",
+      },
+      {
+        title: "Stockout log",
+        kind: "Line chart",
+        answers:
+          "Flavours that hit zero before close, and when. Every 86'd flavour on a Friday night is a measurable lost sale; a pattern of them is a production problem.",
+        waitsFor: "Stockout records from counts and the sales dataset.",
+      },
+      {
+        title: "Seasonality curve",
+        kind: "Line chart across the year",
+        answers:
+          "When the summer ramp actually starts and ends at this location, so batch sizes and hours scale at the right weeks instead of by habit.",
+        waitsFor: "A year of weekly or monthly sales results.",
+      },
+      {
+        title: "Sales mix — scoops, pints & cakes",
+        kind: "Line chart",
+        answers:
+          "How the mix shifts between scoops, pints and cakes. Cakes need lead time and pints behave differently — a shifting mix changes what production should prioritise.",
+        waitsFor: "Sales results split by scoops, pints and cakes.",
+      },
+    ],
+  },
+  {
+    heading: "Productivity & workflow",
+    blurb:
+      "Whether the make-list and the schedule are sized to demand — or to habit.",
+    charts: [
+      {
+        title: "Days of cover, by flavour",
+        kind: "Line chart",
+        answers:
+          "Tubs on hand divided by sell-through rate. Turns the make-list from a guess into a calculation: make what's low and selling, in the right order.",
+        waitsFor: "Tubs on hand (already counted) divided by per-flavour sell-through.",
+      },
+      {
+        title: "Sales per labour hour",
+        kind: "Line chart by day & daypart",
+        answers:
+          "Staffing checked against sales — is the Friday-evening crew sized to the after-dinner rush, or to habit?",
+        waitsFor: "The staff schedule (already in the app) joined to sales by day and daypart.",
+      },
+      {
+        title: "Production time & freezer capacity",
+        kind: "Line chart with a capacity line",
+        answers:
+          "Batches per week and hours per batch, against freezer capacity — if the freezer is the bottleneck, it shows here instead of being discovered on a Saturday.",
+        waitsFor: "Production records with batch times and a freezer capacity figure — the batch log records batches and yields, not times.",
+      },
+    ],
+  },
+];
+
+/** One bare line chart, void of data: the chart's own axes —
+    a y-axis, gridlines and a baseline — with no line drawn,
+    because there is no series yet. Just the small "No data
+    yet" status sits in the plot area; everything the chart
+    will answer lives in its panel's ⓘ (Derek, 2026-12-08:
+    bare line charts on the tab, extensive text in an info
+    button). */
+function EdsEmptyChartFrame({ kind }: { kind: string }) {
+  return (
+    <div
+      className="relative overflow-hidden"
+      style={{ height: 132 }}
+      role="img"
+      aria-label={`${kind} — no data yet`}
+    >
+      <svg
+        aria-hidden
+        viewBox="0 0 300 132"
+        preserveAspectRatio="none"
+        className="absolute inset-0 h-full w-full"
+      >
+        {[18, 48, 78].map((y) => (
+          <line
+            key={y}
+            x1="28"
+            y1={y}
+            x2="296"
+            y2={y}
+            stroke="var(--border)"
+            strokeDasharray="3 3"
+            strokeWidth="1"
+            opacity="0.6"
+          />
+        ))}
+        <line
+          x1="28"
+          y1="8"
+          x2="28"
+          y2="108"
+          stroke="var(--border)"
+          strokeWidth="1"
+        />
+        <line
+          x1="28"
+          y1="108"
+          x2="296"
+          y2="108"
+          stroke="var(--border)"
+          strokeWidth="1"
+        />
+      </svg>
+      <p className="absolute inset-x-0 top-10 text-center text-sm font-semibold text-[var(--dim)]">
+        No data yet
+      </p>
+    </div>
+  );
+}
+
+type EdsProduction = BitTrends["production"];
+
+const WEEK_AXIS_MONTHS = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+];
+
+/** "2026-12-07" (a week's Monday) -> "Dec 7". */
+function weekAxisLabel(weekStart: string): string {
+  const [, m = 1, d = 1] = weekStart.split("-").map(Number);
+  return `${WEEK_AXIS_MONTHS[m - 1] ?? ""} ${d}`;
+}
+
+/** Produced vs scooped, drawn from the production block: tubs
+    made per week from the batch log, and — once the flavours
+    have counts from two finished checks — tubs scooped per
+    week from the usage counted between those checks. */
+function EdsProducedScoopedChart({
+  production,
+}: {
+  production: EdsProduction;
+}) {
+  const points = production.weeks.map((w) => ({
+    label: weekAxisLabel(w.weekStart),
+    produced: w.produced,
+    scooped: w.scooped,
+  }));
+  const hasScooped = points.some((p) => p.scooped != null);
+  return (
+    <div
+      style={{ width: "100%", height: 132 }}
+      role="img"
+      aria-label={
+        hasScooped
+          ? "Line chart: tubs produced per week against tubs scooped per week, from the production log and finished checks"
+          : "Line chart: tubs produced per week, from the production log"
+      }
+    >
+      <ResponsiveContainer>
+        <LineChart
+          data={points}
+          margin={{ top: 6, right: 6, bottom: 0, left: 6 }}
+        >
+          <CartesianGrid
+            stroke="var(--border)"
+            strokeDasharray="3 3"
+            vertical={false}
+          />
+          <XAxis
+            dataKey="label"
+            tick={{ fontSize: 11, fontWeight: 600, fill: "var(--text)" }}
+            tickLine={false}
+            axisLine={{ stroke: "var(--border)" }}
+            interval="preserveStartEnd"
+          />
+          <YAxis
+            domain={["auto", "auto"]}
+            tick={{ fontSize: 11, fontWeight: 600, fill: "var(--text)" }}
+            tickLine={false}
+            axisLine={false}
+            width={36}
+            tickFormatter={(v: number) => fmtCount(v)}
+          />
+          <Tooltip
+            formatter={(v, name) => [
+              fmtCount(typeof v === "number" ? v : 0),
+              String(name ?? ""),
+            ]}
+          />
+          <Legend wrapperStyle={{ fontSize: 11 }} />
+          <Line
+            type="monotone"
+            dataKey="produced"
+            name="Produced"
+            stroke="#7db1ff"
+            strokeWidth={2}
+            dot={points.length < 3}
+          />
+          {hasScooped && (
+            <Line
+              type="monotone"
+              dataKey="scooped"
+              name="Scooped"
+              stroke="#2ec4a6"
+              strokeWidth={2}
+              dot={points.length < 3}
+              connectNulls
+            />
+          )}
+        </LineChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
+
+/** Days of cover by flavour: tubs on hand divided by each
+    flavour's sell-through between checks (the forecast
+    getBitTrends computes), for the flavours in the batch log.
+    The per-flavour figures themselves ride in the panel's ⓘ. */
+function EdsDaysOfCoverChart({
+  production,
+}: {
+  production: EdsProduction;
+}) {
+  const points = production.flavours
+    .filter((f) => f.daysOfCover != null)
+    .map((f) => ({
+      label: f.name.replace(/ — .*$/, ""),
+      cover: Math.round((f.daysOfCover ?? 0) * 10) / 10,
+    }));
+  return (
+    <div
+      style={{ width: "100%", height: 132 }}
+      role="img"
+      aria-label="Line chart: days of cover by flavour — tubs on hand divided by the sell-through counted between checks"
+    >
+      <ResponsiveContainer>
+        <LineChart
+          data={points}
+          margin={{ top: 6, right: 6, bottom: 0, left: 6 }}
+        >
+          <CartesianGrid
+            stroke="var(--border)"
+            strokeDasharray="3 3"
+            vertical={false}
+          />
+          <XAxis
+            dataKey="label"
+            tick={{ fontSize: 11, fontWeight: 600, fill: "var(--text)" }}
+            tickLine={false}
+            axisLine={{ stroke: "var(--border)" }}
+            interval="preserveStartEnd"
+          />
+          <YAxis
+            domain={["auto", "auto"]}
+            tick={{ fontSize: 11, fontWeight: 600, fill: "var(--text)" }}
+            tickLine={false}
+            axisLine={false}
+            width={36}
+            tickFormatter={(v: number) => `${v}`}
+          />
+          <Tooltip
+            formatter={(v) => [
+              `${typeof v === "number" ? v.toFixed(1) : v} days`,
+              "Days of cover",
+            ]}
+          />
+          <Line
+            type="monotone"
+            dataKey="cover"
+            name="Days of cover"
+            stroke="var(--accent)"
+            strokeWidth={2}
+            dot
+          />
+        </LineChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
+
+/** Cost per unit by flavour: each flavour's recorded batch
+    costs divided by the yield of the batches that carried a
+    cost (getBitTrends' costPerUnit). Only flavours with at
+    least one costed batch appear — the rest honestly wait. */
+function EdsCostPerUnitChart({
+  production,
+}: {
+  production: EdsProduction;
+}) {
+  const points = production.flavours
+    .filter((f) => f.costPerUnit != null)
+    .map((f) => ({
+      label: f.name.replace(/ — .*$/, ""),
+      cost: Math.round((f.costPerUnit ?? 0) * 100) / 100,
+    }));
+  const unit = production.flavours.find((f) => f.costPerUnit != null)?.unit;
+  return (
+    <div
+      style={{ width: "100%", height: 132 }}
+      role="img"
+      aria-label={`Line chart: cost per ${unit ?? "unit"} by flavour — each flavour's recorded batch costs divided by the yield of the batches that carried a cost`}
+    >
+      <ResponsiveContainer>
+        <LineChart
+          data={points}
+          margin={{ top: 6, right: 6, bottom: 0, left: 6 }}
+        >
+          <CartesianGrid
+            stroke="var(--border)"
+            strokeDasharray="3 3"
+            vertical={false}
+          />
+          <XAxis
+            dataKey="label"
+            tick={{ fontSize: 11, fontWeight: 600, fill: "var(--text)" }}
+            tickLine={false}
+            axisLine={{ stroke: "var(--border)" }}
+            interval="preserveStartEnd"
+          />
+          <YAxis
+            domain={["auto", "auto"]}
+            tick={{ fontSize: 11, fontWeight: 600, fill: "var(--text)" }}
+            tickLine={false}
+            axisLine={false}
+            width={48}
+            tickFormatter={(v: number) => fmtMoneyShort(v)}
+          />
+          <Tooltip
+            formatter={(v) => [
+              fmtMoney(typeof v === "number" ? v : 0),
+              `Cost per ${unit ?? "unit"}`,
+            ]}
+          />
+          <Line
+            type="monotone"
+            dataKey="cost"
+            name={`Cost per ${unit ?? "unit"}`}
+            stroke="var(--accent)"
+            strokeWidth={2}
+            dot
+          />
+        </LineChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
+
+/** Chart series palette (Derek, 2026-12-08): when a chart
+    offers more than one piece of data, each series gets its
+    own colour from this palette, in order — two pieces of
+    data never share a colour in the same chart. The first
+    entries match the colours the sales & budget charts
+    already use (the theme accent, teal, blue, pink — waste's
+    colour — and yellow), so a series keeps its colour from
+    chart to chart where it appears in both. */
+const CHART_SERIES_COLORS = [
+  "var(--accent)",
+  "#2ec4a6",
+  "#7db1ff",
+  "#f0839d",
+  "#eec95e",
+  "#b18cff",
+  "#ff9f68",
+  "#6fd3e7",
+];
+
+/** Sample-mode manager charts (Derek, 2026-12-08): the same
+    bare line-chart treatment as the live panels, drawn from
+    the report constants above. */
+function EdsSampleLine({
+  points,
+  label,
+  series,
+  format,
+}: {
+  points: Record<string, unknown>[];
+  label: string;
+  series: { key: string; name: string; stroke: string }[];
+  format: (v: number, name: string) => string;
+}) {
+  return (
+    <div
+      style={{ width: "100%", height: 132 }}
+      role="img"
+      aria-label={label}
+    >
+      <ResponsiveContainer>
+        <LineChart
+          data={points}
+          margin={{ top: 6, right: 6, bottom: 0, left: 6 }}
+        >
+          <CartesianGrid
+            stroke="var(--border)"
+            strokeDasharray="3 3"
+            vertical={false}
+          />
+          <XAxis
+            dataKey="label"
+            tick={{ fontSize: 11, fontWeight: 600, fill: "var(--text)" }}
+            tickLine={false}
+            axisLine={{ stroke: "var(--border)" }}
+            interval="preserveStartEnd"
+          />
+          <YAxis
+            domain={["auto", "auto"]}
+            tick={{ fontSize: 11, fontWeight: 600, fill: "var(--text)" }}
+            tickLine={false}
+            axisLine={false}
+            width={50}
+            tickFormatter={(v: number) => format(v, "")}
+          />
+          <Tooltip
+            formatter={(v, name) => [
+              format(typeof v === "number" ? v : 0, String(name ?? "")),
+              String(name ?? ""),
+            ]}
+          />
+          {series.length > 1 && (
+            <Legend wrapperStyle={{ fontSize: 11 }} />
+          )}
+          {series.map((s) => (
+            <Line
+              key={s.key}
+              type="monotone"
+              dataKey={s.key}
+              name={s.name}
+              stroke={s.stroke}
+              strokeWidth={2}
+              dot={points.length <= 12}
+              connectNulls
+            />
+          ))}
+        </LineChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
+
+function EdsSampleChartBody({ title }: { title: string }) {
+  if (title === "Cost per tub, by flavour") {
+    return (
+      <EdsSampleLine
+        label="Line chart: sample cost per 11 L tub by flavour — Pistachio Gelato highest at $118.73"
+        points={EDS_SAMPLE_COSTS.map((f) => ({
+          label: f.name,
+          cost: f.cost,
+        }))}
+        series={[{ key: "cost", name: "Cost per tub", stroke: "var(--accent)" }]}
+        format={(v) => fmtMoney(v)}
+      />
+    );
+  }
+  if (title === "Waste by flavour & reason") {
+    return (
+      <div className="flex flex-col gap-3">
+        <EdsSampleLine
+          label="Line chart: sample waste dollars by flavour — French Mint highest at $603"
+          points={EDS_SAMPLE_WASTE_FLAVOURS.map((f) => ({
+            label: f.name,
+            dollars: f.dollars,
+          }))}
+          series={[{ key: "dollars", name: "Waste $", stroke: "#f0839d" }]}
+          format={(v) => fmtMoney(v)}
+        />
+        <div className="flex flex-col gap-2">
+          {EDS_SAMPLE_WASTE_REASONS.map((r, i) => (
+            <div key={r.name}>
+              <div className="flex items-baseline justify-between gap-2 text-sm">
+                <span className="font-semibold">{r.name}</span>
+                <span className="shrink-0 text-right">
+                  <span className="font-bold">{fmtMoney(r.dollars)}</span>
+                  <span className="text-[var(--dim)]">
+                    {" "}
+                    · {r.entries} entries ·{" "}
+                    {Math.round((r.dollars / 4211) * 100)}% of waste
+                  </span>
+                </span>
+              </div>
+              <div
+                className="mt-1 h-2 overflow-hidden rounded-full"
+                style={{ backgroundColor: "var(--surface-alt)" }}
+                aria-hidden
+              >
+                <div
+                  className="h-full rounded-full"
+                  style={{
+                    width: `${(r.dollars / 4211) * 100}%`,
+                    backgroundColor:
+                      CHART_SERIES_COLORS[
+                        (i + 3) % CHART_SERIES_COLORS.length
+                      ],
+                  }}
+                />
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+  if (title === "Produced vs scooped") {
+    return (
+      <EdsSampleLine
+        label="Line chart: sample tubs produced against tubs scooped per month — 920 produced, 874 scooped over the year"
+        points={EDS_SAMPLE_MONTHLY.map((m) => ({
+          label: m.label,
+          produced: m.produced,
+          scooped: m.scooped,
+        }))}
+        series={[
+          { key: "produced", name: "Produced", stroke: "#7db1ff" },
+          { key: "scooped", name: "Scooped", stroke: "#2ec4a6" },
+        ]}
+        format={(v) => fmtCount(v)}
+      />
+    );
+  }
+  if (title === "Ingredient price pressure") {
+    return (
+      <EdsSampleLine
+        label="Line chart: sample cost per tub before and after the year's supplier price increases — Pistachio Gelato $117.02 to $123.90"
+        points={[
+          {
+            label: "Dec–Feb avg",
+            ...Object.fromEntries(
+              EDS_SAMPLE_PRICE_PRESSURE.map((f) => [f.name, f.before]),
+            ),
+          },
+          {
+            label: "Sep–Nov avg",
+            ...Object.fromEntries(
+              EDS_SAMPLE_PRICE_PRESSURE.map((f) => [f.name, f.after]),
+            ),
+          },
+        ]}
+        series={EDS_SAMPLE_PRICE_PRESSURE.map((f, i) => ({
+          key: f.name,
+          name: f.name,
+          stroke:
+            CHART_SERIES_COLORS[(i + 3) % CHART_SERIES_COLORS.length] ??
+            "var(--accent)",
+        }))}
+        format={(v) => fmtMoney(v)}
+      />
+    );
+  }
+  if (title === "Flavour leaderboard & trends") {
+    const top = [...EDS_SAMPLE_COSTS]
+      .sort((a, b) => b.scooped - a.scooped)
+      .slice(0, 12);
+    return (
+      <EdsSampleLine
+        label="Line chart: sample flavour leaderboard, tubs scooped — Burnt Marshmallow first at 108 tubs"
+        points={top.map((f) => ({ label: f.name, scooped: f.scooped }))}
+        series={[{ key: "scooped", name: "Tubs scooped", stroke: "var(--accent)" }]}
+        format={(v) => fmtCount(v)}
+      />
+    );
+  }
+  if (title === "Stockout log") {
+    return (
+      <EdsSampleLine
+        label="Line chart: sample stockout events per month — 20 of 28 in August 2026"
+        points={EDS_SAMPLE_MONTHLY.map((m) => ({
+          label: m.label,
+          events: m.stockouts,
+        }))}
+        series={[{ key: "events", name: "Stockout events", stroke: "#f0839d" }]}
+        format={(v) => fmtCount(v)}
+      />
+    );
+  }
+  if (title === "Seasonality curve") {
+    return (
+      <div style={{ width: "100%", height: 132 }} role="img" aria-label="Line chart: sample seasonality index by month — July peaks at 176, February troughs at 46, 100 is the average month">
+        <ResponsiveContainer>
+          <LineChart
+            data={EDS_SAMPLE_MONTHLY.map((m) => ({
+              label: m.label,
+              index: m.seasonality,
+            }))}
+            margin={{ top: 6, right: 6, bottom: 0, left: 6 }}
+          >
+            <CartesianGrid stroke="var(--border)" strokeDasharray="3 3" vertical={false} />
+            <XAxis dataKey="label" tick={{ fontSize: 11, fontWeight: 600, fill: "var(--text)" }} tickLine={false} axisLine={{ stroke: "var(--border)" }} interval="preserveStartEnd" />
+            <YAxis domain={["auto", "auto"]} tick={{ fontSize: 11, fontWeight: 600, fill: "var(--text)" }} tickLine={false} axisLine={false} width={34} tickFormatter={(v: number) => `${v}`} />
+            <Tooltip formatter={(v) => [`${typeof v === "number" ? v : 0}`, "Seasonality index"]} />
+            <ReferenceLine y={100} stroke="var(--border)" />
+            <Line type="monotone" dataKey="index" name="Seasonality index" stroke="var(--accent)" strokeWidth={2} dot />
+          </LineChart>
+        </ResponsiveContainer>
+      </div>
+    );
+  }
+  if (title === "Sales mix — scoops, pints & cakes") {
+    return (
+      <div className="flex flex-col gap-2">
+        {EDS_SAMPLE_MIX.map((r, i) => (
+          <div key={r.name}>
+            <div className="flex items-baseline justify-between gap-2 text-sm">
+              <span className="font-semibold">{r.name}</span>
+              <span className="shrink-0 text-right">
+                <span className="font-bold">{fmtMoney(r.revenue)}</span>
+                <span className="text-[var(--dim)]"> · {r.share.toFixed(1)}% of revenue</span>
+              </span>
+            </div>
+            <div
+              className="mt-1 h-2 overflow-hidden rounded-full"
+              style={{ backgroundColor: "var(--surface-alt)" }}
+              aria-hidden
+            >
+              <div
+                className="h-full rounded-full"
+                style={{
+                  width: `${r.share}%`,
+                  backgroundColor:
+                    CHART_SERIES_COLORS[i % CHART_SERIES_COLORS.length],
+                }}
+              />
+            </div>
+          </div>
+        ))}
+        <p className="text-sm text-[var(--dim)]">
+          December flips the mix: scoops fall to about 44% while pints
+          (18%), cakes (12%) and chocolates (14%) carry the month.
+        </p>
+      </div>
+    );
+  }
+  if (title === "Days of cover, by flavour") {
+    return (
+      <EdsSampleLine
+        label="Line chart: sample days of cover by flavour — Burnt Marshmallow tightest at 10.4 days"
+        points={EDS_SAMPLE_COVER.map((f) => ({
+          label: f.name,
+          cover: f.cover,
+        }))}
+        series={[{ key: "cover", name: "Days of cover", stroke: "var(--accent)" }]}
+        format={(v) => `${v.toFixed(1)} days`}
+      />
+    );
+  }
+  if (title === "Sales per labour hour") {
+    return (
+      <EdsSampleLine
+        label="Line chart: sample sales per labour hour by month — July highest at $59.01"
+        points={EDS_SAMPLE_MONTHLY.map((m) => ({
+          label: m.label,
+          labour: m.labour,
+        }))}
+        series={[{ key: "labour", name: "Sales / labour hr", stroke: "#2ec4a6" }]}
+        format={(v) => fmtMoney(v)}
+      />
+    );
+  }
+  if (title === "Production time & freezer capacity") {
+    return (
+      <EdsSampleLine
+        label="Line chart: sample batches per month — production runs in 2-tub batches, 460 batches over the year"
+        points={EDS_SAMPLE_MONTHLY.map((m) => ({
+          label: m.label,
+          batches: m.produced / 2,
+        }))}
+        series={[{ key: "batches", name: "Batches (2 tubs each)", stroke: "var(--accent)" }]}
+        format={(v) => fmtCount(v)}
+      />
+    );
+  }
+  return <EdsEmptyChartFrame kind="Line chart" />;
+}
+
+const EDS_SAMPLE_INFO: Record<string, string> = {
+  "Cost per tub, by flavour":
+    "Sample year (simulated): shop average $78.78 per 11 L tub. Pistachio Gelato is the outlier at $118.73 — more than 25% above average, with Tanzanian Dark Chocolate Gelato next at $97.76. The cheapest tubs are the sorbets: Lemon $45.79, Mango $50.88.",
+  "Waste by flavour & reason":
+    "Sample year (simulated): $4,211 of waste across 121 entries (55.5 tub-equivalents). French Mint leads by flavour at $603 despite mid-pack sales. By reason, overproduction is #1 — $1,740 across 47 entries (41%) — batch sizes set by habit rather than the last two weeks' usage.",
+  "Produced vs scooped":
+    "Sample year (simulated): 920 tubs produced against 874 scooped. July scooped (114) outran production (104) on opening stock; September produced 104 against 82 scooped — the overproduction that later shows up as waste.",
+  "Ingredient price pressure":
+    "Sample year (simulated): four supplier increases landed with no scoop-price change — cocoa +12% (Mar), dairy cream +8% (Apr), pistachio paste +15% (Jun), vanilla bean +10% (Sep). The lines compare each affected flavour's cost per tub, Dec–Feb average against Sep–Nov average.",
+  "Flavour leaderboard & trends":
+    "Sample year (simulated): Burnt Marshmallow — the signature — is the clear #1 at 108 tubs scooped, then Cookies and Cream (99), Tahitian Vanilla Bean (84) and Chocolate (80). Sorbets are the summer risers: Mango Sorbet demand skewed hard in the July/August heat.",
+  "Stockout log":
+    "Sample year (simulated): 28 stockout events, concentrated in August (20), July (6) and June (1) — a production/freezer capacity ceiling, not unforecastable demand. Estimated lost sales $4,250 (conservative: shortfall tubs × 30 scoops × $7.10 × 50%). Pistachio Gelato stocked out most (5 events, $879).",
+  "Seasonality curve":
+    "Sample year (simulated): index 100 = the average month. July peaks at 176 and February troughs at 46 — peak-month revenue is roughly 3.9× the trough, so batch sizes and hours that fit July swamp January, and the other way round starves the patio season.",
+  "Sales mix — scoops, pints & cakes":
+    "Sample year (simulated): scoops are 60.0% of the $352,873 revenue, pints 13.9%, cakes 6.9%, chocolates 5.9%, drinks 5.4%, sandwiches 5.1%, pies 2.8%. December flips to take-home: scoops about 44%, pints 18%, cakes 12%, chocolates 14%.",
+  "Days of cover, by flavour":
+    "Sample year (simulated): typical cover sampled weekly, pars at 2 tubs on standard flavours. Burnt Marshmallow (10.4 days) and Cookies and Cream (10.5) run healthiest; the slow rotators sit heavy — Sweet Cream 36.0 days, Coffee Toffee 51.4 — and winter cover on rotators is where 'past its best' waste is born.",
+  "Sales per labour hour":
+    "Sample year (simulated): 8,068 scheduled hours. July converts best at $59.01 of sales per labour hour; the winter trough months sit near $32–$34 — the schedule, not the product margin, is what swings winter profit.",
+  "Production time & freezer capacity":
+    "Sample year (simulated): production runs in small batches of 2 × 11 L tubs — 460 batches over the year, peaking at 65 batches in August. The Jul/Aug stockouts happened at this cadence: one extra production shift in peak forecast weeks covers most of the $4,250 estimated loss.",
+};
+
+function EdsManagerCharts({
+  business,
+  sampleMode = false,
+}: {
+  business: BitBusiness;
+  sampleMode?: boolean;
+}) {
+  // The same query key TrendsView uses below, so the two share
+  // one read: the production block getBitTrends joins from the
+  // batch log is what wires the production-fed panels.
+  const trends = useQuery({
+    queryKey: ["bit-trends", business.id],
+    queryFn: async () =>
+      await api.getBitTrends({ businessId: business.id }),
+  });
+  const production = trends.data?.production;
+  const hasProduction = production?.hasEntries === true;
+  const coverFlavours = (production?.flavours ?? []).filter(
+    (f) => f.daysOfCover != null,
+  );
+  const costFlavours = (production?.flavours ?? []).filter(
+    (f) => f.costPerUnit != null,
+  );
+  const hasScooped =
+    production?.weeks.some((w) => w.scooped != null) === true;
+
+  const infoFor = (chart: EdsManagerChart): string => {
+    if (sampleMode) {
+      return (
+        EDS_SAMPLE_INFO[chart.title] ??
+        `${chart.answers} Shown from the simulated 12-month sample.`
+      );
+    }
+    const base = `${chart.answers} ${chart.kind}. Fills in from: ${chart.waitsFor}`;
+    if (!production) return base;
+    if (chart.title === "Produced vs scooped" && hasProduction) {
+      return (
+        `${chart.answers} Now drawing from the production log: ${production.totalBatches} batch${production.totalBatches === 1 ? "" : "es"}, ${fmtCount(production.totalYield)} tubs produced so far.` +
+        (hasScooped
+          ? " The scooped line is the usage counted between finished checks."
+          : " The scooped line joins once the flavours have been counted in two finished checks — the usage between checks is what was scooped.")
+      );
+    }
+    if (chart.title === "Cost per tub, by flavour") {
+      if (costFlavours.length > 0) {
+        return `${chart.answers} Cost per ${costFlavours[0]?.unit ?? "unit"} so far: ${costFlavours
+          .map(
+            (f) =>
+              `${f.name.replace(/ — .*$/, "")} ${fmtMoney(f.costPerUnit ?? 0)}`,
+          )
+          .join(" · ")}.`;
+      }
+      if (hasProduction) {
+        return `${base} Batches are being logged — add a batch cost when you log one and this chart starts drawing.`;
+      }
+    }
+    if (chart.title === "Days of cover, by flavour") {
+      if (coverFlavours.length > 0) {
+        return `${chart.answers} On hand now: ${coverFlavours
+          .map(
+            (f) =>
+              `${f.name.replace(/ — .*$/, "")} ${(f.daysOfCover ?? 0).toFixed(1)} days`,
+          )
+          .join(" · ")}.`;
+      }
+      if (hasProduction) {
+        return `${base} Batches are being logged — cover also needs each flavour's sell-through, which comes from counts in two finished checks on different days.`;
+      }
+    }
+    return base;
+  };
+
+  const chartBody = (chart: EdsManagerChart) => {
+    if (sampleMode) {
+      return <EdsSampleChartBody title={chart.title} />;
+    }
+    if (
+      chart.title === "Cost per tub, by flavour" &&
+      costFlavours.length > 0 &&
+      production
+    ) {
+      return <EdsCostPerUnitChart production={production} />;
+    }
+    if (
+      chart.title === "Produced vs scooped" &&
+      hasProduction &&
+      production
+    ) {
+      return <EdsProducedScoopedChart production={production} />;
+    }
+    if (
+      chart.title === "Days of cover, by flavour" &&
+      coverFlavours.length > 0 &&
+      production
+    ) {
+      return <EdsDaysOfCoverChart production={production} />;
+    }
+    return <EdsEmptyChartFrame kind={chart.kind} />;
+  };
+
+  return (
+    <section aria-label="Manager charts" className="flex flex-col gap-2">
+      <h3 className="flex items-center gap-1.5 pt-2 text-lg font-bold">
+        Manager charts
+        <BitInfoTextButton
+          ariaLabel="About the manager charts"
+          text={
+            sampleMode
+              ? "Showing the simulated 12-month sample (Dec 2025 – Nov 2026): every manager chart is drawn from the forward-test report — cost per tub, waste, produced vs scooped, the flavour leaderboard, seasonality, stockouts, days of cover and sales per labour hour. These are simulated figures for showing Mark, not the shop's live records. Press Show live data at the top of the tab to return to the real charts."
+              : "The charts that run a make-in-house shop — cost per tub, waste, production against sales, the flavour leaderboard, days of cover, sales per labour hour. Each one starts drawing as its feed comes online, and nothing here is filled in with invented figures in the meantime. The production & batch log now feeds Produced vs scooped — tubs made per week, with tubs scooped joining once finished checks measure the usage between them — Days of cover, by flavour, and Cost per tub, by flavour, from the batch costs recorded in the log."
+          }
+        />
+      </h3>
+      {EDS_MANAGER_CHART_GROUPS.map((group) => (
+        <div key={group.heading} className="flex flex-col gap-2 pt-1">
+          <h4 className="flex items-center gap-1.5 text-base font-bold">
+            {group.heading}
+            <BitInfoTextButton
+              ariaLabel={`About ${group.heading}`}
+              text={group.blurb}
+            />
+          </h4>
+          {group.charts.map((chart) => (
+            <AnalyticsPanel
+              key={chart.title}
+              title={chart.title}
+              info={infoFor(chart)}
+            >
+              {chartBody(chart)}
+            </AnalyticsPanel>
+          ))}
+        </div>
+      ))}
+    </section>
+  );
+}
+
+// ---- Analytics tab (Derek, 2026-12-07) ------------------------------
+// The header tab beside Inventory where all of BIT's statistical
+// history and analytics live. The tab itself is Ed's Real Scoop
+// only (see bitTabsFor). Analytics is the charts page (Derek,
+// 2026-12-07): it leads with the sales & budget analytics —
+// sales and profit trends charted, the budget breakdown of
+// where the money went, cost / transaction / inventory-value
+// trends and menu performance, all from the monthly sales
+// dataset when one is on file (AnalyticsTab says so honestly
+// when there isn't) — and the stock trends (the old Trends
+// view: counts over time, usage between checks, running-low
+// forecasts, variances and par suggestions, from getBitTrends)
+// follow. The production snapshot that used to lead this tab
+// is dashboard content and renders on the Dashboard tab now.
+function AnalyticsHubTab({ business }: { business: BitBusiness }) {
+  // The hub only ever renders for Ed's Real Scoop (the tab and
+  // its render site are both gated on isEdsRealScoop): sales &
+  // budget first, then the flavour & stock trends, both in the
+  // shop's own terms.
+  const eds = isEdsRealScoop(business);
+  // Sample mode (Derek, 2026-12-08): a toggle at the top of the
+  // tab swaps the whole layout — same sections, same charts —
+  // to the simulated 12-month forward-test dataset (the report
+  // prepared for Mark), so Derek can show what the tab looks
+  // like lit up. Purely a client-side view: the business's live
+  // data is never read differently, written, or seeded, and
+  // its honest empty states return the moment the toggle is
+  // pressed back to live.
+  const [sampleMode, setSampleMode] = useState(false);
+  return (
+    <div className="flex flex-col gap-2">
+      <div
+        className="flex flex-col gap-2 rounded-3xl p-4"
+        style={{
+          backgroundColor: sampleMode
+            ? "var(--accent-soft)"
+            : "var(--surface)",
+          boxShadow: sampleMode
+            ? "inset 0 0 0 2px var(--accent)"
+            : undefined,
+        }}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="flex items-center gap-1.5 text-base font-bold">
+            {sampleMode ? "Showing the 12-month sample" : "Live data"}
+            <BitInfoTextButton
+              ariaLabel={
+                sampleMode
+                  ? "About the 12-month sample"
+                  : "About the sample view"
+              }
+              text={
+                sampleMode
+                  ? "Simulated test data — the 12-month forward test (Dec 2025 – Nov 2026) prepared for Mark: revenue $352,873, Burnt Marshmallow the top flavour at 108 tubs scooped, waste $4,211, stockouts $4,250 in estimated lost sales. This is not Ed's actual books, and none of it is saved to the business — press Show live data to return to the real figures."
+                  : "See this same tab filled with a full year: the simulated 12-month forward test (Dec 2025 – Nov 2026), shown as a sample without touching the shop's live data."
+              }
+            />
+          </p>
+          <button
+            type="button"
+            aria-pressed={sampleMode}
+            onClick={() => setSampleMode((v) => !v)}
+            className="shrink-0 rounded-full px-4 py-2 text-sm font-bold"
+            style={{
+              backgroundColor: sampleMode
+                ? "var(--surface)"
+                : "var(--accent)",
+              color: sampleMode ? "var(--text)" : "var(--on-accent)",
+              minHeight: 44,
+            }}
+          >
+            {sampleMode ? "Show live data" : "View 12-month sample"}
+          </button>
+        </div>
+      </div>
+      <section
+        aria-label="Sales and budget analytics"
+        className="flex flex-col gap-2"
+      >
+        <h3 className="pt-2 text-lg font-bold">
+          {eds ? "Sales & budget — scoops, pints & cakes" : "Sales & budget"}
+        </h3>
+        <AnalyticsTab business={business} sampleMode={sampleMode} />
+      </section>
+      <EdsManagerCharts business={business} sampleMode={sampleMode} />
+      <TrendsView business={business} sampleMode={sampleMode} />
+    </div>
+  );
+}
+
+// ---- Suppliers & Orders tab (Derek, 2026-12-07) ---------------------
+// Keep tabs on the business's suppliers: a profile per supplier
+// (contact, lead time, notes), the orders placed with them
+// (order date, expected delivery, actual delivery, status,
+// total), a dated price log per item whose changes read as
+// price fluctuations, and sale scans — dated sale observations
+// recorded against a supplier. Everything comes from
+// getBitSuppliers; the supplier names already carried by
+// inventory items are offered as one-tap adds. Nothing is
+// fetched or priced automatically — every record here is one
+// the user entered.
+//
+// The old standalone Orders tab was incorporated into this
+// tab to consolidate (Derek, 2026-12-07): BitApp passes the
+// ordering workflow in as `orderSection` — the Requisition
+// tab's content for a requisition business, the Order Email
+// tab's content for every other — and it renders below the
+// supplier profiles, above the Orders & deliveries log, so
+// the page reads: who you order from, placing the order, then
+// the record of orders and deliveries.
+
+type BitSuppliersData = ApiResponse<typeof api, "getBitSuppliers">;
+type BitSupplierProfile = BitSuppliersData["suppliers"][number];
+type BitSupplierOrderRow = BitSuppliersData["orders"][number];
+type BitSupplierPriceRow = BitSuppliersData["prices"][number];
+type BitSupplierScanRow = BitSuppliersData["saleScans"][number];
+
+const SUPPLIER_ORDER_STATUS_LABELS: Record<
+  BitSupplierOrderRow["status"],
+  string
+> = {
+  ordered: "Ordered",
+  in_transit: "In transit",
+  delivered: "Delivered",
+  cancelled: "Cancelled",
+};
+
+const supplierInputClass =
+  "mt-1 w-full rounded-lg border px-2.5 py-2 text-sm text-[var(--text)]";
+const supplierInputStyle = {
+  borderColor: "var(--border)",
+  backgroundColor: "var(--surface)",
+} as const;
+const supplierLabelClass =
+  "mt-2 block text-xs font-bold text-[var(--text)]";
+
+/** The supplier pick shared by the order / price / sale-scan
+    forms: a dropdown of the profiles on file, or "Someone
+    else" with a name field — the pick resolves to the
+    (supplierId, supplierName) pair the save actions store. */
+function SupplierPicker({
+  idPrefix,
+  suppliers,
+  value,
+  customName,
+  onChange,
+  onCustomNameChange,
+}: {
+  idPrefix: string;
+  suppliers: BitSupplierProfile[];
+  value: string;
+  customName: string;
+  onChange: (key: string) => void;
+  onCustomNameChange: (name: string) => void;
+}) {
+  return (
+    <>
+      <label className={supplierLabelClass} htmlFor={`${idPrefix}-supplier`}>
+        Supplier
+      </label>
+      <select
+        id={`${idPrefix}-supplier`}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        className={supplierInputClass}
+        style={supplierInputStyle}
+      >
+        {suppliers.map((s) => (
+          <option key={s.id} value={String(s.id)}>
+            {s.name}
+          </option>
+        ))}
+        <option value="custom">Someone else…</option>
+      </select>
+      {value === "custom" && (
+        <>
+          <label
+            className={supplierLabelClass}
+            htmlFor={`${idPrefix}-supplier-name`}
+          >
+            Supplier name
+          </label>
+          <input
+            id={`${idPrefix}-supplier-name`}
+            value={customName}
+            onChange={(e) => onCustomNameChange(e.target.value)}
+            className={supplierInputClass}
+            style={supplierInputStyle}
+          />
+        </>
+      )}
+    </>
+  );
+}
+
+function resolveSupplierPick(
+  suppliers: BitSupplierProfile[],
+  key: string,
+  customName: string,
+): { supplierId: number | null; supplierName: string } {
+  if (key !== "custom") {
+    const found = suppliers.find((s) => String(s.id) === key);
+    if (found) return { supplierId: found.id, supplierName: found.name };
+  }
+  return { supplierId: null, supplierName: customName.trim() };
+}
+
+/** A two-tap delete button: the first tap arms it ("Tap again
+    to delete"), the second deletes — the in-page replacement
+    for a confirm dialog. */
+function SupplierDeleteButton({
+  label,
+  confirmKey,
+  armedKey,
+  onArm,
+  onDelete,
+  pending,
+}: {
+  label: string;
+  confirmKey: string;
+  armedKey: string | null;
+  onArm: (key: string | null) => void;
+  onDelete: () => void;
+  pending: boolean;
+}) {
+  const armed = armedKey === confirmKey;
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      disabled={pending}
+      onClick={() => {
+        if (armed) {
+          onArm(null);
+          onDelete();
+        } else {
+          onArm(confirmKey);
+        }
+      }}
+      className="shrink-0 rounded-full px-3 py-1.5 text-xs font-bold disabled:opacity-60"
+      style={
+        armed
+          ? { backgroundColor: "var(--red)", color: "#ffffff" }
+          : {
+              backgroundColor: "var(--surface-alt)",
+              color: "var(--text)",
+            }
+      }
+    >
+      {armed ? "Tap again to delete" : "Delete"}
+    </button>
+  );
+}
+
+/** The Suppliers tab's price-fluctuation section: the dated
+    price log, newest first, each entry showing its change from
+    the previous entry for the same supplier + item when there
+    is one — up in red, down in green, so a creeping price
+    reads at a glance. */
+function SupplierPricesSection({
+  business,
+  suppliers,
+  prices,
+  items,
+}: {
+  business: BitBusiness;
+  suppliers: BitSupplierProfile[];
+  prices: BitSupplierPriceRow[];
+  items: BitItem[];
+}) {
+  const queryClient = useQueryClient();
+  const [confirmKey, setConfirmKey] = useState<string | null>(null);
+  const [formOpen, setFormOpen] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [form, setForm] = useState({
+    supplierKey: "custom",
+    customName: "",
+    itemName: "",
+    price: "",
+    unit: "units",
+    recordedDate: todayKeyInZone(),
+    note: "",
+  });
+  const addPrice = useMutation({
+    mutationFn: async (input: {
+      supplierId: number | null;
+      supplierName: string;
+      itemName: string;
+      price: number;
+      unit: string;
+      recordedDate: string;
+      note: string | null;
+    }) => await api.addBitSupplierPrice({ businessId: business.id, ...input }),
+    onSuccess: (res) => {
+      if (res.ok) {
+        setFormOpen(false);
+        setError(null);
+        setForm({
+          supplierKey:
+            suppliers.length > 0 ? String(suppliers[0]?.id ?? "custom") : "custom",
+          customName: "",
+          itemName: "",
+          price: "",
+          unit: "units",
+          recordedDate: todayKeyInZone(),
+          note: "",
+        });
+        void queryClient.invalidateQueries({ queryKey: ["bit-suppliers"] });
+      } else {
+        setError(res.error ?? "That price couldn't be recorded.");
+      }
+    },
+    onError: () => setError("That price couldn't be recorded. Try again."),
+  });
+  const deletePrice = useMutation({
+    mutationFn: async (id: number) =>
+      await api.deleteBitSupplierPrice({ businessId: business.id, id }),
+    onSuccess: () =>
+      void queryClient.invalidateQueries({ queryKey: ["bit-suppliers"] }),
+    onError: () => setError("That price entry couldn't be deleted."),
+  });
+
+  // Previous entry per supplier + item, for the change chips:
+  // walk the log oldest-first and remember each group's last
+  // price before the current entry.
+  const previousById = new Map<number, BitSupplierPriceRow>();
+  const lastByGroup = new Map<string, BitSupplierPriceRow>();
+  const chronological = [...prices].sort((a, b) =>
+    a.recordedDate === b.recordedDate
+      ? a.id - b.id
+      : a.recordedDate < b.recordedDate
+        ? -1
+        : 1,
+  );
+  for (const p of chronological) {
+    const group = `${p.supplierName.trim().toLowerCase()}::${p.itemName.trim().toLowerCase()}`;
+    const prev = lastByGroup.get(group);
+    if (prev) previousById.set(p.id, prev);
+    lastByGroup.set(group, p);
+  }
+
+  return (
+    <section
+      aria-label="Price fluctuations"
+      className="rounded-3xl border p-4"
+      style={{
+        borderColor: "var(--border)",
+        backgroundColor: "var(--surface)",
+      }}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <h4 className="text-base font-bold">Price fluctuations</h4>
+        <button
+          type="button"
+          onClick={() => {
+            setError(null);
+            if (!formOpen) {
+              setForm((f) => ({
+                ...f,
+                supplierKey:
+                  suppliers.length > 0
+                    ? String(suppliers[0]?.id ?? "custom")
+                    : "custom",
+              }));
+            }
+            setFormOpen((v) => !v);
+          }}
+          className="shrink-0 rounded-full px-3 py-1.5 text-xs font-bold"
+          style={{
+            backgroundColor: "var(--surface-alt)",
+            color: "var(--text)",
+          }}
+        >
+          {formOpen ? "Close" : "Record price"}
+        </button>
+      </div>
+      <p className="mt-0.5 text-sm text-[var(--dim)]">
+        Each price you record is kept with its date — the change from the
+        last price for the same item shows beside it.
+      </p>
+      {formOpen && (
+        <form
+          aria-label="Record a supplier price"
+          className="mt-2 rounded-2xl p-3"
+          style={{ backgroundColor: "var(--surface-alt)" }}
+          onSubmit={(e) => {
+            e.preventDefault();
+            const pick = resolveSupplierPick(
+              suppliers,
+              form.supplierKey,
+              form.customName,
+            );
+            if (!pick.supplierName) {
+              setError("Name the supplier for this price.");
+              return;
+            }
+            if (!form.itemName.trim()) {
+              setError("Name the item this price is for.");
+              return;
+            }
+            const price = Number(form.price);
+            if (form.price.trim() === "" || Number.isNaN(price) || price < 0) {
+              setError("Enter the price as a number.");
+              return;
+            }
+            if (!form.recordedDate) {
+              setError("Pick the date this price was seen.");
+              return;
+            }
+            addPrice.mutate({
+              supplierId: pick.supplierId,
+              supplierName: pick.supplierName,
+              itemName: form.itemName,
+              price,
+              unit: form.unit.trim() ? form.unit : "units",
+              recordedDate: form.recordedDate,
+              note: form.note.trim() ? form.note : null,
+            });
+          }}
+        >
+          <SupplierPicker
+            idPrefix="price"
+            suppliers={suppliers}
+            value={form.supplierKey}
+            customName={form.customName}
+            onChange={(key) => setForm({ ...form, supplierKey: key })}
+            onCustomNameChange={(name) =>
+              setForm({ ...form, customName: name })
+            }
+          />
+          <label className={supplierLabelClass} htmlFor="price-item">
+            Item
+          </label>
+          <input
+            {...FIELDS.addBitSupplierPrice.itemName}
+            id="price-item"
+            list="supplier-price-items"
+            value={form.itemName}
+            onChange={(e) => setForm({ ...form, itemName: e.target.value })}
+            className={supplierInputClass}
+            style={supplierInputStyle}
+          />
+          <datalist id="supplier-price-items">
+            {items.map((it) => (
+              <option key={it.id} value={it.name} />
+            ))}
+          </datalist>
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className={supplierLabelClass} htmlFor="price-value">
+                Price
+              </label>
+              <input
+                {...FIELDS.addBitSupplierPrice.price}
+                id="price-value"
+                type="text"
+                inputMode="decimal"
+                value={form.price}
+                onChange={(e) => setForm({ ...form, price: e.target.value })}
+                className={supplierInputClass}
+                style={supplierInputStyle}
+              />
+            </div>
+            <div>
+              <label className={supplierLabelClass} htmlFor="price-unit">
+                Per (unit)
+              </label>
+              <input
+                {...FIELDS.addBitSupplierPrice.unit}
+                id="price-unit"
+                value={form.unit}
+                onChange={(e) => setForm({ ...form, unit: e.target.value })}
+                className={supplierInputClass}
+                style={supplierInputStyle}
+              />
+            </div>
+          </div>
+          <label className={supplierLabelClass} htmlFor="price-date">
+            Date seen
+          </label>
+          <input
+            {...FIELDS.addBitSupplierPrice.recordedDate}
+            id="price-date"
+            type="date"
+            value={form.recordedDate}
+            onChange={(e) =>
+              setForm({ ...form, recordedDate: e.target.value })
+            }
+            className={supplierInputClass}
+            style={supplierInputStyle}
+          />
+          <label className={supplierLabelClass} htmlFor="price-note">
+            Note (optional)
+          </label>
+          <input
+            {...FIELDS.addBitSupplierPrice.note}
+            id="price-note"
+            value={form.note}
+            onChange={(e) => setForm({ ...form, note: e.target.value })}
+            className={supplierInputClass}
+            style={supplierInputStyle}
+          />
+          {error && (
+            <p
+              role="alert"
+              className="mt-2 text-sm font-semibold text-[var(--red)]"
+            >
+              {error}
+            </p>
+          )}
+          <button
+            type="submit"
+            disabled={addPrice.isPending}
+            className="mt-3 w-full rounded-full px-4 py-2.5 text-sm font-bold disabled:opacity-60"
+            style={{
+              backgroundColor: "var(--accent)",
+              color: "var(--accent-text)",
+            }}
+          >
+            {addPrice.isPending ? "Saving…" : "Record price"}
+          </button>
+        </form>
+      )}
+      {!formOpen && error && (
+        <p
+          role="alert"
+          className="mt-2 text-sm font-semibold text-[var(--red)]"
+        >
+          {error}
+        </p>
+      )}
+      {prices.length === 0 ? (
+        <p className="mt-2 text-sm text-[var(--dim)]">
+          No prices recorded yet. Record a price each time one changes and
+          the movement shows here.
+        </p>
+      ) : (
+        <ul className="mt-2 flex flex-col">
+          {prices.map((p) => {
+            const prev = previousById.get(p.id);
+            const diff = prev ? p.price - prev.price : null;
+            const pct =
+              prev && prev.price > 0
+                ? ((p.price - prev.price) / prev.price) * 100
+                : null;
+            return (
+              <li
+                key={p.id}
+                className="border-b py-2.5 last:border-b-0"
+                style={{ borderColor: "var(--border)" }}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <p className="min-w-0 text-sm font-semibold">
+                    {p.itemName}
+                    <span className="font-normal text-[var(--dim)]">
+                      {" "}
+                      · {p.supplierName} · {formatExpiryDate(p.recordedDate)}
+                    </span>
+                  </p>
+                  <span className="shrink-0 text-sm font-bold">
+                    {fmtMoney(p.price)}
+                    <span className="font-normal text-[var(--dim)]">
+                      {" "}
+                      / {p.unit}
+                    </span>
+                  </span>
+                </div>
+                {diff != null && pct != null && diff !== 0 && (
+                  <p
+                    className="mt-0.5 text-xs font-bold"
+                    style={{
+                      color: diff > 0 ? "var(--red)" : "var(--ok-text)",
+                    }}
+                  >
+                    {diff > 0 ? "▲" : "▼"} {fmtMoney(Math.abs(diff))} (
+                    {pct > 0 ? "+" : ""}
+                    {pct.toFixed(1)}%) since {fmtMoney(prev?.price ?? 0)} on{" "}
+                    {formatExpiryDate(prev?.recordedDate ?? p.recordedDate)}
+                  </p>
+                )}
+                {diff === 0 && (
+                  <p className="mt-0.5 text-xs text-[var(--dim)]">
+                    Unchanged since the last recorded price.
+                  </p>
+                )}
+                {p.note && <p className="mt-0.5 text-sm">{p.note}</p>}
+                <div className="mt-1.5">
+                  <SupplierDeleteButton
+                    label={`Delete the ${p.itemName} price from ${p.recordedDate}`}
+                    confirmKey={`price:${p.id}`}
+                    armedKey={confirmKey}
+                    onArm={setConfirmKey}
+                    onDelete={() => deletePrice.mutate(p.id)}
+                    pending={deletePrice.isPending}
+                  />
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+/** The Suppliers tab's sale-scans section: dated sale / offer
+    observations recorded against a supplier, with the saving
+    against the regular price when both were noted. */
+function SupplierSaleScansSection({
+  business,
+  suppliers,
+  saleScans,
+  items,
+}: {
+  business: BitBusiness;
+  suppliers: BitSupplierProfile[];
+  saleScans: BitSupplierScanRow[];
+  items: BitItem[];
+}) {
+  const queryClient = useQueryClient();
+  const [confirmKey, setConfirmKey] = useState<string | null>(null);
+  const [formOpen, setFormOpen] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [form, setForm] = useState({
+    supplierKey: "custom",
+    customName: "",
+    title: "",
+    itemName: "",
+    salePrice: "",
+    regularPrice: "",
+    validFrom: "",
+    validTo: "",
+    note: "",
+  });
+  const addScan = useMutation({
+    mutationFn: async (input: {
+      supplierId: number | null;
+      supplierName: string;
+      itemName: string | null;
+      title: string;
+      salePrice: number | null;
+      regularPrice: number | null;
+      validFrom: string | null;
+      validTo: string | null;
+      note: string | null;
+    }) =>
+      await api.addBitSupplierSaleScan({ businessId: business.id, ...input }),
+    onSuccess: (res) => {
+      if (res.ok) {
+        setFormOpen(false);
+        setError(null);
+        setForm({
+          supplierKey:
+            suppliers.length > 0 ? String(suppliers[0]?.id ?? "custom") : "custom",
+          customName: "",
+          title: "",
+          itemName: "",
+          salePrice: "",
+          regularPrice: "",
+          validFrom: "",
+          validTo: "",
+          note: "",
+        });
+        void queryClient.invalidateQueries({ queryKey: ["bit-suppliers"] });
+      } else {
+        setError(res.error ?? "That sale scan couldn't be saved.");
+      }
+    },
+    onError: () => setError("That sale scan couldn't be saved. Try again."),
+  });
+  const deleteScan = useMutation({
+    mutationFn: async (id: number) =>
+      await api.deleteBitSupplierSaleScan({ businessId: business.id, id }),
+    onSuccess: () =>
+      void queryClient.invalidateQueries({ queryKey: ["bit-suppliers"] }),
+    onError: () => setError("That sale scan couldn't be deleted."),
+  });
+  const parseMoney = (v: string): number | null => {
+    if (v.trim() === "") return null;
+    const n = Number(v);
+    return Number.isNaN(n) || n < 0 ? Number.NaN : n;
+  };
+
+  return (
+    <section
+      aria-label="Sale scans"
+      className="rounded-3xl border p-4"
+      style={{
+        borderColor: "var(--border)",
+        backgroundColor: "var(--surface)",
+      }}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <h4 className="text-base font-bold">Sale scans</h4>
+        <button
+          type="button"
+          onClick={() => {
+            setError(null);
+            if (!formOpen) {
+              setForm((f) => ({
+                ...f,
+                supplierKey:
+                  suppliers.length > 0
+                    ? String(suppliers[0]?.id ?? "custom")
+                    : "custom",
+              }));
+            }
+            setFormOpen((v) => !v);
+          }}
+          className="shrink-0 rounded-full px-3 py-1.5 text-xs font-bold"
+          style={{
+            backgroundColor: "var(--surface-alt)",
+            color: "var(--text)",
+          }}
+        >
+          {formOpen ? "Close" : "Record sale scan"}
+        </button>
+      </div>
+      <p className="mt-0.5 text-sm text-[var(--dim)]">
+        Sales and offers you spot from a supplier — a flyer, a rep&rsquo;s
+        sheet, their site — kept with the dates they run.
+      </p>
+      {formOpen && (
+        <form
+          aria-label="Record a sale scan"
+          className="mt-2 rounded-2xl p-3"
+          style={{ backgroundColor: "var(--surface-alt)" }}
+          onSubmit={(e) => {
+            e.preventDefault();
+            const pick = resolveSupplierPick(
+              suppliers,
+              form.supplierKey,
+              form.customName,
+            );
+            if (!pick.supplierName) {
+              setError("Name the supplier this sale is from.");
+              return;
+            }
+            if (!form.title.trim()) {
+              setError("Give the sale a title — what is on offer.");
+              return;
+            }
+            const salePrice = parseMoney(form.salePrice);
+            const regularPrice = parseMoney(form.regularPrice);
+            if (
+              (salePrice != null && Number.isNaN(salePrice)) ||
+              (regularPrice != null && Number.isNaN(regularPrice))
+            ) {
+              setError("Prices need to be numbers, or left blank.");
+              return;
+            }
+            addScan.mutate({
+              supplierId: pick.supplierId,
+              supplierName: pick.supplierName,
+              itemName: form.itemName.trim() ? form.itemName : null,
+              title: form.title,
+              salePrice,
+              regularPrice,
+              validFrom: form.validFrom || null,
+              validTo: form.validTo || null,
+              note: form.note.trim() ? form.note : null,
+            });
+          }}
+        >
+          <SupplierPicker
+            idPrefix="scan"
+            suppliers={suppliers}
+            value={form.supplierKey}
+            customName={form.customName}
+            onChange={(key) => setForm({ ...form, supplierKey: key })}
+            onCustomNameChange={(name) =>
+              setForm({ ...form, customName: name })
+            }
+          />
+          <label className={supplierLabelClass} htmlFor="scan-title">
+            What&rsquo;s on sale
+          </label>
+          <input
+            {...FIELDS.addBitSupplierSaleScan.title}
+            id="scan-title"
+            value={form.title}
+            onChange={(e) => setForm({ ...form, title: e.target.value })}
+            className={supplierInputClass}
+            style={supplierInputStyle}
+          />
+          <label className={supplierLabelClass} htmlFor="scan-item">
+            Item (optional)
+          </label>
+          <input
+            {...FIELDS.addBitSupplierSaleScan.itemName}
+            id="scan-item"
+            list="supplier-scan-items"
+            value={form.itemName}
+            onChange={(e) => setForm({ ...form, itemName: e.target.value })}
+            className={supplierInputClass}
+            style={supplierInputStyle}
+          />
+          <datalist id="supplier-scan-items">
+            {items.map((it) => (
+              <option key={it.id} value={it.name} />
+            ))}
+          </datalist>
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className={supplierLabelClass} htmlFor="scan-sale-price">
+                Sale price (optional)
+              </label>
+              <input
+                {...FIELDS.addBitSupplierSaleScan.salePrice}
+                id="scan-sale-price"
+                type="text"
+                inputMode="decimal"
+                value={form.salePrice}
+                onChange={(e) =>
+                  setForm({ ...form, salePrice: e.target.value })
+                }
+                className={supplierInputClass}
+                style={supplierInputStyle}
+              />
+            </div>
+            <div>
+              <label
+                className={supplierLabelClass}
+                htmlFor="scan-regular-price"
+              >
+                Regular price (optional)
+              </label>
+              <input
+                {...FIELDS.addBitSupplierSaleScan.regularPrice}
+                id="scan-regular-price"
+                type="text"
+                inputMode="decimal"
+                value={form.regularPrice}
+                onChange={(e) =>
+                  setForm({ ...form, regularPrice: e.target.value })
+                }
+                className={supplierInputClass}
+                style={supplierInputStyle}
+              />
+            </div>
+            <div>
+              <label className={supplierLabelClass} htmlFor="scan-from">
+                Runs from (optional)
+              </label>
+              <input
+                {...FIELDS.addBitSupplierSaleScan.validFrom}
+                id="scan-from"
+                type="date"
+                value={form.validFrom}
+                onChange={(e) =>
+                  setForm({ ...form, validFrom: e.target.value })
+                }
+                className={supplierInputClass}
+                style={supplierInputStyle}
+              />
+            </div>
+            <div>
+              <label className={supplierLabelClass} htmlFor="scan-to">
+                Runs to (optional)
+              </label>
+              <input
+                {...FIELDS.addBitSupplierSaleScan.validTo}
+                id="scan-to"
+                type="date"
+                value={form.validTo}
+                onChange={(e) => setForm({ ...form, validTo: e.target.value })}
+                className={supplierInputClass}
+                style={supplierInputStyle}
+              />
+            </div>
+          </div>
+          <label className={supplierLabelClass} htmlFor="scan-note">
+            Note — where you saw it (optional)
+          </label>
+          <input
+            {...FIELDS.addBitSupplierSaleScan.note}
+            id="scan-note"
+            value={form.note}
+            onChange={(e) => setForm({ ...form, note: e.target.value })}
+            className={supplierInputClass}
+            style={supplierInputStyle}
+          />
+          {error && (
+            <p
+              role="alert"
+              className="mt-2 text-sm font-semibold text-[var(--red)]"
+            >
+              {error}
+            </p>
+          )}
+          <button
+            type="submit"
+            disabled={addScan.isPending}
+            className="mt-3 w-full rounded-full px-4 py-2.5 text-sm font-bold disabled:opacity-60"
+            style={{
+              backgroundColor: "var(--accent)",
+              color: "var(--accent-text)",
+            }}
+          >
+            {addScan.isPending ? "Saving…" : "Record sale scan"}
+          </button>
+        </form>
+      )}
+      {!formOpen && error && (
+        <p
+          role="alert"
+          className="mt-2 text-sm font-semibold text-[var(--red)]"
+        >
+          {error}
+        </p>
+      )}
+      {saleScans.length === 0 ? (
+        <p className="mt-2 text-sm text-[var(--dim)]">
+          No sale scans recorded yet.
+        </p>
+      ) : (
+        <ul className="mt-2 flex flex-col">
+          {saleScans.map((s) => {
+            const savingPct =
+              s.salePrice != null &&
+              s.regularPrice != null &&
+              s.regularPrice > 0 &&
+              s.salePrice < s.regularPrice
+                ? ((s.regularPrice - s.salePrice) / s.regularPrice) * 100
+                : null;
+            return (
+              <li
+                key={s.id}
+                className="border-b py-2.5 last:border-b-0"
+                style={{ borderColor: "var(--border)" }}
+              >
+                <p className="text-sm font-semibold">
+                  {s.title}
+                  <span className="font-normal text-[var(--dim)]">
+                    {" "}
+                    · {s.supplierName}
+                    {s.itemName ? ` · ${s.itemName}` : ""}
+                  </span>
+                </p>
+                {(s.salePrice != null || s.regularPrice != null) && (
+                  <p className="mt-0.5 text-sm">
+                    {s.salePrice != null && (
+                      <span className="font-bold">{fmtMoney(s.salePrice)}</span>
+                    )}
+                    {s.regularPrice != null && (
+                      <span className="text-[var(--dim)]">
+                        {" "}
+                        (regular {fmtMoney(s.regularPrice)})
+                      </span>
+                    )}
+                    {savingPct != null && (
+                      <span
+                        className="font-bold"
+                        style={{ color: "var(--ok-text)" }}
+                      >
+                        {" "}
+                        · save {savingPct.toFixed(0)}%
+                      </span>
+                    )}
+                  </p>
+                )}
+                {(s.validFrom || s.validTo) && (
+                  <p className="mt-0.5 text-xs text-[var(--dim)]">
+                    {s.validFrom
+                      ? formatExpiryDate(s.validFrom)
+                      : "…"}
+                    {" – "}
+                    {s.validTo ? formatExpiryDate(s.validTo) : "…"}
+                  </p>
+                )}
+                {s.note && <p className="mt-0.5 text-sm">{s.note}</p>}
+                <div className="mt-1.5">
+                  <SupplierDeleteButton
+                    label={`Delete the sale scan ${s.title}`}
+                    confirmKey={`scan:${s.id}`}
+                    armedKey={confirmKey}
+                    onArm={setConfirmKey}
+                    onDelete={() => deleteScan.mutate(s.id)}
+                    pending={deleteScan.isPending}
+                  />
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+/** The lesser supplier email (Derek, 2026-12-10): opened by
+    the Email button on a supplier's card in the Suppliers &
+    Orders tab. Deliberately NOT the order email — no order
+    list, no quantities, no on-hand figures: just the
+    recipient from the profile, a plain subject, and a short
+    message that opens with the profile's contact greeting
+    and closes with the business sign-off, with room between
+    for whatever the user writes. The order-specific email
+    (the full order list) lives in the Inventory Checks tab's
+    Suppliers section, where ordering follows the check. */
+function SupplierSimpleEmailPopup({
+  business,
+  supplier,
+  onClose,
+}: {
+  business: BitBusiness;
+  supplier: BitSupplierProfile;
+  onClose: () => void;
+}) {
+  const [to, setTo] = useState(supplier.email ?? "");
+  const [subject, setSubject] = useState(
+    `Message from ${business.name}`,
+  );
+  const [body, setBody] = useState(
+    [
+      supplier.contactName?.trim()
+        ? `Hello ${supplier.contactName.trim()},`
+        : "Hello,",
+      "",
+      "",
+      "Thanks,",
+      `${business.name} · sent from BIT — Business Inventory Tracker`,
+    ].join("\n"),
+  );
+  const [copied, setCopied] = useState(false);
+  const [sendWarn, setSendWarn] = useState(false);
+  // Recipient literal, subject/body encoded — the same
+  // mailto rule as the Orders composer above: an encoded
+  // address (%40 for @) is not a valid mailto address and
+  // the phone's mail handoff silently opens nothing.
+  const mailto = `mailto:${to.trim()}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+
+  async function copyText() {
+    try {
+      await navigator.clipboard.writeText(
+        `To: ${to}\nSubject: ${subject}\n\n${body}`,
+      );
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2500);
+    } catch {
+      setCopied(false);
+    }
+  }
+
+  return (
+    <TopPopupShell onBackdropClick={onClose}>
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Email to ${supplier.name}`}
+        className="w-full max-w-md rounded-2xl border p-4"
+        style={{
+          borderColor: "var(--border)",
+          backgroundColor: "var(--surface)",
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="mb-3 flex items-start justify-between gap-2">
+          <h3 className="text-base font-bold">
+            Email — {supplier.name}
+          </h3>
+          <button
+            type="button"
+            aria-label="Close email"
+            onClick={onClose}
+            className="-mr-2 -mt-2 flex h-12 w-12 shrink-0 items-center justify-center rounded-full text-xl leading-none"
+            style={{ color: "var(--dim)" }}
+          >
+            ✕
+          </button>
+        </div>
+        <p className="mb-3 text-sm text-[var(--dim)]">
+          A short message to {supplier.name} — no order list in
+          it. To place an order, use the Order email button in
+          the Suppliers section of Inventory Checks, which
+          includes their items and quantities.
+        </p>
+        <div className="flex flex-col gap-2">
+          <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
+            To
+            <input
+              type="email"
+              value={to}
+              aria-label={`Email recipient for ${supplier.name}`}
+              onChange={(e) => {
+                setTo(e.target.value);
+                setSendWarn(false);
+              }}
+              className="rounded-lg border px-2 py-1.5 text-sm font-normal text-[var(--text)]"
+              style={{
+                borderColor: "var(--border)",
+                backgroundColor: "var(--surface)",
+              }}
+              autoComplete="off"
+            />
+          </label>
+          <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
+            Subject
+            <input
+              value={subject}
+              aria-label={`Email subject for ${supplier.name}`}
+              onChange={(e) => setSubject(e.target.value)}
+              className="rounded-lg border px-2 py-1.5 text-sm font-normal text-[var(--text)]"
+              style={{
+                borderColor: "var(--border)",
+                backgroundColor: "var(--surface)",
+              }}
+              autoComplete="off"
+            />
+          </label>
+          <label className="flex flex-col gap-0.5 text-xs font-semibold text-[var(--dim)]">
+            Message
+            <textarea
+              value={body}
+              aria-label={`Email message for ${supplier.name}`}
+              onChange={(e) => setBody(e.target.value)}
+              rows={8}
+              className="rounded-lg border px-2 py-1.5 text-sm font-normal text-[var(--text)]"
+              style={{
+                borderColor: "var(--border)",
+                backgroundColor: "var(--surface)",
+              }}
+            />
+          </label>
+        </div>
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          {/* The share-sheet send — the 226 connection (see
+              ShareSheetEmailButton): the sheet's Mail button
+              opens the mail composer with this message in it.
+              An empty recipient warns instead of sending, as
+              the mailto version did. */}
+          <ShareSheetEmailButton
+            to={to}
+            subject={subject}
+            body={body}
+            mailto={mailto}
+            label="Open in email app"
+            blocked={to.trim() === ""}
+            onBlocked={() => setSendWarn(true)}
+          />
+          <button
+            type="button"
+            className="rounded-full px-4 py-2 text-sm font-bold"
+            style={{
+              backgroundColor: "var(--surface-alt)",
+              color: "var(--text)",
+            }}
+            onClick={() => void copyText()}
+          >
+            Copy email text
+          </button>
+          {copied && (
+            <span className="text-sm font-bold text-[var(--ok-text)]">
+              Copied ✓
+            </span>
+          )}
+        </div>
+        {sendWarn && (
+          <p
+            role="alert"
+            className="mt-2 text-sm font-semibold text-[var(--red)]"
+          >
+            The recipient (To) field is empty — add the email
+            address to send to first.
+          </p>
+        )}
+      </div>
+    </TopPopupShell>
+  );
+}
+
+/** The Suppliers & Orders tab for a non-requisition business
+    (Derek, 2026-12-10): owns the LESSER email target — each
+    supplier card's Email button names its supplier here, and
+    the short email composer (SupplierSimpleEmailPopup)
+    renders over the tab. The order-specific email used to
+    live here; it moved to the Inventory Checks tab's
+    Suppliers section, where ordering follows the check, so
+    this tab no longer carries an order section or an Orders
+    email header button for these businesses. */
+function SuppliersWithOrderEmail({
+  business,
+  items,
+}: {
+  business: BitBusiness;
+  items: BitItem[];
+}) {
+  const [emailTarget, setEmailTarget] =
+    useState<BitSupplierProfile | null>(null);
+  return (
+    <>
+      <SuppliersTab
+        business={business}
+        items={items}
+        onSupplierEmail={(s) => setEmailTarget(s)}
+      />
+      {emailTarget && (
+        <SupplierSimpleEmailPopup
+          business={business}
+          supplier={emailTarget}
+          onClose={() => setEmailTarget(null)}
+        />
+      )}
+    </>
+  );
+}
+
+function SuppliersTab({
+  business,
+  items,
+  orderSection,
+  headerAction,
+  onSupplierEmail,
+}: {
+  business: BitBusiness;
+  items: BitItem[];
+  /** The ordering workflow folded in from the old Orders
+      tab (Derek, 2026-12-07): Requisitions for a requisition
+      business — rendered below the supplier profiles, above
+      Orders & deliveries. Non-requisition businesses pass
+      nothing since the order email moved to the Inventory
+      Checks tab's Suppliers section (Derek, 2026-12-10). */
+  orderSection?: ReactNode;
+  /** An extra header button rendered to the LEFT of Add
+      supplier. Nothing passes one anymore — the Orders email
+      header button left with the order email's move to
+      Inventory Checks (Derek, 2026-12-10) — the slot stays
+      for symmetry with the header row's layout. */
+  headerAction?: ReactNode;
+  /** When set (non-requisition businesses only), every
+      supplier profile card carries its own Email button
+      (Derek, 2026-12-10): a supplier WITH an email on their
+      profile is handed to this callback, which opens the
+      LESSER email composer — a short general message, no
+      order list (the order-specific email lives in the
+      Inventory Checks tab's Suppliers section); a supplier
+      WITHOUT one gets this tab's own prompt to add the
+      address to their profile first. Requisition businesses
+      pass nothing and get no buttons. */
+  onSupplierEmail?: (supplier: BitSupplierProfile) => void;
+}) {
+  const queryClient = useQueryClient();
+  const suppliersQuery = useQuery({
+    queryKey: ["bit-suppliers", business.id],
+    queryFn: async () =>
+      await api.getBitSuppliers({ businessId: business.id }),
+  });
+  const data = suppliersQuery.data;
+  const suppliers = data?.suppliers ?? [];
+  const orders = data?.orders ?? [];
+  const invalidateSuppliers = () => {
+    void queryClient.invalidateQueries({ queryKey: ["bit-suppliers"] });
+    void queryClient.invalidateQueries({ queryKey: ["bit"] });
+  };
+
+  const [confirmKey, setConfirmKey] = useState<string | null>(null);
+  // The supplier whose Order email button was tapped while
+  // their profile has no email address on file (Derek,
+  // 2026-12-10): they get a prompt to add the address to the
+  // profile first, never a composer with nowhere to send.
+  const [emailPromptSupplier, setEmailPromptSupplier] =
+    useState<BitSupplierProfile | null>(null);
+  const supplierFormRef = useRef<HTMLFormElement | null>(null);
+
+  // ---- Supplier profile form ----
+  const emptySupplierForm = {
+    name: "",
+    contactName: "",
+    email: "",
+    phone: "",
+    website: "",
+    notes: "",
+  };
+  const [supplierFormOpen, setSupplierFormOpen] = useState(false);
+  const [editingSupplierId, setEditingSupplierId] = useState<number | null>(
+    null,
+  );
+  const [supplierForm, setSupplierForm] = useState(emptySupplierForm);
+  const [supplierError, setSupplierError] = useState<string | null>(null);
+  const saveSupplier = useMutation({
+    mutationFn: async () =>
+      await api.saveBitSupplier({
+        businessId: business.id,
+        id: editingSupplierId,
+        name: supplierForm.name,
+        contactName: supplierForm.contactName.trim()
+          ? supplierForm.contactName
+          : null,
+        email: supplierForm.email.trim() ? supplierForm.email : null,
+        phone: supplierForm.phone.trim() ? supplierForm.phone : null,
+        website: supplierForm.website.trim() ? supplierForm.website : null,
+        notes: supplierForm.notes.trim() ? supplierForm.notes : null,
+        // The lead-time field was removed from this form (Derek,
+        // 2026-12-07); an edit passes the stored value back
+        // unchanged so saving other fields never wipes it.
+        leadTimeDays:
+          editingSupplierId != null
+            ? (suppliers.find((s) => s.id === editingSupplierId)
+                ?.leadTimeDays ?? null)
+            : null,
+      }),
+    onSuccess: (res) => {
+      if (res.ok) {
+        setSupplierFormOpen(false);
+        setEditingSupplierId(null);
+        setSupplierForm(emptySupplierForm);
+        setSupplierError(null);
+        invalidateSuppliers();
+      } else {
+        setSupplierError(res.error ?? "That supplier couldn't be saved.");
+      }
+    },
+    onError: () =>
+      setSupplierError("That supplier couldn't be saved. Try again."),
+  });
+  const addSuggested = useMutation({
+    mutationFn: async (name: string) =>
+      await api.saveBitSupplier({
+        businessId: business.id,
+        id: null,
+        name,
+      }),
+    onSuccess: (res) => {
+      if (res.ok) invalidateSuppliers();
+      else
+        setSupplierError(res.error ?? "That supplier couldn't be added.");
+    },
+    onError: () => setSupplierError("That supplier couldn't be added."),
+  });
+  const deleteSupplier = useMutation({
+    mutationFn: async (id: number) =>
+      await api.deleteBitSupplier({ businessId: business.id, id }),
+    onSuccess: () => invalidateSuppliers(),
+    onError: () => setSupplierError("That supplier couldn't be removed."),
+  });
+
+  /** Opens the supplier form in edit mode for this profile,
+      scrolled into view (the form renders under the header,
+      above the cards) — shared by the card's Edit button and
+      the no-email prompt's "Add email address". */
+  const openEditSupplier = (s: BitSupplierProfile) => {
+    setEditingSupplierId(s.id);
+    setSupplierError(null);
+    setSupplierForm({
+      name: s.name,
+      contactName: s.contactName ?? "",
+      email: s.email ?? "",
+      phone: s.phone ?? "",
+      website: s.website ?? "",
+      notes: s.notes ?? "",
+    });
+    setSupplierFormOpen(true);
+    requestAnimationFrame(() => {
+      supplierFormRef.current?.scrollIntoView({
+        behavior: "smooth",
+        block: "start",
+      });
+    });
+  };
+
+  // ---- Order form ----
+  const emptyOrderForm = {
+    supplierKey: "custom",
+    customName: "",
+    orderDate: todayKeyInZone(),
+    expectedDate: "",
+    deliveredDate: "",
+    status: "ordered" as BitSupplierOrderRow["status"],
+    total: "",
+    notes: "",
+  };
+  const [orderFormOpen, setOrderFormOpen] = useState(false);
+  const [editingOrderId, setEditingOrderId] = useState<number | null>(null);
+  const [orderForm, setOrderForm] = useState(emptyOrderForm);
+  const [orderError, setOrderError] = useState<string | null>(null);
+  const saveOrder = useMutation({
+    mutationFn: async (input: {
+      id: number | null;
+      supplierId: number | null;
+      supplierName: string;
+      orderDate: string;
+      expectedDate: string | null;
+      deliveredDate: string | null;
+      status: BitSupplierOrderRow["status"];
+      total: number | null;
+      notes: string | null;
+    }) => await api.saveBitSupplierOrder({ businessId: business.id, ...input }),
+    onSuccess: (res) => {
+      if (res.ok) {
+        setOrderFormOpen(false);
+        setEditingOrderId(null);
+        setOrderForm({
+          ...emptyOrderForm,
+          supplierKey:
+            suppliers.length > 0 ? String(suppliers[0]?.id ?? "custom") : "custom",
+        });
+        setOrderError(null);
+        invalidateSuppliers();
+      } else {
+        setOrderError(res.error ?? "That order couldn't be saved.");
+      }
+    },
+    onError: () => setOrderError("That order couldn't be saved. Try again."),
+  });
+  const deleteOrder = useMutation({
+    mutationFn: async (id: number) =>
+      await api.deleteBitSupplierOrder({ businessId: business.id, id }),
+    onSuccess: () => invalidateSuppliers(),
+    onError: () => setOrderError("That order couldn't be deleted."),
+  });
+
+  const openNewOrder = () => {
+    setEditingOrderId(null);
+    setOrderError(null);
+    setOrderForm({
+      ...emptyOrderForm,
+      supplierKey:
+        suppliers.length > 0 ? String(suppliers[0]?.id ?? "custom") : "custom",
+    });
+    setOrderFormOpen(true);
+  };
+  const openEditOrder = (o: BitSupplierOrderRow) => {
+    setEditingOrderId(o.id);
+    setOrderError(null);
+    setOrderForm({
+      supplierKey: o.supplierId != null ? String(o.supplierId) : "custom",
+      customName: o.supplierId != null ? "" : o.supplierName,
+      orderDate: o.orderDate,
+      expectedDate: o.expectedDate ?? "",
+      deliveredDate: o.deliveredDate ?? "",
+      status: o.status,
+      total: o.total != null ? String(o.total) : "",
+      notes: o.notes ?? "",
+    });
+    setOrderFormOpen(true);
+  };
+  const submitOrder = () => {
+    const pick = resolveSupplierPick(
+      suppliers,
+      orderForm.supplierKey,
+      orderForm.customName,
+    );
+    if (!pick.supplierName) {
+      setOrderError("Name the supplier for this order.");
+      return;
+    }
+    if (!orderForm.orderDate) {
+      setOrderError("Pick the date the order was placed.");
+      return;
+    }
+    const total =
+      orderForm.total.trim() === "" ? null : Number(orderForm.total);
+    if (total != null && (Number.isNaN(total) || total < 0)) {
+      setOrderError("The order total needs to be a number, or left blank.");
+      return;
+    }
+    saveOrder.mutate({
+      id: editingOrderId,
+      supplierId: pick.supplierId,
+      supplierName: pick.supplierName,
+      orderDate: orderForm.orderDate,
+      expectedDate: orderForm.expectedDate || null,
+      deliveredDate: orderForm.deliveredDate || null,
+      status: orderForm.status,
+      total,
+      notes: orderForm.notes.trim() ? orderForm.notes : null,
+    });
+  };
+
+  const today = todayKeyInZone();
+  const itemsBySupplier = new Map<string, number>();
+  for (const it of items) {
+    const name = it.supplier?.trim().toLowerCase();
+    if (name) itemsBySupplier.set(name, (itemsBySupplier.get(name) ?? 0) + 1);
+  }
+
+  return (
+    <div className="flex flex-col gap-3 pt-3">
+      <div className="flex items-center gap-2">
+        <div className="flex flex-1 items-center gap-2">
+          {headerAction}
+          <button
+            type="button"
+            onClick={() => {
+              setEditingSupplierId(null);
+              setSupplierForm(emptySupplierForm);
+              setSupplierError(null);
+              setSupplierFormOpen((v) => !v);
+            }}
+            className="flex-1 rounded-full px-4 py-2 text-sm font-bold"
+            style={{
+              backgroundColor: "var(--accent)",
+              color: "var(--accent-text)",
+            }}
+          >
+            {supplierFormOpen && editingSupplierId == null
+              ? "Close"
+              : "Add supplier"}
+          </button>
+        </div>
+      </div>
+
+      {suppliersQuery.isPending && (
+        <p className="py-4 text-center text-sm text-[var(--dim)]">
+          Loading suppliers…
+        </p>
+      )}
+      {suppliersQuery.isError && (
+        <p role="alert" className="text-sm font-semibold text-[var(--red)]">
+          Suppliers couldn&rsquo;t load. Please try again.
+        </p>
+      )}
+
+      {/* The add / edit supplier form renders here, directly
+          under the header (Derek, 2026-12-07). The supplier
+          suggestions live inside this form, under the Add
+          supplier button — not on the page itself (Derek,
+          2026-12-07). */}
+      {supplierFormOpen && (
+        <form
+          ref={supplierFormRef}
+          aria-label={
+            editingSupplierId == null ? "Add supplier" : "Edit supplier"
+          }
+          className="rounded-3xl border p-4"
+          style={{
+            borderColor: "var(--border)",
+            backgroundColor: "var(--surface)",
+          }}
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!supplierForm.name.trim()) {
+              setSupplierError("Give the supplier a name.");
+              return;
+            }
+            saveSupplier.mutate();
+          }}
+        >
+          <h4 className="text-base font-bold">
+            {editingSupplierId == null ? "Add supplier" : "Edit supplier"}
+          </h4>
+          {/* Suggestions (Derek, 2026-12-07): supplier names
+              already on inventory items but not on file yet are
+              offered here, inside the Add supplier form — one
+              tap adds one. They no longer sit on the page. */}
+          {editingSupplierId == null &&
+            data &&
+            data.suggestedNames.length > 0 && (
+              <div className="mt-2">
+                <p className="text-sm font-bold">
+                  Named on your items, not on file yet
+                </p>
+                <p className="mt-0.5 text-sm text-[var(--dim)]">
+                  These suppliers already appear on inventory items. Add
+                  one to start keeping its orders, prices and sale scans
+                  here.
+                </p>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {data.suggestedNames.map((name) => (
+                    <button
+                      key={name}
+                      type="button"
+                      disabled={addSuggested.isPending}
+                      onClick={() => addSuggested.mutate(name)}
+                      className="rounded-full px-3 py-1.5 text-sm font-bold disabled:opacity-60"
+                      style={{
+                        backgroundColor: "var(--surface-alt)",
+                        color: "var(--text)",
+                      }}
+                    >
+                      + {name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          <label className={supplierLabelClass} htmlFor="supplier-name">
+            Supplier name
+          </label>
+          <input
+            {...FIELDS.saveBitSupplier.name}
+            id="supplier-name"
+            value={supplierForm.name}
+            onChange={(e) =>
+              setSupplierForm({ ...supplierForm, name: e.target.value })
+            }
+            className={supplierInputClass}
+            style={supplierInputStyle}
+          />
+          <label className={supplierLabelClass} htmlFor="supplier-contact">
+            Contact name (optional)
+          </label>
+          <input
+            {...FIELDS.saveBitSupplier.contactName}
+            id="supplier-contact"
+            value={supplierForm.contactName}
+            onChange={(e) =>
+              setSupplierForm({
+                ...supplierForm,
+                contactName: e.target.value,
+              })
+            }
+            className={supplierInputClass}
+            style={supplierInputStyle}
+          />
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className={supplierLabelClass} htmlFor="supplier-email">
+                Email (optional)
+              </label>
+              <input
+                {...FIELDS.saveBitSupplier.email}
+                id="supplier-email"
+                type="email"
+                value={supplierForm.email}
+                onChange={(e) =>
+                  setSupplierForm({ ...supplierForm, email: e.target.value })
+                }
+                className={supplierInputClass}
+                style={supplierInputStyle}
+              />
+            </div>
+            <div>
+              <label className={supplierLabelClass} htmlFor="supplier-phone">
+                Phone (optional)
+              </label>
+              <input
+                {...FIELDS.saveBitSupplier.phone}
+                id="supplier-phone"
+                type="tel"
+                value={supplierForm.phone}
+                onChange={(e) =>
+                  setSupplierForm({ ...supplierForm, phone: e.target.value })
+                }
+                className={supplierInputClass}
+                style={supplierInputStyle}
+              />
+            </div>
+          </div>
+          <label className={supplierLabelClass} htmlFor="supplier-website">
+            Website (optional)
+          </label>
+          <input
+            {...FIELDS.saveBitSupplier.website}
+            id="supplier-website"
+            value={supplierForm.website}
+            onChange={(e) =>
+              setSupplierForm({ ...supplierForm, website: e.target.value })
+            }
+            className={supplierInputClass}
+            style={supplierInputStyle}
+          />
+          <label className={supplierLabelClass} htmlFor="supplier-notes">
+            Notes (optional)
+          </label>
+          <textarea
+            {...FIELDS.saveBitSupplier.notes}
+            id="supplier-notes"
+            value={supplierForm.notes}
+            onChange={(e) =>
+              setSupplierForm({ ...supplierForm, notes: e.target.value })
+            }
+            className={supplierInputClass}
+            style={supplierInputStyle}
+            rows={2}
+          />
+          {supplierError && (
+            <p
+              role="alert"
+              className="mt-2 text-sm font-semibold text-[var(--red)]"
+            >
+              {supplierError}
+            </p>
+          )}
+          <button
+            type="submit"
+            disabled={saveSupplier.isPending}
+            className="mt-3 w-full rounded-full px-4 py-2.5 text-sm font-bold disabled:opacity-60"
+            style={{
+              backgroundColor: "var(--accent)",
+              color: "var(--accent-text)",
+            }}
+          >
+            {saveSupplier.isPending
+              ? "Saving…"
+              : editingSupplierId == null
+                ? "Add supplier"
+                : "Save supplier"}
+          </button>
+        </form>
+      )}
+      {!supplierFormOpen && supplierError && (
+        <p role="alert" className="text-sm font-semibold text-[var(--red)]">
+          {supplierError}
+        </p>
+      )}
+
+      {/* The suggestions no longer render on the page: they
+          live inside the Add supplier form above (Derek,
+          2026-12-07). */}
+
+      {data && suppliers.length === 0 && data.suggestedNames.length === 0 && (
+        <div
+          className="rounded-3xl border p-4 text-center"
+          style={{
+            borderColor: "var(--border)",
+            backgroundColor: "var(--surface)",
+          }}
+        >
+          <p className="text-base font-bold">No suppliers on file yet</p>
+          <p className="mt-1 text-sm text-[var(--dim)]">
+            Add the suppliers this business orders from, then keep their
+            order dates, delivery dates, price changes and sale scans
+            here.
+          </p>
+        </div>
+      )}
+
+      {suppliers.map((s) => {
+        const itemCount =
+          itemsBySupplier.get(s.name.trim().toLowerCase()) ?? 0;
+        const supplierOrders = orders.filter(
+          (o) => o.supplierId === s.id || o.supplierName === s.name,
+        );
+        const openOrders = supplierOrders.filter(
+          (o) => o.status === "ordered" || o.status === "in_transit",
+        ).length;
+        const lastOrder = supplierOrders[0];
+        return (
+          <section
+            key={s.id}
+            aria-label={`Supplier ${s.name}`}
+            className="rounded-3xl border p-4"
+            style={{
+              borderColor: "var(--border)",
+              backgroundColor: "var(--surface)",
+            }}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <h4 className="text-base font-bold">{s.name}</h4>
+                <p className="text-sm text-[var(--dim)]">
+                  {itemCount} item{itemCount === 1 ? "" : "s"} supplied
+                  {s.leadTimeDays != null
+                    ? ` · usually ${s.leadTimeDays} day${s.leadTimeDays === 1 ? "" : "s"} lead time`
+                    : ""}
+                </p>
+              </div>
+              <div className="flex shrink-0 gap-1.5">
+                <button
+                  type="button"
+                  aria-label={`Edit ${s.name}`}
+                  onClick={() => openEditSupplier(s)}
+                  className="rounded-full px-3 py-1.5 text-xs font-bold"
+                  style={{
+                    backgroundColor: "var(--surface-alt)",
+                    color: "var(--text)",
+                  }}
+                >
+                  Edit
+                </button>
+                <SupplierDeleteButton
+                  label={`Delete supplier ${s.name}`}
+                  confirmKey={`supplier:${s.id}`}
+                  armedKey={confirmKey}
+                  onArm={setConfirmKey}
+                  onDelete={() => deleteSupplier.mutate(s.id)}
+                  pending={deleteSupplier.isPending}
+                />
+              </div>
+            </div>
+            {(s.contactName || s.email || s.phone) && (
+              <p className="mt-1 text-sm">
+                {[s.contactName, s.email, s.phone]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </p>
+            )}
+            {s.website && (
+              <p className="mt-0.5 text-sm">
+                <a
+                  href={
+                    s.website.startsWith("http")
+                      ? s.website
+                      : `https://${s.website}`
+                  }
+                  target="_blank"
+                  rel="noreferrer"
+                  className="font-semibold underline"
+                  style={{ color: "var(--accent)" }}
+                >
+                  {s.website}
+                </a>
+              </p>
+            )}
+            {s.notes && <p className="mt-1 text-sm">{s.notes}</p>}
+            <p className="mt-2 text-xs text-[var(--dim)]">
+              {supplierOrders.length} order
+              {supplierOrders.length === 1 ? "" : "s"} on record
+              {openOrders > 0 ? ` · ${openOrders} open` : ""}
+              {lastOrder
+                ? ` · last ordered ${formatExpiryDate(lastOrder.orderDate)}`
+                : ""}
+            </p>
+            {onSupplierEmail && (
+              <button
+                type="button"
+                aria-label={`Email ${s.name}`}
+                onClick={() => {
+                  if (s.email?.trim()) onSupplierEmail(s);
+                  else setEmailPromptSupplier(s);
+                }}
+                className="mt-3 w-full rounded-full px-4 py-2 text-sm font-bold"
+                style={{
+                  backgroundColor: "var(--surface-alt)",
+                  color: "var(--text)",
+                }}
+              >
+                Email
+              </button>
+            )}
+          </section>
+        );
+      })}
+
+      {/* No-email prompt (Derek, 2026-12-10): a supplier whose
+          profile has no email address gets this clean prompt —
+          never a composer with nowhere to send. "Add email
+          address" opens that supplier's profile in the edit
+          form above; once the address is saved, their Email
+          button opens the short-message composer. */}
+      {emailPromptSupplier && (
+        <TopPopupShell
+          zIndex={60}
+          onBackdropClick={() => setEmailPromptSupplier(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`No email address for ${emailPromptSupplier.name}`}
+            className="w-full max-w-md rounded-2xl border p-4"
+            style={{
+              borderColor: "var(--border)",
+              backgroundColor: "var(--surface)",
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-base font-bold">No email address yet</h3>
+            <p className="mt-1 text-sm text-[var(--dim)]">
+              {emailPromptSupplier.name} doesn&rsquo;t have an email
+              address on their profile yet, so there&rsquo;s nowhere to
+              send them an email. Add one to the profile and this
+              button will open a short message addressed to them.
+              (For an order, the Order email button in the
+              Suppliers section of Inventory Checks uses the same
+              address and includes their order list.)
+            </p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button
+                type="button"
+                className="rounded-full px-4 py-2 text-sm font-bold"
+                style={{
+                  backgroundColor: "var(--surface-alt)",
+                  color: "var(--text)",
+                }}
+                onClick={() => setEmailPromptSupplier(null)}
+              >
+                Not now
+              </button>
+              <button
+                type="button"
+                className="rounded-full px-4 py-2 text-sm font-bold"
+                style={{
+                  backgroundColor: "var(--accent)",
+                  color: "var(--accent-text)",
+                }}
+                onClick={() => {
+                  const s = emailPromptSupplier;
+                  setEmailPromptSupplier(null);
+                  openEditSupplier(s);
+                }}
+              >
+                Add email address
+              </button>
+            </div>
+          </div>
+        </TopPopupShell>
+      )}
+
+      {/* ---- Place an order (the folded-in Orders tab) ----
+          The ordering workflow itself, between the supplier
+          profiles above and the order record below: for a
+          requisition business it is the Requisitions list and
+          its saved forms. For every other business nothing
+          renders here anymore — their ordering workflow (the
+          need-ordering list and the order email composer)
+          moved to the Inventory Checks tab's Suppliers
+          section (Derek, 2026-12-10). */}
+      {orderSection}
+
+      {/* ---- Orders ---- */}
+      <section
+        aria-label="Supplier orders"
+        className="rounded-3xl border p-4"
+        style={{
+          borderColor: "var(--border)",
+          backgroundColor: "var(--surface)",
+        }}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <h4 className="text-base font-bold">Orders &amp; deliveries</h4>
+          <button
+            type="button"
+            onClick={() => {
+              if (orderFormOpen && editingOrderId == null) {
+                setOrderFormOpen(false);
+              } else {
+                openNewOrder();
+              }
+            }}
+            className="shrink-0 rounded-full px-3 py-1.5 text-xs font-bold"
+            style={{
+              backgroundColor: "var(--surface-alt)",
+              color: "var(--text)",
+            }}
+          >
+            {orderFormOpen && editingOrderId == null ? "Close" : "Log order"}
+          </button>
+        </div>
+        <p className="mt-0.5 text-sm text-[var(--dim)]">
+          When each order went in, when it was due, and when it actually
+          arrived.
+        </p>
+        {orderFormOpen && (
+          <form
+            aria-label={editingOrderId == null ? "Log order" : "Edit order"}
+            className="mt-2 rounded-2xl p-3"
+            style={{ backgroundColor: "var(--surface-alt)" }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              submitOrder();
+            }}
+          >
+            <SupplierPicker
+              idPrefix="order"
+              suppliers={suppliers}
+              value={orderForm.supplierKey}
+              customName={orderForm.customName}
+              onChange={(key) =>
+                setOrderForm({ ...orderForm, supplierKey: key })
+              }
+              onCustomNameChange={(name) =>
+                setOrderForm({ ...orderForm, customName: name })
+              }
+            />
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className={supplierLabelClass} htmlFor="order-date">
+                  Order date
+                </label>
+                <input
+                  {...FIELDS.saveBitSupplierOrder.orderDate}
+                  id="order-date"
+                  type="date"
+                  value={orderForm.orderDate}
+                  onChange={(e) =>
+                    setOrderForm({ ...orderForm, orderDate: e.target.value })
+                  }
+                  className={supplierInputClass}
+                  style={supplierInputStyle}
+                />
+              </div>
+              <div>
+                <label className={supplierLabelClass} htmlFor="order-status">
+                  Status
+                </label>
+                <select
+                  id="order-status"
+                  value={orderForm.status}
+                  onChange={(e) =>
+                    setOrderForm({
+                      ...orderForm,
+                      status: e.target.value as BitSupplierOrderRow["status"],
+                    })
+                  }
+                  className={supplierInputClass}
+                  style={supplierInputStyle}
+                >
+                  {(
+                    Object.keys(
+                      SUPPLIER_ORDER_STATUS_LABELS,
+                    ) as BitSupplierOrderRow["status"][]
+                  ).map((st) => (
+                    <option key={st} value={st}>
+                      {SUPPLIER_ORDER_STATUS_LABELS[st]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className={supplierLabelClass} htmlFor="order-expected">
+                  Expected delivery (optional)
+                </label>
+                <input
+                  {...FIELDS.saveBitSupplierOrder.expectedDate}
+                  id="order-expected"
+                  type="date"
+                  value={orderForm.expectedDate}
+                  onChange={(e) =>
+                    setOrderForm({
+                      ...orderForm,
+                      expectedDate: e.target.value,
+                    })
+                  }
+                  className={supplierInputClass}
+                  style={supplierInputStyle}
+                />
+              </div>
+              <div>
+                <label
+                  className={supplierLabelClass}
+                  htmlFor="order-delivered"
+                >
+                  Delivered on (optional)
+                </label>
+                <input
+                  {...FIELDS.saveBitSupplierOrder.deliveredDate}
+                  id="order-delivered"
+                  type="date"
+                  value={orderForm.deliveredDate}
+                  onChange={(e) =>
+                    setOrderForm({
+                      ...orderForm,
+                      deliveredDate: e.target.value,
+                    })
+                  }
+                  className={supplierInputClass}
+                  style={supplierInputStyle}
+                />
+              </div>
+            </div>
+            <label className={supplierLabelClass} htmlFor="order-total">
+              Order total (optional)
+            </label>
+            <input
+              {...FIELDS.saveBitSupplierOrder.total}
+              id="order-total"
+              type="text"
+              inputMode="decimal"
+              value={orderForm.total}
+              onChange={(e) =>
+                setOrderForm({ ...orderForm, total: e.target.value })
+              }
+              className={supplierInputClass}
+              style={supplierInputStyle}
+            />
+            <label className={supplierLabelClass} htmlFor="order-notes">
+              Notes (optional)
+            </label>
+            <input
+              {...FIELDS.saveBitSupplierOrder.notes}
+              id="order-notes"
+              value={orderForm.notes}
+              onChange={(e) =>
+                setOrderForm({ ...orderForm, notes: e.target.value })
+              }
+              className={supplierInputClass}
+              style={supplierInputStyle}
+            />
+            {orderError && (
+              <p
+                role="alert"
+                className="mt-2 text-sm font-semibold text-[var(--red)]"
+              >
+                {orderError}
+              </p>
+            )}
+            <button
+              type="submit"
+              disabled={saveOrder.isPending}
+              className="mt-3 w-full rounded-full px-4 py-2.5 text-sm font-bold disabled:opacity-60"
+              style={{
+                backgroundColor: "var(--accent)",
+                color: "var(--accent-text)",
+              }}
+            >
+              {saveOrder.isPending
+                ? "Saving…"
+                : editingOrderId == null
+                  ? "Log order"
+                  : "Save order"}
+            </button>
+          </form>
+        )}
+        {!orderFormOpen && orderError && (
+          <p
+            role="alert"
+            className="mt-2 text-sm font-semibold text-[var(--red)]"
+          >
+            {orderError}
+          </p>
+        )}
+        {orders.length === 0 ? (
+          <p className="mt-2 text-sm text-[var(--dim)]">
+            No orders recorded yet.
+          </p>
+        ) : (
+          <ul className="mt-2 flex flex-col">
+            {orders.map((o) => {
+              const overdue =
+                o.expectedDate != null &&
+                o.expectedDate < today &&
+                o.status !== "delivered" &&
+                o.status !== "cancelled";
+              const lateDelivery =
+                o.deliveredDate != null &&
+                o.expectedDate != null &&
+                o.deliveredDate > o.expectedDate;
+              return (
+                <li
+                  key={o.id}
+                  className="border-b py-2.5 last:border-b-0"
+                  style={{ borderColor: "var(--border)" }}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <p className="min-w-0 text-sm font-semibold">
+                      {o.supplierName}
+                      <span className="font-normal text-[var(--dim)]">
+                        {" "}
+                        · ordered {formatExpiryDate(o.orderDate)}
+                      </span>
+                    </p>
+                    <span
+                      className="shrink-0 rounded-full px-2 py-0.5 text-xs font-bold"
+                      style={{
+                        backgroundColor:
+                          o.status === "delivered"
+                            ? "var(--ok-soft, var(--surface-alt))"
+                            : "var(--surface-alt)",
+                        color:
+                          o.status === "delivered"
+                            ? "var(--ok-text)"
+                            : "var(--text)",
+                      }}
+                    >
+                      {SUPPLIER_ORDER_STATUS_LABELS[o.status]}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-xs text-[var(--dim)]">
+                    {o.expectedDate
+                      ? `Expected ${formatExpiryDate(o.expectedDate)}`
+                      : "No expected date"}
+                    {o.deliveredDate
+                      ? ` · delivered ${formatExpiryDate(o.deliveredDate)}`
+                      : ""}
+                    {o.total != null ? ` · ${fmtMoney(o.total)}` : ""}
+                    {overdue ? " · overdue" : ""}
+                    {lateDelivery ? " · arrived late" : ""}
+                  </p>
+                  {o.notes && <p className="mt-0.5 text-sm">{o.notes}</p>}
+                  <div className="mt-1.5 flex flex-wrap gap-1.5">
+                    {o.status !== "delivered" && o.status !== "cancelled" && (
+                      <button
+                        type="button"
+                        aria-label={`Mark the ${o.supplierName} order from ${o.orderDate} delivered`}
+                        disabled={saveOrder.isPending}
+                        onClick={() =>
+                          saveOrder.mutate({
+                            id: o.id,
+                            supplierId: o.supplierId,
+                            supplierName: o.supplierName,
+                            orderDate: o.orderDate,
+                            expectedDate: o.expectedDate,
+                            deliveredDate: o.deliveredDate ?? today,
+                            status: "delivered",
+                            total: o.total,
+                            notes: o.notes,
+                          })
+                        }
+                        className="rounded-full px-3 py-1.5 text-xs font-bold disabled:opacity-60"
+                        style={{
+                          backgroundColor: "var(--accent)",
+                          color: "var(--accent-text)",
+                        }}
+                      >
+                        Mark delivered
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      aria-label={`Edit the ${o.supplierName} order from ${o.orderDate}`}
+                      onClick={() => openEditOrder(o)}
+                      className="rounded-full px-3 py-1.5 text-xs font-bold"
+                      style={{
+                        backgroundColor: "var(--surface-alt)",
+                        color: "var(--text)",
+                      }}
+                    >
+                      Edit
+                    </button>
+                    <SupplierDeleteButton
+                      label={`Delete the ${o.supplierName} order from ${o.orderDate}`}
+                      confirmKey={`order:${o.id}`}
+                      armedKey={confirmKey}
+                      onArm={setConfirmKey}
+                      onDelete={() => deleteOrder.mutate(o.id)}
+                      pending={deleteOrder.isPending}
+                    />
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
+
+      {data && (
+        <SupplierPricesSection
+          business={business}
+          suppliers={suppliers}
+          prices={data.prices}
+          items={items}
+        />
+      )}
+      {data && (
+        <SupplierSaleScansSection
+          business={business}
+          suppliers={suppliers}
+          saleScans={data.saleScans}
+          items={items}
+        />
       )}
     </div>
   );
@@ -19629,6 +25568,251 @@ function SogDocumentView({
   );
 }
 
+// ---- Business profiles (Derek, 2026-12-07) ----------------------
+// The Business page's second tab: researched business setups.
+// Each curated profile (BIT_CURATED_PROFILES in bitPacks.ts)
+// applies in one tap through the same completeBitSetup path the
+// setup wizard finishes with: add-only, it creates the business
+// alongside the existing ones and the pick switches to it.
+// The curated list is EMPTY in the bare app (Derek, 2026-12-11):
+// Ed's Real Scoop and the two Mimico restaurant samples that
+// used to be offered here are specific to Derek's own copy, so
+// a fresh install offers no ready-made real businesses — the
+// generic templates and the prospect intake are the starting
+// points. Independent Restaurant is one generic business type;
+// its card hands over to the setup questions, where that type
+// is one of the choices.
+function CuratedProfileCard({
+  profile,
+  businesses,
+  activeBusinessId,
+  onPick,
+}: {
+  profile: BitCuratedProfile;
+  businesses: BitBusinessSummary[];
+  activeBusinessId: number;
+  onPick: (id: number) => void;
+}) {
+  const queryClient = useQueryClient();
+  const existing = businesses.find(
+    (b) =>
+      b.name.trim().toLowerCase() ===
+      profile.businessName.toLowerCase(),
+  );
+  const [applyError, setApplyError] = useState<string | null>(null);
+  const apply = useMutation({
+    mutationFn: async () =>
+      await api.completeBitSetup({
+        businessType: profile.businessType,
+        customType: null,
+        name: profile.businessName,
+        teamSize: null,
+        shiftRotation: null,
+        categories: profile.categories,
+        freezers: profile.freezers,
+        colors: { ...profile.colors },
+        items: profile.items.map((t) => ({
+          name: t[0],
+          category: t[1],
+          // The item keeps the profile's own area as its zone
+          // (Smoke/prep area, Dish pit, Dipping Cabinet…);
+          // categories remain the organizing concept — grouping
+          // and check filters run off the category, not the zone.
+          zone: t[2],
+          onHand: t[3],
+          unit: t[4],
+          par: t[5],
+          packSize: 1,
+          supplier: t[7] ? t[7] : null,
+          sku: t[8] ? t[8] : null,
+          tags: [...t[9]],
+          onList: true,
+        })),
+      }),
+    onSuccess: (result) => {
+      void queryClient.invalidateQueries({ queryKey: ["bit"] });
+      onPick(result.businessId);
+    },
+    onError: (error) => {
+      setApplyError(
+        error instanceof Error
+          ? error.message
+          : "That didn't go through — try again.",
+      );
+    },
+  });
+  return (
+    <section
+      aria-label={`${profile.businessName} profile`}
+      className="rounded-3xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3"
+    >
+      <h3 className="text-base font-bold">{profile.businessName}</h3>
+      <p className="pt-0.5 text-sm text-[var(--dim)]">
+        {profile.businessType} · {profile.location}
+      </p>
+      <p className="pt-2 text-sm">{profile.about}</p>
+      <ul className="flex list-disc flex-col gap-1 pt-2 pl-5 text-sm">
+        {profile.highlights.map((h) => (
+          <li key={h}>{h}</li>
+        ))}
+      </ul>
+      <p className="pt-3 text-xs font-bold tracking-wide text-[var(--dim)]">
+        The setup
+      </p>
+      <p className="pt-1 text-sm">
+        {profile.items.length} starter items in{" "}
+        {profile.categories.length} categories:{" "}
+        {profile.categories.join(" · ")}
+      </p>
+      <p className="pt-1 text-sm">
+        Freezer checks on: {profile.freezers.join(", ")}. Areas:{" "}
+        {profile.areas.join(", ")}.
+      </p>
+      <p className="pt-3 text-xs font-bold tracking-wide text-[var(--dim)]">
+        Researched from
+      </p>
+      <ul className="flex flex-col gap-1 pt-1 text-sm">
+        {profile.sources.map((s) => (
+          <li key={s.url}>
+            <a
+              href={s.url}
+              target="_blank"
+              rel="noreferrer"
+              className="font-semibold text-[var(--accent)] underline"
+            >
+              {s.label}
+            </a>
+          </li>
+        ))}
+      </ul>
+      {existing ? (
+        existing.id === activeBusinessId ? (
+          <p className="pt-3 text-sm font-semibold">
+            Added — you&rsquo;re working on this business.
+          </p>
+        ) : (
+          <button
+            type="button"
+            className="mt-3 w-full rounded-2xl px-4 py-3 text-base font-bold disabled:opacity-60"
+            style={{
+              backgroundColor: "var(--accent)",
+              color: "var(--accent-text)",
+            }}
+            onClick={() => onPick(existing.id)}
+          >
+            Switch to {profile.businessName}
+          </button>
+        )
+      ) : (
+        <button
+          type="button"
+          className="mt-3 w-full rounded-2xl px-4 py-3 text-base font-bold disabled:opacity-60"
+          style={{
+            backgroundColor: "var(--accent)",
+            color: "var(--accent-text)",
+          }}
+          disabled={apply.isPending}
+          onClick={() => {
+            setApplyError(null);
+            apply.mutate();
+          }}
+        >
+          {apply.isPending
+            ? "Adding…"
+            : `Add ${profile.businessName} with this setup`}
+        </button>
+      )}
+      {applyError && (
+        <p role="alert" className="pt-2 text-sm font-semibold text-[var(--red)]">
+          {applyError}
+        </p>
+      )}
+    </section>
+  );
+}
+
+function BusinessProfilesPanel({
+  businesses,
+  activeBusinessId,
+  onPick,
+  onAdd,
+}: {
+  businesses: BitBusinessSummary[];
+  activeBusinessId: number;
+  onPick: (id: number) => void;
+  onAdd: () => void;
+}) {
+  const restaurantPack = PACKS_TYPED["Independent Restaurant"];
+  return (
+    <div className="flex flex-col gap-3">
+      {/* Quick prospect intake (Derek, 2026-12-07): the short
+          question set that builds a sample business from a
+          prospect's own answers — it leads this tab because
+          it's the fast path to showing a business their setup. */}
+      <SampleIntakeCard onPick={onPick} />
+      {BIT_CURATED_PROFILES.length > 0 && (
+        <p className="text-sm text-[var(--dim)]">
+          Researched setups, ready to apply. Applying one creates the
+          business with its categories and starter stock — counts and
+          pars are starting points to adjust after the first real
+          count, and on the sample businesses they are placeholders,
+          not the restaurant&rsquo;s real stock.
+        </p>
+      )}
+      {BIT_CURATED_PROFILES.map((p) => (
+        <CuratedProfileCard
+          key={p.businessName}
+          profile={p}
+          businesses={businesses}
+          activeBusinessId={activeBusinessId}
+          onPick={onPick}
+        />
+      ))}
+      <section
+        aria-label="Independent Restaurant template"
+        className="rounded-3xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3"
+      >
+        <h3 className="text-base font-bold">Independent Restaurant</h3>
+        <p className="pt-0.5 text-sm text-[var(--dim)]">
+          New business type · for independent small restaurants
+        </p>
+        <p className="pt-2 text-sm">
+          A generic starting template for a small independent
+          restaurant — the categories most of these kitchens share,
+          not tied to any one cuisine or any one real business. In
+          setup, keep only the categories the place actually stocks.
+        </p>
+        <p className="pt-3 text-xs font-bold tracking-wide text-[var(--dim)]">
+          The setup
+        </p>
+        <p className="pt-1 text-sm">
+          {restaurantPack
+            ? `${restaurantPack.items.length} starter items in ${Object.keys(restaurantPack.colors).length} categories: ${Object.keys(restaurantPack.colors).join(" · ")}`
+            : ""}
+        </p>
+        <p className="pt-1 text-sm">
+          {bitNeedsProfile("Independent Restaurant").note}
+        </p>
+        <button
+          type="button"
+          className="mt-3 w-full rounded-2xl px-4 py-3 text-base font-bold disabled:opacity-60"
+          style={{
+            backgroundColor: "var(--accent)",
+            color: "var(--accent-text)",
+          }}
+          onClick={onAdd}
+        >
+          Start setup with this type
+        </button>
+        <p className="pt-2 text-sm text-[var(--dim)]">
+          Opens the setup questions — choose Independent Restaurant
+          as the business type.
+        </p>
+      </section>
+    </div>
+  );
+}
+
 // ---- Business page: switch + nested specifics (Beta 0.37) ---------------
 //
 // ONE control in the BIT settings drawer: "Business: …". It opens
@@ -19674,7 +25858,7 @@ function hallShortName(b: {
 /** The name the settings drawer's Business entry shows for the
     business being worked on: a TFS hall belongs to the TFS
     business, so it reads "TFS"; any other business reads as its
-    own name ("The Daily Scoop"). */
+    own name ("Ed's Real Scoop"). */
 function businessShortName(b: {
   name: string;
   usesRequisition: boolean;
@@ -20440,11 +26624,114 @@ function BusinessSpecifics({
 }
 
 /**
+ * The entry business pick (Derek, 2026-12-07): the page that
+ * follows picking the BIT side, shown only when the user has
+ * more than one business. It lists the businesses the same way
+ * the Settings Business page does — TFS once, as a single
+ * business (its pick lands on the hall last worked on, or the
+ * first hall), plus every standalone business by name — and
+ * tapping one makes it the business being worked on and lands
+ * on Inventory Checks, the tab BIT opens on. Switching later
+ * still lives in Settings, on the Business page.
+ */
+function EntryBusinessPicker({
+  businesses,
+  activeBusiness,
+  lastHallId,
+  onPick,
+}: {
+  businesses: BitBusinessSummary[];
+  activeBusiness: BitBusiness;
+  lastHallId: number | null;
+  onPick: (id: number) => void;
+}) {
+  const halls = businesses.filter((b) => b.usesRequisition);
+  const standalone = businesses.filter((b) => !b.usesRequisition);
+  const activeId = activeBusiness.id;
+  const activeIsHall = activeBusiness.usesRequisition;
+  const rememberedHall =
+    halls.find((b) => b.id === lastHallId) ?? halls[0] ?? null;
+  const entries: {
+    key: string;
+    title: string;
+    sub: string;
+    isActive: boolean;
+    targetId: number;
+  }[] = [];
+  if (halls.length > 0 && rememberedHall) {
+    entries.push({
+      key: "tfs",
+      title: "TFS",
+      sub: activeIsHall
+        ? `Fire department · you're working on ${hallShortName(activeBusiness)}`
+        : `Fire department · ${halls.length} hall${halls.length === 1 ? "" : "s"}`,
+      isActive: activeIsHall,
+      targetId: activeIsHall ? activeId : rememberedHall.id,
+    });
+  }
+  for (const b of standalone) {
+    entries.push({
+      key: `business-${b.id}`,
+      title: b.name,
+      sub: b.isSample ? `${b.type} · Sample` : b.type,
+      isActive: b.id === activeId,
+      targetId: b.id,
+    });
+  }
+  return (
+    <div className="pt-4">
+      <h2 className="text-xl font-bold">Choose your business</h2>
+      <p className="pt-1 text-sm text-[var(--dim)]">
+        You have more than one business — tap the one you&rsquo;re
+        working on. You can switch any time in Settings, under
+        Business.
+      </p>
+      <div className="flex flex-col gap-2 pt-4">
+        {entries.map((e) => (
+          <button
+            key={e.key}
+            type="button"
+            onClick={() => onPick(e.targetId)}
+            className="flex w-full items-center gap-3 rounded-3xl border-2 px-4 py-3 text-left"
+            style={
+              e.isActive
+                ? {
+                    borderColor: "var(--accent)",
+                    backgroundColor: "var(--accent-soft)",
+                  }
+                : {
+                    borderColor: "var(--border)",
+                    backgroundColor: "var(--surface)",
+                  }
+            }
+          >
+            <BitIconChip
+              tint={e.isActive ? "teal" : "blue"}
+              kind="building"
+              round
+            />
+            <span className="min-w-0 flex-1">
+              <span className="block text-base font-bold text-[var(--text)]">
+                {e.title}
+              </span>
+              <span className="block pt-0.5 text-sm text-[var(--dim)]">
+                {e.sub}
+                {e.isActive ? " · You're working on this one" : ""}
+              </span>
+            </span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/**
  * The Business page (Beta 0.37): an in-flow page opened from the
  * "Business: …" entry in the BIT settings drawer — now the
  * drawer's ONLY business control. It lists the businesses as
  * entries: TFS once, as a single business, plus every standalone
- * business by name (The Daily Scoop). Tapping TFS opens its
+ * business by name (Ed's Real Scoop). Tapping TFS opens its
  * entry, where the hall is changed ("Change hall" in its
  * Specifics) — picking a hall lands on that hall: the hall last
  * worked on when there is one (held by App as lastTfsHallId),
@@ -20455,6 +26742,14 @@ function BusinessSpecifics({
  * Checks, Requisition / Order Email) reads the active business's
  * state, so a pick repopulates the tabs. "Add another business"
  * hands over to the existing Add New Business setup flow.
+ *
+ * The page carries two tabs (Derek, 2026-12-07): this switch
+ * list ("Your businesses"), and "Business profiles"
+ * (BusinessProfilesPanel): the prospect intake and the generic
+ * templates. The researched one-tap profiles that used to sit
+ * there (Ed's Real Scoop and the Mimico restaurant samples)
+ * were removed from the bare app on 2026-12-11 — they are
+ * specific to Derek's own copy.
  */
 function BusinessPicker({
   businesses,
@@ -20486,6 +26781,12 @@ function BusinessPicker({
   const [openEntry, setOpenEntry] = useState<string | null>(
     activeIsHall ? "tfs" : `business-${activeId}`,
   );
+  // The page's tabs (Derek, 2026-12-07): the business switch
+  // list, and Business profiles — the researched setups
+  // (BusinessProfilesPanel).
+  const [pickerTab, setPickerTab] = useState<
+    "businesses" | "profiles"
+  >("businesses");
   const entries: {
     key: string;
     title: string;
@@ -20508,7 +26809,10 @@ function BusinessPicker({
     entries.push({
       key: `business-${b.id}`,
       title: b.name,
-      sub: b.type,
+      // A quick-intake sample is labelled as one in the list
+      // (Derek, 2026-12-07), so it never reads as one of the
+      // live businesses.
+      sub: b.isSample ? `${b.type} · Sample` : b.type,
       isActive: b.id === activeId,
       targetId: b.id,
     });
@@ -20521,6 +26825,51 @@ function BusinessPicker({
             Settings panel header's Back button above this page
             does the same job. */}
       </div>
+      <div
+        role="tablist"
+        aria-label="Business page sections"
+        className="flex flex-wrap gap-2 pt-3"
+      >
+        {(
+          [
+            ["businesses", "Your businesses"],
+            ["profiles", "Business profiles"],
+          ] as const
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={pickerTab === id}
+            onClick={() => setPickerTab(id)}
+            className="rounded-full px-4 py-2 text-sm font-bold"
+            style={
+              pickerTab === id
+                ? {
+                    backgroundColor: "var(--accent)",
+                    color: "var(--accent-text)",
+                  }
+                : {
+                    backgroundColor: "var(--surface-alt)",
+                    color: "var(--text)",
+                  }
+            }
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {pickerTab === "profiles" ? (
+        <div className="pt-3">
+          <BusinessProfilesPanel
+            businesses={businesses}
+            activeBusinessId={activeId}
+            onPick={(id) => onPick(id)}
+            onAdd={onAdd}
+          />
+        </div>
+      ) : (
+        <>
       <div className="flex flex-col gap-2 pt-3">
         {entries.map((e) => {
           const open = openEntry === e.key;
@@ -20601,20 +26950,76 @@ function BusinessPicker({
       >
         Add another business
       </button>
+        </>
+      )}
     </div>
   );
 }
 
 // ---- BIT root -----------------------------------------------------------
 
-// Tab order: Inventory Checks, then Requisitions (the
-// "order" tab — labelled Order Email for non-requisition
-// businesses), then Inventory.
+// Tab order (Derek, 2026-12-07; Staff and Suppliers & Orders
+// swapped 2026-12-08): Dashboard at the far left —
+// the day-at-a-glance tab (today's staffing, the day's urgent
+// items, and the business's headline stats) — then Inventory
+// Checks, then Inventory, then Suppliers & Orders, then Staff,
+// then Analytics furthest to the right (the old Trends view,
+// renamed Analytics, is a header tab and holds all the
+// statistical history). Dashboard shows for every business,
+// like Staff. The standalone Orders tab (Requisitions for a
+// requisition business, Order Email otherwise) was folded
+// into the Suppliers tab to consolidate (Derek, 2026-12-07):
+// that tab is now "Suppliers & Orders", carries the ordering
+// workflow at its top, and shows for every business, since
+// the ordering workflow it absorbed always did. Analytics
+// stays Ed's-only (see bitTabsFor).
 const BIT_TABS: { id: BitTab; label: string }[] = [
+  { id: "dashboard", label: "Dashboard" },
   { id: "rounds", label: "Inventory Checks" },
-  { id: "order", label: "Order Email" },
   { id: "inventory", label: "Inventory" },
+  { id: "suppliers", label: "Suppliers & Orders" },
+  { id: "staff", label: "Staff" },
+  { id: "analytics", label: "Analytics" },
+  // Diagnostics & data health (producer tracker): the tab is in
+  // the full set, but BitApp filters it out of the tab bar unless
+  // this copy acts as the Primary (producer) role — and the
+  // server returns it no data either way.
+  { id: "diagnostics", label: "Diagnostics" },
 ];
+
+/** Whether a business is Ed's Real Scoop — the ONLY business
+    the Analytics tab belongs to (Derek, 2026-12-07 correction:
+    the new tabs were added for Ed's only, not every business).
+    Suppliers shared that restriction until the Orders tab was
+    folded into it (Derek, 2026-12-07): the consolidated
+    Suppliers & Orders tab now shows for every business,
+    because the ordering workflow it carries always did.
+    Every other business — TFS / Station 226, Barrel House,
+    Kitchen On Sixth, any other — keeps the tab set without
+    Analytics. A business carries
+    no profile marker, so Ed's is identified by the curated
+    profile's business name: the name the business is created
+    with when that profile is applied. */
+function isEdsRealScoop(b: { name: string }): boolean {
+  return (
+    b.name.trim().toLowerCase() ===
+    EDS_REAL_SCOOP_PROFILE.businessName.trim().toLowerCase()
+  );
+}
+
+/** The tabs a business shows: the full set for Ed's Real
+    Scoop; for every other business, the same set minus
+    Analytics only. Suppliers & Orders is NOT part of that
+    restriction anymore (Derek, 2026-12-07): folding the
+    Orders tab into it made it the home of every business's
+    ordering workflow, so every business shows it. Staff &
+    Scheduling is likewise universal: it was built as a
+    generic template for every business first, with any Ed's
+    customisation to come later. */
+function bitTabsFor(b: { name: string }): { id: BitTab; label: string }[] {
+  if (isEdsRealScoop(b)) return BIT_TABS;
+  return BIT_TABS.filter((t) => t.id !== "analytics");
+}
 
 /**
  * Tab icons for the BIT tab bar (Derek, 2026-11-22): the same
@@ -20653,6 +27058,18 @@ function BitTabIcon({ id }: { id: BitTab }) {
     strokeLinejoin: "round" as const,
     "aria-hidden": true,
   };
+  if (id === "dashboard") {
+    // A gauge: the day at a glance — an arc with a needle,
+    // the dashboard's whole job in one mark.
+    return (
+      <svg {...common}>
+        <path d="M4.2 16.8a8.4 8.4 0 1 1 15.6 0" />
+        <path d="M12 15.6l3.6-4.4" />
+        <circle cx="12" cy="15.8" r="1.3" />
+        <path d="M5.6 19.6h12.8" />
+      </svg>
+    );
+  }
   if (id === "rounds") {
     return (
       <svg {...common}>
@@ -20662,12 +27079,45 @@ function BitTabIcon({ id }: { id: BitTab }) {
       </svg>
     );
   }
-  if (id === "order") {
+  if (id === "analytics") {
+    // A bar chart: three bars on a baseline (the statistical
+    // history the tab holds).
     return (
       <svg {...common}>
-        <path d="M7 3.8h7l4 4v12.4H7z" />
-        <path d="M14 3.8v4h4" />
-        <path d="M9.6 12.4h4.8M9.6 15.7h4.8" />
+        <path d="M4 20.2h16.4" />
+        <path d="M7.2 20.2v-5.4" />
+        <path d="M12 20.2V9.6" />
+        <path d="M16.8 20.2V5.4" />
+      </svg>
+    );
+  }
+  if (id === "staff") {
+    // Two people: the team the Staff & Scheduling tab holds.
+    return (
+      <svg {...common}>
+        <circle cx="9" cy="8.2" r="3.2" />
+        <path d="M3.6 19.6c.6-3 2.8-4.6 5.4-4.6s4.8 1.6 5.4 4.6" />
+        <circle cx="17" cy="9.2" r="2.6" />
+        <path d="M15.9 15.2c2.3.2 4 1.7 4.5 4.4" />
+      </svg>
+    );
+  }
+  if (id === "suppliers") {
+    // A delivery truck: the suppliers the business orders from.
+    return (
+      <svg {...common}>
+        <path d="M3.4 6.8h10.4v9.6H3.4z" />
+        <path d="M13.8 10.2h3.4l3.2 3.4v2.8h-6.6" />
+        <circle cx="7.2" cy="18" r="1.7" />
+        <circle cx="16.9" cy="18" r="1.7" />
+      </svg>
+    );
+  }
+  if (id === "diagnostics") {
+    // A pulse line: the health of the data itself.
+    return (
+      <svg {...common}>
+        <path d="M3 12h4l2.2-5.4 3.6 10.4L15 12h6" />
       </svg>
     );
   }
@@ -20680,6 +27130,512 @@ function BitTabIcon({ id }: { id: BitTab }) {
       <rect x="13.4" y="12.6" width="5.6" height="5.4" rx="0.7" />
       <path d="M3.8 19.2h16.4" />
     </svg>
+  );
+}
+
+// ---- Dashboard tab (Derek, 2026-12-07) --------------------
+// The far-left BIT tab: the day at a glance for the business
+// being worked on. Three bands, top to bottom: today's
+// staffing (from the same getBitStaff data the Staff &
+// Scheduling tab runs on — today's shifts in start order,
+// call-ins and their named backups flagged, who's off today),
+// the day's urgent items (a called-in shift with no backup
+// named, open shifts today, expired / expiring
+// certifications, out-of-stock and need-ordering items,
+// expired / expiring stock, an outstanding requisition,
+// manifest scans waiting for review — each row goes to the
+// tab that owns it), then — for Ed's Real Scoop only — the
+// production snapshot (flavours on by family and the
+// always-on standard flavours checklist — the pieces Derek
+// kept; moved here from the Analytics tab, Derek,
+// 2026-12-07: production is dashboard content, Analytics is
+// charts — sales, trends, budget), and a stats
+// strip at the bottom (stock and check figures for every
+// business, the week's scheduled hours and labour estimate
+// from the week's shifts, and — for a business with a sales
+// dataset — the latest month's and past quarter's sales,
+// from the same getBitAnalytics data the Analytics tab runs
+// on).
+// Everything is read from data the app already holds; the
+// Dashboard keeps no copy of its own. It shows for every
+// business, like Staff & Scheduling; the sales tiles simply
+// never appear where there is no sales dataset.
+// Explanatory text lives in each section heading's ⓘ
+// (Derek, 2026-12-08 — the same cleanup the Analytics tab
+// got): the cards carry only today's shifts, flags, figures
+// and statuses.
+
+function dashParseKey(key: string): Date {
+  return new Date(`${key}T00:00:00Z`);
+}
+function dashAddDays(key: string, days: number): string {
+  const d = dashParseKey(key);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+/** The Monday (YYYY-MM-DD) of the week containing `key`. */
+function dashMondayOf(key: string): string {
+  const dow = dashParseKey(key).getUTCDay(); // 0 Sun … 6 Sat
+  return dashAddDays(key, -((dow + 6) % 7));
+}
+function dashMinutesOf(t: string): number {
+  const [hRaw = "0", mRaw = "0"] = t.split(":");
+  return Number(hRaw) * 60 + Number(mRaw);
+}
+function dashShiftHours(s: { startTime: string; endTime: string }): number {
+  return Math.max(
+    0,
+    (dashMinutesOf(s.endTime) - dashMinutesOf(s.startTime)) / 60,
+  );
+}
+function dashFmtTime(t: string): string {
+  const mins = dashMinutesOf(t);
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  const suffix = h >= 12 ? "p.m." : "a.m.";
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return `${h12}:${String(m).padStart(2, "0")} ${suffix}`;
+}
+function dashFmtHours(n: number): string {
+  return `${Number.isInteger(n) ? n : n.toFixed(1)} hrs`;
+}
+
+function BitDashboardTab({
+  business,
+  items,
+  rounds,
+  requisition,
+  scans,
+  onGoTab,
+}: {
+  business: BitBusiness;
+  items: BitItem[];
+  rounds: BitState["rounds"];
+  requisition: BitRequisition | null;
+  scans: BitScan[];
+  onGoTab: (t: BitTab) => void;
+}) {
+  const staffQuery = useQuery({
+    queryKey: ["bit-staff", business.id],
+    queryFn: async () => await api.getBitStaff({ businessId: business.id }),
+  });
+  const eds = isEdsRealScoop(business);
+  const analyticsQuery = useQuery({
+    queryKey: ["bit-analytics", business.id],
+    queryFn: async () => await api.getBitAnalytics({ businessId: business.id }),
+    enabled: eds,
+  });
+
+  const today = todayKeyInZone();
+  const todayLabel = dashParseKey(today).toLocaleDateString("en-CA", {
+    weekday: "long",
+    month: "long",
+    day: "numeric",
+    timeZone: "UTC",
+  });
+
+  const employees = staffQuery.data?.employees ?? [];
+  const shifts = staffQuery.data?.shifts ?? [];
+  const certs = staffQuery.data?.certifications ?? [];
+  const timeOff = staffQuery.data?.timeOff ?? [];
+  const empById = new Map(employees.map((e) => [e.id, e]));
+
+  const todaysShifts = shifts
+    .filter((s) => s.date === today)
+    .sort((a, b) =>
+      a.startTime < b.startTime ? -1 : a.startTime > b.startTime ? 1 : 0,
+    );
+  const offToday = timeOff.filter(
+    (t) =>
+      // Only time off in force (2026-12-11): a still-waiting
+      // employee request isn't "off today" until approved.
+      t.status === "approved" && t.startDate <= today && today <= t.endDate,
+  );
+
+  const weekStart = dashMondayOf(today);
+  const weekEnd = dashAddDays(weekStart, 6);
+  const weekShifts = shifts.filter(
+    (s) => s.date >= weekStart && s.date <= weekEnd,
+  );
+  const weekHours = weekShifts.reduce((sum, s) => sum + dashShiftHours(s), 0);
+  let labourCost = 0;
+  let labourKnown = false;
+  for (const s of weekShifts) {
+    if (s.employeeId == null) continue;
+    const wage = empById.get(s.employeeId)?.hourlyWage;
+    if (wage != null) {
+      labourCost += dashShiftHours(s) * wage;
+      labourKnown = true;
+    }
+  }
+
+  // ---- The day's urgent items --------------------------------
+  type Urgent = {
+    key: string;
+    text: string;
+    go: BitTab;
+    tone: "red" | "amber";
+  };
+  const urgent: Urgent[] = [];
+  for (const s of todaysShifts) {
+    if (s.calledIn) {
+      urgent.push({
+        key: `calledin-${s.id}`,
+        tone: s.backupEmployeeName ? "amber" : "red",
+        go: "staff",
+        text: s.backupEmployeeName
+          ? `${s.employeeName ?? "Someone"} called in for the ${dashFmtTime(s.startTime)} shift — ${s.backupEmployeeName} is the named backup.`
+          : `${s.employeeName ?? "Someone"} called in for the ${dashFmtTime(s.startTime)} shift — no backup named yet.`,
+      });
+    } else if (s.employeeId == null) {
+      urgent.push({
+        key: `open-${s.id}`,
+        tone: "amber",
+        go: "staff",
+        text: `Open shift today at ${dashFmtTime(s.startTime)}${s.role ? ` (${s.role})` : ""} — nobody assigned.`,
+      });
+    }
+  }
+  const expiredCerts = certs.filter(
+    (c) => c.expiryDate != null && c.expiryDate < today,
+  );
+  const expiringCerts = certs.filter(
+    (c) =>
+      c.expiryDate != null &&
+      c.expiryDate >= today &&
+      c.expiryDate <= dashAddDays(today, 30),
+  );
+  if (expiredCerts.length > 0) {
+    urgent.push({
+      key: "certs-expired",
+      tone: "red",
+      go: "staff",
+      text: `${expiredCerts.length} certification${expiredCerts.length === 1 ? " has" : "s have"} expired — ${expiredCerts
+        .slice(0, 3)
+        .map((c) => `${c.employeeName} (${c.name})`)
+        .join(", ")}${expiredCerts.length > 3 ? "…" : ""}`,
+    });
+  }
+  if (expiringCerts.length > 0) {
+    urgent.push({
+      key: "certs-expiring",
+      tone: "amber",
+      go: "staff",
+      text: `${expiringCerts.length} certification${expiringCerts.length === 1 ? "" : "s"} expire${expiringCerts.length === 1 ? "s" : ""} within 30 days — ${expiringCerts
+        .slice(0, 3)
+        .map((c) => `${c.employeeName} (${c.name})`)
+        .join(", ")}${expiringCerts.length > 3 ? "…" : ""}`,
+    });
+  }
+  const outItems = items.filter((i) => i.onHand <= 0);
+  const needItems = business.usesRequisition
+    ? items.filter((i) => i.neededQty > 0)
+    : items.filter((i) => i.par > 0 && i.onHand <= i.par);
+  const expiredItems = items.filter(
+    (i) => i.expiryDate != null && daysUntilExpiry(i.expiryDate) < 0,
+  );
+  const expiringItems = items.filter((i) => {
+    if (i.expiryDate == null) return false;
+    const d = daysUntilExpiry(i.expiryDate);
+    return d >= 0 && d <= 3;
+  });
+  if (outItems.length > 0) {
+    urgent.push({
+      key: "items-out",
+      tone: "red",
+      go: "inventory",
+      text: `Out of stock: ${outItems.length} item${outItems.length === 1 ? "" : "s"} — ${outItems
+        .slice(0, 3)
+        .map((i) => i.name)
+        .join(", ")}${outItems.length > 3 ? "…" : ""}`,
+    });
+  }
+  if (expiredItems.length > 0) {
+    urgent.push({
+      key: "items-expired",
+      tone: "red",
+      go: "inventory",
+      text: `Expired stock: ${expiredItems.length} item${expiredItems.length === 1 ? "" : "s"} past their expiry date.`,
+    });
+  }
+  if (expiringItems.length > 0) {
+    urgent.push({
+      key: "items-expiring",
+      tone: "amber",
+      go: "inventory",
+      text: `Expiring within 3 days: ${expiringItems
+        .slice(0, 3)
+        .map((i) => i.name)
+        .join(", ")}${expiringItems.length > 3 ? "…" : ""}`,
+    });
+  }
+  if (needItems.length > 0) {
+    urgent.push({
+      key: "items-need",
+      tone: "amber",
+      go: "suppliers",
+      text: business.usesRequisition
+        ? `${needItems.length} item${needItems.length === 1 ? "" : "s"} on the order list for the next requisition.`
+        : `${needItems.length} item${needItems.length === 1 ? "" : "s"} at or below par — need ordering.`,
+    });
+  }
+  if (requisition) {
+    urgent.push({
+      key: "requisition-outstanding",
+      tone: "amber",
+      go: "suppliers",
+      text: "A requisition is outstanding — sent and not yet closed.",
+    });
+  }
+  const pendingScans = scans.filter((s) => s.status === "pending");
+  if (pendingScans.length > 0) {
+    urgent.push({
+      key: "scans-pending",
+      tone: "amber",
+      go: "inventory",
+      text: `${pendingScans.length} manifest scan${pendingScans.length === 1 ? "" : "s"} waiting for review.`,
+    });
+  }
+
+  // ---- Stats strip --------------------------------------------
+  const checksThisWeek = rounds.filter((r) => {
+    const k = r.createdAt.slice(0, 10);
+    return k >= weekStart && k <= weekEnd;
+  }).length;
+  const tiles: { label: string; value: string; sub: string; go: BitTab }[] = [
+    {
+      label: "Tracked items",
+      value: String(items.length),
+      sub: `${items.length - outItems.length} in stock · ${outItems.length} out`,
+      go: "inventory",
+    },
+    {
+      label: "Need ordering",
+      value: String(needItems.length),
+      sub: business.usesRequisition ? "on the order list" : "at or below par",
+      go: "suppliers",
+    },
+    {
+      label: "Checks this week",
+      value: String(checksThisWeek),
+      sub: `${rounds.length} on record`,
+      go: "rounds",
+    },
+    {
+      label: "Scheduled this week",
+      value: dashFmtHours(weekHours),
+      sub: labourKnown
+        ? `about ${fmtMoney(labourCost)} in labour`
+        : `${weekShifts.length} shift${weekShifts.length === 1 ? "" : "s"}`,
+      go: "staff",
+    },
+  ];
+  const analytics = analyticsQuery.data;
+  if (eds && analytics?.available && analytics.months.length > 0) {
+    const latest = analytics.months[analytics.months.length - 1];
+    const quarter = analytics.months.slice(-3);
+    if (latest) {
+      tiles.push({
+        label: `Sales — ${latest.label}`,
+        value: fmtMoney(latest.revenue),
+        sub: `${latest.transactions.toLocaleString("en-CA")} transactions`,
+        go: "analytics",
+      });
+    }
+    tiles.push({
+      label: "Sales — past 3 months",
+      value: fmtMoney(quarter.reduce((a, m) => a + m.revenue, 0)),
+      sub: `${quarter
+        .reduce((a, m) => a + m.transactions, 0)
+        .toLocaleString("en-CA")} transactions`,
+      go: "analytics",
+    });
+  }
+
+  const cardCls = "mt-3 rounded-3xl p-4";
+  const cardStyle = { backgroundColor: "var(--surface)" } as const;
+  const headingCls = "text-base font-extrabold";
+
+  return (
+    <section aria-label="Dashboard" className="pb-2">
+      <p
+        className="pt-3 text-sm font-bold"
+        style={{ color: "var(--dim)" }}
+      >
+        {todayLabel} · {business.name}
+      </p>
+
+      {/* Staffing today */}
+      <div className={cardCls} style={cardStyle}>
+        <h3 className={`${headingCls} flex items-center gap-1.5`}>
+          Staffing today
+          <BitInfoTextButton
+            ariaLabel="About Staffing today"
+            text="Today's shifts in start order, from Staff & Scheduling. Call-ins are flagged on the shift, and anyone on time off today is listed under the shifts. Add employees and build the week in Staff & Scheduling."
+          />
+        </h3>
+        {staffQuery.isLoading ? (
+          <p className="mt-2 text-sm" style={{ color: "var(--dim)" }}>
+            Loading today's staffing…
+          </p>
+        ) : employees.length === 0 ? (
+          <p className="mt-2 text-sm" style={{ color: "var(--dim)" }}>
+            No team on file yet.
+          </p>
+        ) : todaysShifts.length === 0 ? (
+          <p className="mt-2 text-sm" style={{ color: "var(--dim)" }}>
+            Nobody is scheduled today.
+          </p>
+        ) : (
+          <ul className="mt-2 flex flex-col gap-2">
+            {todaysShifts.map((s) => (
+              <li
+                key={s.id}
+                className="flex items-baseline justify-between gap-3"
+              >
+                <span className="min-w-0 text-sm">
+                  <span className="font-bold">
+                    {s.employeeName ?? "Open shift"}
+                  </span>
+                  {s.role ? (
+                    <span style={{ color: "var(--dim)" }}> · {s.role}</span>
+                  ) : null}
+                  {s.area ? (
+                    <span style={{ color: "var(--dim)" }}> · {s.area}</span>
+                  ) : null}
+                  {s.calledIn ? (
+                    <span
+                      className="ml-1.5 rounded-md px-1.5 py-0.5 text-[11px] font-bold"
+                      style={{
+                        backgroundColor: "var(--red-soft)",
+                        color: "var(--red)",
+                      }}
+                    >
+                      Called in
+                    </span>
+                  ) : null}
+                </span>
+                <span
+                  className="shrink-0 text-[13px] font-semibold"
+                  style={{ color: "var(--dim)" }}
+                >
+                  {dashFmtTime(s.startTime)} – {dashFmtTime(s.endTime)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {offToday.length > 0 && (
+          <p className="mt-2 text-sm" style={{ color: "var(--dim)" }}>
+            Off today: {offToday.map((t) => t.employeeName).join(", ")}
+          </p>
+        )}
+        <button
+          type="button"
+          onClick={() => onGoTab("staff")}
+          className="mt-3 text-sm font-bold"
+          style={{ color: "var(--accent)" }}
+          aria-label="Open Staff and Scheduling"
+        >
+          Open Staff &amp; Scheduling ›
+        </button>
+      </div>
+
+      {/* The day's urgent items */}
+      <div className={cardCls} style={cardStyle}>
+        <h3 className={`${headingCls} flex items-center gap-1.5`}>
+          Needs attention today
+          <BitInfoTextButton
+            ariaLabel="About Needs attention today"
+            text="Today's flags: call-ins and whether a backup is named, open shifts, expired or expiring certifications, out-of-stock and expired or expiring stock, items that need ordering, an outstanding requisition, and manifest scans waiting for review. Tap a row to open the tab that owns it."
+          />
+        </h3>
+        {urgent.length === 0 ? (
+          <p className="mt-2 text-sm" style={{ color: "var(--dim)" }}>
+            Nothing urgent — no call-ins, open shifts, stock or
+            certification flags for today.
+          </p>
+        ) : (
+          <ul className="mt-1 flex flex-col">
+            {urgent.map((u) => (
+              <li key={u.key}>
+                <button
+                  type="button"
+                  onClick={() => onGoTab(u.go)}
+                  className="flex w-full items-center gap-2.5 py-2 text-left"
+                  aria-label={u.text}
+                >
+                  <span
+                    aria-hidden
+                    className="h-2.5 w-2.5 shrink-0 rounded-full"
+                    style={{
+                      backgroundColor:
+                        u.tone === "red" ? "var(--red)" : "var(--amber)",
+                    }}
+                  />
+                  <span className="min-w-0 flex-1 text-sm font-semibold">
+                    {u.text}
+                  </span>
+                  <span
+                    aria-hidden
+                    className="shrink-0 font-bold"
+                    style={{ color: "var(--dim)" }}
+                  >
+                    ›
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      {/* Ed's production snapshot (Ed's Real Scoop only): the
+          made-in-house picture for today — flavours on by
+          family and the always-on standard flavours checklist
+          (the two pieces Derek kept when he settled the
+          snapshot piece by piece, 2026-12-07; Ready to make
+          and the By-category roll-up were dropped, not
+          relocated). It led the Analytics tab until Derek
+          moved it here: production is dashboard content, and
+          Analytics is the charts page (sales, trends,
+          budget). */}
+      {eds && <EdsProductionOverview items={items} />}
+
+      {/* Stats strip */}
+      <h3 className={`${headingCls} mt-4 flex items-center gap-1.5 px-1`}>
+        Stats
+        <BitInfoTextButton
+          ariaLabel="About Stats"
+          text="Stock and check figures for this business, plus the week's scheduled hours and labour estimate from the week's shifts. A business with a sales dataset also gets its latest month and past quarter here. Tap a tile to open the tab behind it."
+        />
+      </h3>
+      <div className="mt-2 grid grid-cols-2 gap-2">
+        {tiles.map((t) => (
+          <button
+            key={t.label}
+            type="button"
+            onClick={() => onGoTab(t.go)}
+            aria-label={`${t.label}: ${t.value} — ${t.sub}`}
+            className="rounded-3xl p-3.5 text-left"
+            style={{ backgroundColor: "var(--surface)", color: "var(--text)" }}
+          >
+            <span className="block text-[26px] font-extrabold leading-none">
+              {t.value}
+            </span>
+            <span className="mt-1 block text-[13px] font-bold leading-tight">
+              {t.label}
+            </span>
+            <span
+              className="mt-0.5 block text-[13px] leading-tight"
+              style={{ color: "var(--dim)" }}
+            >
+              {t.sub}
+            </span>
+          </button>
+        ))}
+      </div>
+    </section>
   );
 }
 
@@ -20703,10 +27659,12 @@ export function BitApp({
   openCloudOnMount: boolean;
 }) {
   const queryClient = useQueryClient();
-  // BIT opens on Inventory Checks (Derek, 2026-11-19); the
-  // Business page's pick still lands on Checks explicitly,
-  // as it always has.
-  const [tab, setTab] = useState<BitTab>("rounds");
+  // BIT opens on the Dashboard tab (Derek, 2026-12-07,
+  // superseding the 2026-11-19 open-on-Checks rule); the
+  // Business page's pick and the entry business pick land
+  // on Dashboard explicitly too, as they always land on
+  // the tab BIT opens on.
+  const [tab, setTab] = useState<BitTab>("dashboard");
   // A request for Inventory Checks to open a specific calendar
   // day, made from outside that tab (the Requisitions tab's
   // Edit button on a saved requisition — Derek, 2026-11-19):
@@ -20730,6 +27688,18 @@ export function BitApp({
   // re-run/edit mode for an existing business's setup anymore —
   // once a business is set up, its setup cannot be erased.
   const [addOpen, setAddOpen] = useState(false);
+  // Entry business pick (Derek, 2026-12-07): after the user
+  // picks the BIT side, when they have more than one business
+  // the EntryBusinessPicker page comes first and they choose
+  // the business they're working on before any tab shows; with
+  // a single business (or none) it never appears. BitApp
+  // remounts on every side switch, so the pick is asked on
+  // every entry to BIT. Arriving with the Connect Cloud panel
+  // already open (from the HIT drawer's Connect entry) starts
+  // past the pick — that trip is about the business already
+  // in use.
+  const [entryPickDone, setEntryPickDone] =
+    useState(openCloudOnMount);
   // The active business (Alpha 0.69) — the hall being worked on:
   // null = the first business, exactly the pre-switcher behaviour.
   // Switching swaps every tab — inventory, checks, requisition /
@@ -20875,7 +27845,129 @@ export function BitApp({
     };
   }, [rawData, pendingBitCounts]);
   const business = data?.business ?? null;
+  // Stale active business (Derek, 2026-12-08): when the held
+  // business id names a business that no longer exists — The
+  // Daily Scoop was removed from BIT at Derek's direction —
+  // land on TFS (the requisition business, his primary) rather
+  // than the setup wizard, which is what a null business would
+  // otherwise show. Falls back to the first business when no
+  // TFS business is on file.
+  useEffect(() => {
+    if (!data || activeBusinessId == null) return;
+    if (data.businesses.some((b) => b.id === activeBusinessId)) return;
+    const tfs =
+      data.businesses.find((b) => b.usesRequisition) ?? data.businesses[0];
+    if (tfs) onActiveBusinessChange(tfs.id);
+  }, [data, activeBusinessId, onActiveBusinessChange]);
   const showWizard = business == null || addOpen;
+  // The entry pick page (Derek, 2026-12-07): only while the
+  // side has just been entered, a business is loaded, the
+  // setup wizard isn't up, and there is more than one business
+  // to pick from.
+  const showEntryPicker =
+    !!data &&
+    !!business &&
+    !showWizard &&
+    !entryPickDone &&
+    data.businesses.length > 1;
+  // The tabs this business shows (Derek, 2026-12-07): the
+  // Analytics tab exists only for Ed's Real Scoop; Suppliers
+  // & Orders shows for every business since the Orders tab
+  // was folded into it.
+  // Diagnostics (producer tracker): the tab shows only while
+  // this copy acts as the Primary (producer) role — a Connected
+  // copy never sees it, and the server returns it no data.
+  const accountSettingsQuery = useQuery({
+    queryKey: ["account-settings"],
+    queryFn: () => api.getAccountSettings({}),
+  });
+  const isProducer = accountSettingsQuery.data?.role === "primary";
+  // Employee side (Derek, 2026-12-11): a Connected copy is an
+  // employee's copy — BIT swaps the whole tab set for the
+  // bare-bones employee gate (connect / waiting / Scheduling ·
+  // Inventory Checks · My Profile), built from the approved
+  // scheduling sample on the existing Primary/Connected roles.
+  const isEmployeeCopy = accountSettingsQuery.data?.role === "connected";
+  const employeeMeQuery = useQuery({
+    queryKey: ["bit-employee-me"],
+    queryFn: () => api.getBitEmployeeMe({}),
+    enabled: isEmployeeCopy,
+  });
+  // A linked employee copy works on ITS location's business:
+  // steer the active business to the linked one whenever it
+  // points elsewhere.
+  useEffect(() => {
+    const linkedBiz = employeeMeQuery.data?.linked?.businessId;
+    if (
+      isEmployeeCopy &&
+      linkedBiz != null &&
+      activeBusinessId !== linkedBiz
+    ) {
+      onActiveBusinessChange(linkedBiz);
+    }
+  }, [
+    isEmployeeCopy,
+    employeeMeQuery.data,
+    activeBusinessId,
+    onActiveBusinessChange,
+  ]);
+  const visibleTabs = (business ? bitTabsFor(business) : BIT_TABS).filter(
+    (t) => t.id !== "diagnostics" || isProducer,
+  );
+  // If the role flips to Connected while Diagnostics is open,
+  // fall back to Dashboard — the tab no longer exists here.
+  useEffect(() => {
+    if (!isProducer && tab === "diagnostics") setTab("dashboard");
+  }, [isProducer, tab]);
+  // If the business being worked on isn't Ed's and the current
+  // tab is Analytics (left over from working on Ed's), fall
+  // back to Inventory Checks — that tab doesn't exist for
+  // this business.
+  useEffect(() => {
+    if (business && !isEdsRealScoop(business) && tab === "analytics") {
+      setTab("rounds");
+    }
+  }, [business, tab]);
+
+  // Swipe tab row (Derek, 2026-12-07): the tab bar no longer
+  // squeezes every tab into the screen width — each tab keeps
+  // its full-size button and the row itself scrolls sideways,
+  // so all the tabs are reached by swiping left and right.
+  // The active tab is centred in the row whenever it changes
+  // (a tap on a partly-visible tab, a card deep-link, a
+  // business switch), and the edge fades track whether more
+  // tabs sit off either end.
+  const tabBarRef = useRef<HTMLDivElement | null>(null);
+  const tabBtnRefs = useRef<
+    Partial<Record<BitTab, HTMLButtonElement | null>>
+  >({});
+  const [tabBarEdges, setTabBarEdges] = useState({
+    left: false,
+    right: false,
+  });
+  const updateTabBarEdges = () => {
+    const el = tabBarRef.current;
+    if (!el) return;
+    setTabBarEdges({
+      left: el.scrollLeft > 4,
+      right: el.scrollLeft < el.scrollWidth - el.clientWidth - 4,
+    });
+  };
+  useEffect(() => {
+    const scroller = tabBarRef.current;
+    const btn = tabBtnRefs.current[tab];
+    if (scroller && btn) {
+      const target =
+        btn.offsetLeft - (scroller.clientWidth - btn.clientWidth) / 2;
+      scroller.scrollTo({ left: target, behavior: "smooth" });
+    }
+    updateTabBarEdges();
+  }, [tab, visibleTabs.length]);
+  useEffect(() => {
+    updateTabBarEdges();
+    window.addEventListener("resize", updateTabBarEdges);
+    return () => window.removeEventListener("resize", updateTabBarEdges);
+  }, []);
 
   // Remember the TFS hall being worked on (Beta 0.35): whenever
   // the active business is a TFS hall, it becomes the remembered
@@ -20940,23 +28032,28 @@ export function BitApp({
               the tab you're on — shown only while the tab UI
               is live (a business open, no setup wizard), the
               same condition the tab bar itself renders under.
-              The order tab takes its business's own name:
-              "Requisitions" for a requisition business,
-              "Order Email" otherwise. */}
-          {data && business && !showWizard && (
+              The consolidated Suppliers & Orders tab is
+              named in full, like the others. */}
+          {data && business && !showWizard && !isEmployeeCopy && (
             <span
               className="text-[13px] font-bold leading-tight"
               style={{ color: "var(--dim)" }}
             >
-              {tab === "rounds"
+              {showEntryPicker
+                ? "Choose your business"
+                : tab === "dashboard"
+                ? "Dashboard"
+                : tab === "rounds"
                 ? "Inventory Checks"
-                : tab === "order"
-                  ? business.usesRequisition
-                    ? "Requisitions"
-                    : "Order Email"
-                  : tab === "inventory"
-                    ? "Inventory"
-                    : "Analytics"}
+                : tab === "inventory"
+                  ? "Inventory"
+                  : tab === "staff"
+                    ? "Staff & Scheduling"
+                    : tab === "suppliers"
+                      ? "Suppliers & Orders"
+                      : tab === "diagnostics"
+                        ? "Diagnostics"
+                        : "Analytics"}
             </span>
           )}
         </div>
@@ -21019,10 +28116,10 @@ export function BitApp({
               // business or hall (the whole BIT state is read per
               // business). A plain pick (a hall chosen under
               // "Change hall") closes the panel and lands on
-              // Inventory Checks, the same tab BIT itself opens
-              // on (Derek, 2026-11-19: this pick was the last
-              // flow still landing on Inventory, and he had it
-              // changed to Checks too); a `stay` pick (opening
+              // Dashboard, the same tab BIT itself opens on
+              // (Derek, 2026-12-07 — the pick follows BIT's
+              // opening tab, which was Checks until then); a
+              // `stay` pick (opening
               // another business's entry) keeps the Business page
               // open in the panel so that business's own
               // specifics show inside its entry.
@@ -21030,7 +28127,7 @@ export function BitApp({
               setAddOpen(false);
               if (!opts?.stay) {
                 setCloudOpen(false);
-                setTab("rounds");
+                setTab("dashboard");
                 closeSettings();
               }
             }}
@@ -21201,7 +28298,7 @@ export function BitApp({
         </div>
       )}
 
-      {data && showWizard && (
+      {data && showWizard && !isEmployeeCopy && (
         <BitSetupWizard
           // The wizard only ever creates a NEW business (first
           // run, or an additional one via "Add New Business"), so
@@ -21222,7 +28319,33 @@ export function BitApp({
         />
       )}
 
-      {data && business && !showWizard && (
+      {data && business && !showWizard && showEntryPicker && !isEmployeeCopy && (
+        <EntryBusinessPicker
+          businesses={data.businesses}
+          activeBusiness={business}
+          lastHallId={lastTfsHallId}
+          onPick={(id) => {
+            // The pick makes the chosen business the one being
+            // worked on (every tab repopulates from it) and
+            // lands on Dashboard, the tab BIT opens on — the
+            // same landing as the Settings Business page's
+            // pick.
+            onActiveBusinessChange(id);
+            setTab("dashboard");
+            setEntryPickDone(true);
+          }}
+        />
+      )}
+
+      {/* Employee side (2026-12-11): a Connected copy never
+          sees the manager tab set — the gate shows the connect
+          screen, the waiting-on-approval card, or the
+          bare-bones employee shell for its linked location. */}
+      {isEmployeeCopy && (
+        <BitEmployeeGate business={business} bitData={data ?? null} />
+      )}
+
+      {data && business && !showWizard && !showEntryPicker && !isEmployeeCopy && (
         <>
           {/* The big business box that used to sit here — the
               active business's name, stats and switcher — is
@@ -21250,19 +28373,57 @@ export function BitApp({
             </div>
           )}
 
-          <nav aria-label="Business tracker" className="pt-3">
+          {/* Sample banner (Derek, 2026-12-07): while the
+              business being worked on is a quick-intake sample,
+              a slim strip above the tabs says so and carries
+              the intake answers that don't live on a tab of
+              their own — the order model and the count / order
+              rhythm — so the sample reads as theirs at a
+              glance. */}
+          {business.sampleIntake && (
             <div
-              className="flex rounded-full border p-1.5"
+              className="mt-3 rounded-3xl border px-4 py-2.5"
+              style={{
+                borderColor: "var(--accent)",
+                backgroundColor: "var(--accent-soft)",
+              }}
+              role="note"
+            >
+              <p className="text-sm">
+                <span className="font-bold">Sample business</span>
+                {" — built from a quick intake: orders by "}
+                {business.sampleIntake.orderModel === "pars"
+                  ? "set pars / reorder points"
+                  : "counting what's needed"}
+                {` · counts ${business.sampleIntake.countFrequency.toLowerCase()} · orders ${business.sampleIntake.orderFrequency.toLowerCase()}`}
+                {business.sampleIntake.staffCount
+                  ? ` · about ${business.sampleIntake.staffCount} staff`
+                  : ""}
+                {". Counts and pars are starting points for their first real count."}
+              </p>
+            </div>
+          )}
+
+          <nav aria-label="Business tracker" className="relative pt-3">
+            <div
+              ref={tabBarRef}
+              onScroll={updateTabBarEdges}
+              className="bit-tab-scroll flex snap-x snap-proximity overflow-x-auto scroll-smooth rounded-full border p-1.5"
               style={{
                 backgroundColor: "var(--surface)",
                 borderColor: "var(--border)",
                 boxShadow: "0 10px 28px rgba(0, 0, 0, 0.45)",
+                scrollbarWidth: "none",
               }}
               role="group"
             >
-              {BIT_TABS.map((t) => {
+              {visibleTabs.map((t) => {
+                // The at-or-below-par count rides on the
+                // Suppliers & Orders tab now — the tab the old
+                // Orders tab folded into, whose ordering
+                // section works from that same list.
                 const badge =
-                  t.id === "order"
+                  t.id === "suppliers"
                     ? data.items.filter(
                         // Same one par definition as the business-box
                         // subtitle (Beta 0.02, audit #3): at or below
@@ -21270,23 +28431,20 @@ export function BitApp({
                         (i) => i.onHand <= i.par && i.par > 0,
                       ).length
                     : 0;
-                // Requisition businesses (TFS) call the third tab
-                // "Requisitions"; every other business keeps
-                // "Order Email".
-                const label =
-                  t.id === "order" && business.usesRequisition
-                    ? "Requisitions"
-                    : t.label;
+                const label = t.label;
                 return (
                   <button
                     key={t.id}
+                    ref={(el) => {
+                      tabBtnRefs.current[t.id] = el;
+                    }}
                     type="button"
                     aria-pressed={tab === t.id}
                     aria-label={
                       badge > 0 ? `${label} (${badge})` : label
                     }
                     onClick={() => setTab(t.id)}
-                    className="flex h-16 min-w-0 flex-1 items-center justify-center overflow-hidden rounded-full px-0.5 py-0.5"
+                    className="flex h-16 min-w-16 flex-1 snap-center items-center justify-center overflow-hidden rounded-full px-0.5 py-0.5"
                     style={
                       tab === t.id
                         ? {
@@ -21302,9 +28460,10 @@ export function BitApp({
                         header title instead, and each button's
                         aria-label carries its full name (with the
                         count appended, as the visible label used
-                        to read). The order tab's at-or-below-par
-                        count, which rode in its label text, is
-                        now a small pill on the icon's corner. */}
+                        to read). The Suppliers & Orders tab's
+                        at-or-below-par count, which rode in the
+                        old Orders tab's label text, is a small
+                        pill on the icon's corner. */}
                     <span className="relative" aria-hidden>
                       <BitTabIcon id={t.id} />
                       {badge > 0 && (
@@ -21323,50 +28482,93 @@ export function BitApp({
                 );
               })}
             </div>
-          </nav>
-          <div className="flex items-center justify-between gap-2 pt-1">
-            {business.hasAnalytics ? (
-              <button
-                type="button"
-                aria-pressed={tab === "analytics"}
-                onClick={() => setTab("analytics")}
-                className="rounded-full px-4 py-2 text-sm font-bold"
+            {/* Swipe affordances (Derek, 2026-12-07): a fade
+                with a chevron at either end of the pill while
+                more tabs sit off that side, so the row reads
+                as swipeable instead of just cut off. They sit
+                over the pill's ends (the nav's pt-3 offset
+                matches the pill's top) and never take taps. */}
+            {tabBarEdges.left && (
+              <div
+                aria-hidden
+                className="pointer-events-none absolute bottom-0 left-0 top-3 flex w-10 items-center justify-start rounded-l-full pl-1.5"
                 style={{
-                  backgroundColor: "var(--accent)",
-                  color: "var(--accent-text)",
-                  ...(tab === "analytics"
-                    ? {
-                        boxShadow:
-                          "0 0 0 2px var(--bg), 0 0 0 4.5px var(--accent)",
-                      }
-                    : {}),
+                  background:
+                    "linear-gradient(to right, var(--surface) 30%, transparent)",
+                  color: "var(--dim)",
                 }}
               >
-                Analytics
-              </button>
-            ) : (
-              <span />
+                <svg
+                  className="h-5 w-5"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth={2.4}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <path d="M14.5 5.5L8 12l6.5 6.5" />
+                </svg>
+              </div>
             )}
-          </div>
+            {tabBarEdges.right && (
+              <div
+                aria-hidden
+                className="pointer-events-none absolute bottom-0 right-0 top-3 flex w-10 items-center justify-end rounded-r-full pr-1.5"
+                style={{
+                  background:
+                    "linear-gradient(to left, var(--surface) 30%, transparent)",
+                  color: "var(--dim)",
+                }}
+              >
+                <svg
+                  className="h-5 w-5"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth={2.4}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <path d="M9.5 5.5L16 12l-6.5 6.5" />
+                </svg>
+              </div>
+            )}
+          </nav>
+          {/* Analytics is a header tab now (Derek, 2026-12-07):
+              the standalone Analytics button that sat under the
+              tab bar for dataset businesses is gone — Analytics
+              sits in the tab bar furthest to the right, with
+              Staff beside it (Staff and Suppliers & Orders
+              swapped places, Derek, 2026-12-08). Analytics is
+              Ed's Real Scoop only (Derek, 2026-12-07
+              correction); Suppliers & Orders shows for every
+              business since the Orders tab folded into it. */}
 
           {/* Sneaker dashboard header (Derek, 2026-11-27 —
               the Bakar template leads): the template's
-              dashboard structure — the business profile card
-              and a grid of KPI stat cards — carrying this
-              business's real figures from the same getBitState
-              data the tabs run on. Tapping a card goes to the
-              tab that owns the figure. Order (Derek,
-              2026-11-28): the tab bar sits at the very top of
-              the BIT screen, above this header; inside the
-              header the profile card leads and the KPI cards
-              sit under it, each showing its number with an ⓘ
-              beside it that carries the label and the card's
-              stats. The wide stock-health card that sat
-              between them was removed (Derek, 2026-12-06),
-              as were the Need ordering and Out of stock
-              counters (Derek, 2026-12-06) — only Tracked
-              items and Checks on record remain. */}
-          {(() => {
+              dashboard structure — a grid of KPI stat cards —
+              carrying this business's real figures from the
+              same getBitState data the tabs run on. Tapping a
+              card goes to the tab that owns the figure. Order
+              (Derek, 2026-11-28): the tab bar sits at the very
+              top of the BIT screen, above this header; inside
+              the header the KPI cards lead, each showing its
+              number with an ⓘ beside it that carries the label
+              and the card's stats. The wide stock-health card
+              that sat between them was removed (Derek,
+              2026-12-06), as were the Need ordering and Out of
+              stock counters (Derek, 2026-12-06) — only Tracked
+              items and Checks on record remain. The business
+              profile row that used to lead this header is also
+              gone (Derek, 2026-12-07): switching businesses
+              lives in Settings, via the drawer's Business
+              entry. The two counters no longer sit above every
+              tab (Derek, 2026-12-08): they show only on the
+              Inventory Checks tab, the tab the Checks on record
+              counter points at and where the counts are worked
+              with. */}
+          {tab === "rounds" && (() => {
             const dashItems = data.items;
             const dashTotal = dashItems.length;
             const dashOut = dashItems.filter((i) => i.onHand <= 0).length;
@@ -21398,58 +28600,12 @@ export function BitApp({
             ];
             return (
               <section aria-label="Business dashboard" className="pt-2">
-                {/* The template's Menu-screen profile card
-                    (template-led rebuild, Derek, 2026-11-27): the
-                    dashboard opens on the business being worked
-                    on — its hall or name and its kind, from the
-                    business's own record — the way the template's
-                    Menu opens on the user's profile card. Every
-                    figure under it is THIS business's (the whole
-                    BIT state is read per business), and the card
-                    says so. Tapping it opens the Settings
-                    Business page, where the business or hall is
-                    switched. */}
-                <button
-                  type="button"
-                  aria-label={`Business: ${
-                    business.usesRequisition
-                      ? hallShortName(business)
-                      : business.name
-                  } — open the Business page`}
-                  onClick={() => {
-                    setSettingsCategory(null);
-                    setSettingsPage("business");
-                    setSettingsOpen(true);
-                  }}
-                  className="flex w-full items-center gap-3 rounded-3xl p-3.5 text-left"
-                  style={{ backgroundColor: "var(--surface)" }}
-                >
-                  <BitIconChip tint="teal" kind="building" round size={44} />
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-base font-extrabold">
-                      {business.usesRequisition
-                        ? hallShortName(business)
-                        : business.name}
-                    </span>
-                    <span
-                      className="block truncate text-[13px] font-semibold"
-                      style={{ color: "var(--dim)" }}
-                    >
-                      {business.usesRequisition
-                        ? `Fire department · ${businessShortName(business)}`
-                        : business.type === "Other" && business.customType
-                          ? business.customType
-                          : business.type}
-                    </span>
-                  </span>
-                  <span
-                    aria-hidden="true"
-                    className="shrink-0 text-xl font-bold"
-                    style={{ color: "var(--dim)" }}
-                  >
-                    ›
-                  </span>
-                </button>
+                {/* No business row here anymore (Derek,
+                    2026-12-07): the profile card that named the
+                    business being worked on and opened the
+                    Business page is removed — switching
+                    businesses is done in Settings, via the
+                    drawer's Business entry. */}
                 {/* The template's Statistics KPI cards — the
                     two counters (Derek, 2026-11-28, labels
                     back): a tinted circular icon chip leads, the
@@ -21514,19 +28670,31 @@ export function BitApp({
                     </div>
                   ))}
                 </div>
-                <BitLegendCard
-                  business={business}
-                  items={dashItems}
-                  showShifts={
-                    business.shiftRotation != null ||
-                    (data.requisition?.shift ?? null) !== null
-                  }
-                  idPrefix="bit-home"
-                />
+                {/* No legend card under the counters anymore
+                    (Derek's legend review, 2026-12-07): the
+                    colour key sat under these two plain number
+                    counters — which use no colours at all — and
+                    repeated at the top of EVERY tab, explaining
+                    colours that live on other screens. It read
+                    as clutter on most tabs. The colour key now
+                    lives only where the colours it explains
+                    actually appear: beneath the Checks
+                    calendar, beside the dedicated shift-colour
+                    row there. */}
               </section>
             );
           })()}
 
+          {tab === "dashboard" && (
+            <BitDashboardTab
+              business={business}
+              items={data.items}
+              rounds={data.rounds}
+              requisition={data.requisition}
+              scans={data.scans}
+              onGoTab={setTab}
+            />
+          )}
           {tab === "rounds" && (
             <RoundsTab
               business={business}
@@ -21537,6 +28705,7 @@ export function BitApp({
               draftExtras={data.draftExtras}
               requisition={data.requisition}
               requisitionHistory={data.requisitionHistory}
+              productionLog={data.productionLog}
               enterDayRequest={checksEnterDay}
             />
           )}
@@ -21555,26 +28724,75 @@ export function BitApp({
               panelRequest={invPanelRequest}
             />
           )}
-          {tab === "analytics" && business.hasAnalytics && (
-            <AnalyticsTab business={business} />
+          {/* Analytics renders only for Ed's Real Scoop
+              (Derek, 2026-12-07) — the gate here backs the tab
+              bar's, so a leftover tab state can never surface
+              it for another business. Suppliers & Orders
+              renders for every business: Requisitions for a
+              requisition business; supplier profiles with the
+              lesser Email button for every other — the
+              order-specific email moved to the Inventory
+              Checks tab's Suppliers section (Derek,
+              2026-12-10). */}
+          {tab === "analytics" && isEdsRealScoop(business) && (
+            <AnalyticsHubTab business={business} />
           )}
-          {tab === "order" &&
+          {tab === "suppliers" &&
             (business.usesRequisition ? (
-              <RequisitionTab
+              <SuppliersTab
                 business={business}
                 items={data.items}
-                manifestItems={data.manifestItems}
-                requisition={data.requisition}
-                history={data.requisitionHistory}
-                onEditRequisition={editRequisitionDay}
+                orderSection={
+                  <RequisitionTab
+                    business={business}
+                    items={data.items}
+                    manifestItems={data.manifestItems}
+                    requisition={data.requisition}
+                    history={data.requisitionHistory}
+                    onEditRequisition={editRequisitionDay}
+                  />
+                }
               />
             ) : (
-              <OrderEmailTab
+              <SuppliersWithOrderEmail
                 business={business}
                 items={data.items}
-                rounds={data.rounds}
               />
             ))}
+          {/* Staff & Scheduling (generic template, Derek,
+              2026-12-07): shown for EVERY business — it was
+              built generic first, unlike Analytics above, which
+              stays Ed's-only until Derek decides otherwise. */}
+          {tab === "staff" && (
+            <StaffTab
+              businessId={business.id}
+              businessName={business.name}
+              areas={business.categories}
+            />
+          )}
+          {/* Diagnostics & data health (producer tracker): the
+              tab bar only offers it to the Primary (producer)
+              role, and this gate backs that — a Connected copy
+              never renders it. */}
+          {tab === "diagnostics" && isProducer && (
+            <BitDiagnosticsTab
+              businessId={business.id}
+              businessName={business.name}
+            />
+          )}
+
+          {/* Help chatbot v1: the floating Help control rides
+              over every BIT tab for every role — a Connected
+              copy (a pilot shop) needs it most. It answers from
+              the curated guide only, logs the conversation for
+              the producer's Diagnostics review, and escalates
+              via a downloadable support report. */}
+          {!showEntryPicker && (
+            <BitHelpChat
+              businessId={business.id}
+              businessName={business.name}
+            />
+          )}
 
           {/* No "Add New Business" button at the bottom of the
               tabs anymore (Derek's request): adding a business
