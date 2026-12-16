@@ -8,6 +8,7 @@ useState,
 } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type ApiResponse } from "./api";
+import { fetchFullHitList } from "./pagedFetch";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import {
@@ -2342,7 +2343,7 @@ export function ShoppingTab() {
   // section's own rows.)
   const hit = useQuery({
     queryKey: ["hit"],
-    queryFn: () => api.getHitList({}),
+    queryFn: () => fetchFullHitList(),
   });
   const [quantities, setQuantities] = useState<Record<string, number>>(
     {},

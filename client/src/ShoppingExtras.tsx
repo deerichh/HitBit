@@ -8,6 +8,7 @@ type ReactNode,
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { fileToBase64 } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
+import { fetchFullReceiptFiles } from "./pagedFetch";
 import { fmtDateDMY, fmtDateTimeDMY, fmtTimeDMY } from "./dateFormat";
 import { INFO_BUTTON_STYLE, useHoldInfo } from "./popupHooks";
 import { TopPopupShell } from "./TopPopup";
@@ -1363,7 +1364,7 @@ function ReceiptFilesArchive() {
   const queryClient = useQueryClient();
   const filesQuery = useQuery({
     queryKey: ["receipt-files"],
-    queryFn: () => api.getReceiptFiles({}),
+    queryFn: () => fetchFullReceiptFiles(),
   });
   // The log itself, its month groups and the opened receipt
   // entries all START COLLAPSED (Derek, 2026-11-19) — the
@@ -1902,6 +1903,8 @@ function ReceiptFilesArchive() {
                         <img
                           src={f.imageUrl}
                           alt=""
+                          loading="lazy"
+                          decoding="async"
                           className="h-10 w-10 rounded-md object-cover"
                           style={{ border: "1px solid var(--border)" }}
                         />
@@ -1986,6 +1989,8 @@ function ReceiptFilesArchive() {
                             <img
                               src={f.imageUrl}
                               alt={`The full photo of the ${receiptName}`}
+                              loading="lazy"
+                              decoding="async"
                               className="mb-1.5 w-full rounded-lg object-contain"
                               style={{
                                 border: "1px solid var(--border)",

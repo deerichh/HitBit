@@ -1,4 +1,6 @@
 import {
+lazy,
+Suspense,
 useEffect,
 useRef,
 useState,
@@ -11,20 +13,7 @@ import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "./api";
 import { setAppTimeZone } from "./dateFormat";
-import { ShoppingTab } from "./ShoppingTab";
-import { CountStockItem, HitListTab } from "./HitListTab";
 import { requestStocktakeStart } from "./stocktakeRequest";
-import { MealPlannerTab } from "./MealPlannerTab";
-import { HitAnalyticsTab } from "./HitAnalyticsTab";
-import { HitDashboard } from "./HitDashboard";
-import { BitApp } from "./BitApp";
-import { HouseholdSetup } from "./HouseholdSetup";
-import { AccountPolicy } from "./AccountPolicy";
-import { BackupsPage } from "./BackupsPage";
-import { ActivityPage } from "./ActivityLog";
-import { MealListPage } from "./MealListPage";
-import { CalendarRefreshItem, ConnectPage } from "./CalendarConnect";
-import { SwipeSettingsPage } from "./RecipeSwipe";
 import {
 GearButton,
 SettingsDrawer,
@@ -40,6 +29,91 @@ SalesRefreshItem,
 import { themeStamp, useThemeMode } from "./themeMode";
 import { useOutboxEngine } from "./offlineOutbox";
 import { OfflineSyncBar } from "./OfflineSyncBar";
+
+// ---- Lazily-loaded surfaces (Audit #27 code-splitting,
+// 2026-12-16): every tab and settings page beyond the entry
+// chooser and the side shells loads as its own chunk on demand
+// instead of riding in the initial bundle. The chooser's
+// doorway previews still pre-warm the HIT and BIT chunks on
+// their stagger timers after the chooser paints, so a tap's
+// walk-in lands on a ready side exactly as before; the offline
+// outbox engine above stays in the initial bundle and runs
+// from first paint, untouched.
+const BitApp = lazy(
+  () => import("./BitApp").then((m) => ({ default: m.BitApp })),
+);
+const HitDashboard = lazy(
+  () => import("./HitDashboard").then((m) => ({ default: m.HitDashboard })),
+);
+const ShoppingTab = lazy(
+  () => import("./ShoppingTab").then((m) => ({ default: m.ShoppingTab })),
+);
+const HitListTab = lazy(
+  () => import("./HitListTab").then((m) => ({ default: m.HitListTab })),
+);
+const CountStockItem = lazy(
+  () =>
+    import("./HitListTab").then((m) => ({ default: m.CountStockItem })),
+);
+const MealPlannerTab = lazy(
+  () =>
+    import("./MealPlannerTab").then((m) => ({
+      default: m.MealPlannerTab,
+    })),
+);
+const HitAnalyticsTab = lazy(
+  () =>
+    import("./HitAnalyticsTab").then((m) => ({
+      default: m.HitAnalyticsTab,
+    })),
+);
+const HouseholdSetup = lazy(
+  () =>
+    import("./HouseholdSetup").then((m) => ({
+      default: m.HouseholdSetup,
+    })),
+);
+const AccountPolicy = lazy(
+  () =>
+    import("./AccountPolicy").then((m) => ({
+      default: m.AccountPolicy,
+    })),
+);
+const BackupsPage = lazy(
+  () => import("./BackupsPage").then((m) => ({ default: m.BackupsPage })),
+);
+const ActivityPage = lazy(
+  () => import("./ActivityLog").then((m) => ({ default: m.ActivityPage })),
+);
+const MealListPage = lazy(
+  () => import("./MealListPage").then((m) => ({ default: m.MealListPage })),
+);
+const ConnectPage = lazy(
+  () =>
+    import("./CalendarConnect").then((m) => ({ default: m.ConnectPage })),
+);
+const CalendarRefreshItem = lazy(
+  () =>
+    import("./CalendarConnect").then((m) => ({
+      default: m.CalendarRefreshItem,
+    })),
+);
+const SwipeSettingsPage = lazy(
+  () =>
+    import("./RecipeSwipe").then((m) => ({
+      default: m.SwipeSettingsPage,
+    })),
+);
+
+/** Placeholder while a lazily-loaded surface's chunk loads. */
+function ChunkLoading({ label }: { label: string }) {
+  return (
+    <p className="py-12 text-center text-sm text-[var(--dim)]">
+      Loading {label}…
+    </p>
+  );
+}
+
 import hitDoorPhoto from "./assets/exterior-door.webp";
 import bitCargoPhoto from "./assets/cargo-truck.webp";
 import bitCargoOpenPhoto from "./assets/cargo-truck-open.webp";
@@ -107,7 +181,7 @@ const BIT_ENTRY_EXPAND_START_MS = 1420;
     same week keep that week's number. The label went back to
     Alpha at 0.23 — a title change only, no code rollback; the
     app itself is at the former Beta 0.51 feature level. */
-export const APP_TITLE = "HitBit Alpha 0.25";
+export const APP_TITLE = "HitBit Alpha 0.26";
 
 const TABS: { id: Tab; label: string }[] = [
   { id: "dashboard", label: "Dashboard" },
@@ -733,7 +807,9 @@ function HitFirstScreen() {
           ))}
         </div>
       </nav>
-      <HitDashboard onGoTab={() => {}} />
+      <Suspense fallback={<ChunkLoading label="Dashboard" />}>
+        <HitDashboard onGoTab={() => {}} />
+      </Suspense>
     </div>
   );
 }
@@ -1496,14 +1572,16 @@ export function App() {
   // instance.
   const hitFirstScreenEl = <HitFirstScreen />;
   const bitPreviewEl = (
-    <BitApp
+    <Suspense fallback={<ChunkLoading label="BIT" />}>
+      <BitApp
       onSwitch={() => {}}
       activeBusinessId={bitBusinessId}
       onActiveBusinessChange={() => {}}
       lastTfsHallId={bitTfsHallId}
       onLastTfsHallChange={() => {}}
       openCloudOnMount={false}
-    />
+      />
+    </Suspense>
   );
 
   return (
@@ -1565,7 +1643,8 @@ export function App() {
 
         {side === "bit" && (
           <div className="side-enter">
-            <BitApp
+            <Suspense fallback={<ChunkLoading label="BIT" />}>
+              <BitApp
               onSwitch={() => setSide("hit")}
               onShowChooser={() => setSide("chooser")}
               activeBusinessId={bitBusinessId}
@@ -1573,7 +1652,8 @@ export function App() {
               lastTfsHallId={bitTfsHallId}
               onLastTfsHallChange={setBitTfsHallId}
               openCloudOnMount={bitOpenCloud}
-            />
+              />
+            </Suspense>
           </div>
         )}
 
@@ -1615,9 +1695,11 @@ export function App() {
                 </span>
               </div>
             </div>
-            <HouseholdSetup
-              onClose={() => setHitSetupGateClosed(true)}
-            />
+            <Suspense fallback={<ChunkLoading label="Household Setup" />}>
+              <HouseholdSetup
+                onClose={() => setHitSetupGateClosed(true)}
+              />
+            </Suspense>
           </div>
         )}
 
@@ -1706,10 +1788,11 @@ export function App() {
               wide={settingsPage !== null}
             >
               {settingsPage === "account" ? (
-                <AccountPolicy side="hit" />
+                <Suspense fallback={<ChunkLoading label="Account" />}><AccountPolicy side="hit" /></Suspense>
               ) : settingsPage === "setup" ? (
-                <HouseholdSetup onClose={() => setSettingsPage(null)} />
+                <Suspense fallback={<ChunkLoading label="Household Setup" />}><HouseholdSetup onClose={() => setSettingsPage(null)} /></Suspense>
               ) : settingsPage === "backups" ? (
+                <Suspense fallback={<ChunkLoading label="Backups" />}>
                 <BackupsPage
                   onConnectCloud={() => {
                     // Same jump as the Connect page's Cloud
@@ -1721,15 +1804,17 @@ export function App() {
                     setSide("bit");
                   }}
                 />
+                </Suspense>
               ) : settingsPage === "activity" ? (
-                <ActivityPage />
+                <Suspense fallback={<ChunkLoading label="Activity" />}><ActivityPage /></Suspense>
               ) : settingsPage === "meals" ? (
-                <MealListPage />
+                <Suspense fallback={<ChunkLoading label="Meal List" />}><MealListPage /></Suspense>
               ) : settingsPage === "analytics" ? (
-                <HitAnalyticsTab />
+                <Suspense fallback={<ChunkLoading label="Analytics" />}><HitAnalyticsTab /></Suspense>
               ) : settingsPage === "swipe" ? (
-                <SwipeSettingsPage />
+                <Suspense fallback={<ChunkLoading label="Recipe Swipe" />}><SwipeSettingsPage /></Suspense>
               ) : settingsPage === "connect" ? (
+                <Suspense fallback={<ChunkLoading label="Connect" />}>
                 <ConnectPage
                   onOpenCloud={() => {
                     closeSettings();
@@ -1737,6 +1822,7 @@ export function App() {
                     setSide("bit");
                   }}
                 />
+                </Suspense>
               ) : settingsCategory === null ? (
                 <>
                   {/* Category list (Derek, 2026-11-27): the
@@ -1828,12 +1914,15 @@ export function App() {
                       Settings, and jumps to the HIT List tab,
                       which starts the stocktake on arrival. */}
                   <SalesRefreshItem />
+                  <Suspense fallback={null}>
                   <CalendarRefreshItem
                     onGoConnect={() => {
                       setSettingsCategory("data");
                       setSettingsPage("connect");
                     }}
                   />
+                  </Suspense>
+                  <Suspense fallback={null}>
                   <CountStockItem
                     onCountStock={() => {
                       requestStocktakeStart();
@@ -1841,6 +1930,7 @@ export function App() {
                       setTab("hit");
                     }}
                   />
+                  </Suspense>
                 </>
               ) : settingsCategory === "data" ? (
                 <>
@@ -1964,18 +2054,32 @@ export function App() {
             </nav>
 
             {tab === "dashboard" && (
-              <HitDashboard
+              <Suspense fallback={<ChunkLoading label="Dashboard" />}>
+                <HitDashboard
                 onGoTab={setTab}
                 onOpenAnalytics={() => {
                   setSettingsCategory("insights");
                   setSettingsPage("analytics");
                   setSettingsOpen(true);
                 }}
-              />
+                />
+              </Suspense>
             )}
-            {tab === "shopping" && <ShoppingTab />}
-            {tab === "hit" && <HitListTab />}
-            {tab === "meals" && <MealPlannerTab />}
+            {tab === "shopping" && (
+              <Suspense fallback={<ChunkLoading label="Shopping List" />}>
+                <ShoppingTab />
+              </Suspense>
+            )}
+            {tab === "hit" && (
+              <Suspense fallback={<ChunkLoading label="HIT List" />}>
+                <HitListTab />
+              </Suspense>
+            )}
+            {tab === "meals" && (
+              <Suspense fallback={<ChunkLoading label="Meal Planner" />}>
+                <MealPlannerTab />
+              </Suspense>
+            )}
           </div>
         )}
       </main>

@@ -168,6 +168,7 @@
 //                        change inventory, and never sync.
 
 import {
+index,
 integer,
 primaryKey,
 real,
@@ -1465,6 +1466,22 @@ export const bitBusiness = sqliteTable("bit_business", {
   // stable afterwards; null until then.
   joinCode: text("join_code"),
   linkCode: text("link_code"),
+  // Cone-based servings model (Mark feedback, 2026-12-12): for
+  // ice-cream businesses, sales are counted by serving — Single
+  // (1 scoop), Double (2 scoops) and Waffle. The waffle serving's
+  // scoops-per-serving is configurable per business because the
+  // exact number is still to be confirmed with Mark; it defaults
+  // to 1 and is NEVER hard-coded in derivation logic — every
+  // derived-scoop figure reads this column. The three serving
+  // prices are the business's own menu prices per serving type
+  // (null until the business sets them; the Ed's sample carries
+  // its own sample prices client-side).
+  waffleScoopsPerServing: integer("waffle_scoops_per_serving")
+    .notNull()
+    .default(1),
+  servingSinglePrice: real("serving_single_price"),
+  servingDoublePrice: real("serving_double_price"),
+  servingWafflePrice: real("serving_waffle_price"),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -2666,6 +2683,179 @@ export const bitCoverageRequests = sqliteTable("bit_coverage_requests", {
     .default("open"),
   offeredEmployeeId: integer("offered_employee_id"),
   offeredEmployeeName: text("offered_employee_name"),
+  // Swap / coverage confirmation (Mark feedback, 2026-12-12):
+  // when the offered employee confirms "I'll work this shift"
+  // in the confirmation window, the acceptance takes effect and
+  // this stamp records exactly when they confirmed. Null until
+  // confirmed (and on every declined / still-open request). The
+  // full commitment snapshot lives in bit_shift_confirmations
+  // so the record survives even if the request row is later
+  // edited — the manager's documented proof of commitment.
+  confirmedAt: integer("confirmed_at", { mode: "timestamp_ms" }),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// bit_shift_confirmations — the documented commitment log for
+// shift swaps / coverage acceptances (Mark feedback, 2026-12-12).
+// One row per employee confirmation: who confirmed, which shift
+// (date + start–end + role), at which location (the business the
+// shift is AT — the asking location for coverage), and when they
+// confirmed. No manager approval is involved — the row IS the
+// record the manager relies on if the employee doesn't show.
+// coverage_id links back to the coverage request when the
+// confirmation came through that flow; it stays nullable so a
+// future direct-swap flow can log here too. Rows are never
+// edited or deleted by the app.
+export const bitShiftConfirmations = sqliteTable(
+  "bit_shift_confirmations",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    // The business whose manager sees this record (the location
+    // providing the cover — the offered employee's employer).
+    businessId: integer("business_id").notNull().default(1),
+    coverageId: integer("coverage_id"),
+    employeeId: integer("employee_id").notNull(),
+    employeeName: text("employee_name").notNull(),
+    // The location the shift is at, snapshotted so the record
+    // stays readable if a business is later renamed.
+    locationBusinessId: integer("location_business_id").notNull(),
+    locationBusinessName: text("location_business_name").notNull(),
+    date: text("date").notNull(),
+    startTime: text("start_time").notNull(),
+    endTime: text("end_time").notNull(),
+    role: text("role").notNull().default(""),
+    confirmedAt: integer("confirmed_at", { mode: "timestamp_ms" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+);
+
+// bit_analytics_servings — the servings layer for ice-cream
+// businesses (Mark feedback, 2026-12-12): one row per serving
+// type per business, holding how many of that serving were sold
+// over the analytics dataset's period and the price charged for
+// that serving type. Serving types: "single" (1 scoop),
+// "double" (2 scoops), "waffle" (scoops-per-serving from the
+// business's waffle_scoops_per_serving setting). Revenue per
+// type is quantity × price; derived scoops per type are
+// quantity × scoops-per-serving. The production analytics
+// (produced vs scooped, days of cover, cost per tub) keep
+// working off the DERIVED scoop total, never off raw serving
+// counts. Non-ice-cream businesses simply have no rows here.
+export const bitAnalyticsServings = sqliteTable(
+  "bit_analytics_servings",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    businessId: integer("business_id").notNull().default(1),
+    servingType: text("serving_type", {
+      enum: ["single", "double", "waffle"],
+    }).notNull(),
+    quantity: integer("quantity").notNull().default(0),
+    price: real("price").notNull().default(0),
+    sortOrder: integer("sort_order").notNull().default(0),
+  },
+  (t) => [
+    uniqueIndex("bit_analytics_servings_business_type_unique").on(
+      t.businessId,
+      t.servingType,
+    ),
+  ],
+);
+
+// ---- Employee-to-employee chat (Derek, 2026-12-12) --------------
+// An in-app text chat inside the bare-bones employee side so the
+// connected staff of ONE business can message each other —
+// primarily to arrange shift swaps and coverage between
+// themselves. Strictly employee-to-employee: the manager side
+// has NO read path into these tables (the only thing a manager
+// ever sees is the confirmation record in
+// bit_shift_confirmations when a chat arrangement is confirmed
+// through the Build 1 window).
+// bit_employee_conversations — one 1:1 thread per pair of
+// employees at one business. The pair is stored low-id first
+// (employee_low_id < employee_high_id) with a unique index, so
+// a pair has exactly one thread no matter who opens it first.
+// bit_employee_messages — one row per message; sender name is
+// snapshotted so the thread stays readable if a profile is
+// renamed. kind "text" is a normal message; kind "proposal" is
+// the system card a swap proposal posts into the thread (its
+// proposal_id links to bit_swap_proposals).
+// bit_swap_proposals — a shift swap / cover proposal made inside
+// a conversation: the proposer offers a shift (their own shift
+// row when shift_id is set, otherwise the date/times/role as
+// described) to the other employee. Status flows proposed →
+// confirmed / declined. Confirming goes through the SAME Build 1
+// confirmation step: it writes a bit_shift_confirmations row
+// (coverage_id null, location = this business) and, when
+// shift_id names one of the proposer's shifts, reassigns that
+// shift to the confirming employee — the arrangement leaves chat
+// text and becomes a documented commitment.
+export const bitEmployeeConversations = sqliteTable(
+  "bit_employee_conversations",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    businessId: integer("business_id").notNull().default(1),
+    employeeLowId: integer("employee_low_id").notNull(),
+    employeeHighId: integer("employee_high_id").notNull(),
+    createdAt: integer("created_at", { mode: "timestamp_ms" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+  (t) => [
+    uniqueIndex("bit_emp_conv_pair_unique").on(
+      t.businessId,
+      t.employeeLowId,
+      t.employeeHighId,
+    ),
+  ],
+);
+
+export const bitEmployeeMessages = sqliteTable("bit_employee_messages", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  conversationId: integer("conversation_id").notNull(),
+  businessId: integer("business_id").notNull().default(1),
+  senderEmployeeId: integer("sender_employee_id").notNull(),
+  senderName: text("sender_name").notNull(),
+  body: text("body").notNull(),
+  kind: text("kind", { enum: ["text", "proposal"] })
+    .notNull()
+    .default("text"),
+  proposalId: integer("proposal_id"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+export const bitSwapProposals = sqliteTable("bit_swap_proposals", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  businessId: integer("business_id").notNull().default(1),
+  conversationId: integer("conversation_id").notNull(),
+  proposerEmployeeId: integer("proposer_employee_id").notNull(),
+  proposerName: text("proposer_name").notNull(),
+  recipientEmployeeId: integer("recipient_employee_id").notNull(),
+  recipientName: text("recipient_name").notNull(),
+  // The proposer's own shift being handed over, when the
+  // proposal was made from one of their scheduled shifts; null
+  // for a described cover shift (date/times/role below carry it).
+  shiftId: integer("shift_id"),
+  date: text("date").notNull(),
+  startTime: text("start_time").notNull(),
+  endTime: text("end_time").notNull(),
+  role: text("role").notNull().default(""),
+  status: text("status", {
+    enum: ["proposed", "confirmed", "declined"],
+  })
+    .notNull()
+    .default("proposed"),
+  confirmedAt: integer("confirmed_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -2794,3 +2984,27 @@ export const appBackups = sqliteTable("app_backups", {
   }),
   cloudError: text("cloud_error"),
 });
+
+// ---- Rate limiting (Audit Fail #10, 2026-12-16) -------------------
+// rate_limit_events — one row per counted attempt at a throttled
+// action, keyed by scope. created_at is epoch milliseconds (plain
+// integer, not timestamp_ms) because the limiter compares raw
+// millisecond windows. Rows older than a scope's window are
+// deleted opportunistically when the limiter runs for that scope,
+// so the table stays small. Scope keys never carry secrets: the
+// POS webhook scopes are keyed by a hash of the presented token,
+// never the token itself.
+export const rateLimitEvents = sqliteTable(
+  "rate_limit_events",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    scopeKey: text("scope_key").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [
+    index("rate_limit_events_scope_key_created_at_idx").on(
+      t.scopeKey,
+      t.createdAt,
+    ),
+  ],
+);

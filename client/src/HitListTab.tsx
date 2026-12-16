@@ -7,6 +7,7 @@ useState,
 } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type ApiResponse } from "./api";
+import { fetchFullHitList } from "./pagedFetch";
 import {
 enqueueOutbox,
 hitOutboxFold,
@@ -1870,7 +1871,7 @@ export function CountStockItem({
 }) {
   const hit = useQuery({
     queryKey: ["hit"],
-    queryFn: () => api.getHitList({}),
+    queryFn: () => fetchFullHitList(),
   });
   return (
     <div>
@@ -2247,6 +2248,8 @@ function EditHitItemPopup({
                   <img
                     src={skuPick.imageUrl}
                     alt={`Product photo of ${skuPick.formalName}`}
+                    loading="lazy"
+                    decoding="async"
                     className="h-36 w-full rounded-lg object-contain"
                     style={{ backgroundColor: "var(--surface-alt)" }}
                   />
@@ -2335,6 +2338,8 @@ function EditHitItemPopup({
                         <img
                           src={c.imageUrl}
                           alt=""
+                          loading="lazy"
+                          decoding="async"
                           className="h-12 w-12 shrink-0 rounded object-contain"
                           style={{ backgroundColor: "var(--surface-alt)" }}
                         />
@@ -2621,7 +2626,7 @@ export function HitListTab() {
 
   const hit = useQuery({
     queryKey: ["hit"],
-    queryFn: () => api.getHitList({}),
+    queryFn: () => fetchFullHitList(),
     // Poll while any added item's automatic price check is still
     // running.
     refetchInterval: (queryArg) => {

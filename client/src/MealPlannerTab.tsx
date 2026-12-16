@@ -45,6 +45,8 @@
 
 import {
 Fragment,
+lazy,
+Suspense,
 useEffect,
 useMemo,
 useRef,
@@ -54,6 +56,7 @@ type ReactNode,
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { fileToBase64 } from "@hatch/space-sdk/client";
 import { api, type ApiResponse } from "./api";
+import { fetchFullHitList } from "./pagedFetch";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { buildEatenEntries } from "./UsageFlow";
@@ -62,7 +65,6 @@ calendarFlagsForDay,
 flagReasonWord,
 type DayCalendarFlags,
 } from "./calendarConflicts";
-import { RecipeSwipeOverlay } from "./RecipeSwipe";
 import { SourceDropdown } from "./SourceDropdown";
 import { todayKeyInZone } from "./dateFormat";
 import { TopPopupShell } from "./TopPopup";
@@ -70,6 +72,20 @@ import { INFO_BUTTON_STYLE, useHoldInfo } from "./popupHooks";
 import { InfoButton, InfoText } from "./InfoButton";
 
 const FIELDS = actionFields<typeof Actions>();
+
+// Lazy loading (Audit #29, 2026-12-16): the recipe-swipe deck
+// is a full overlay surface of its own (questionnaire, deck,
+// web-search stages) that most planner visits never open — it
+// was statically imported, so its module evaluated with the
+// Meal Planner tab. It now loads behind this seam on the
+// first "Suggest a meal" request, and stays mounted-ready for
+// later requests in the same visit.
+const RecipeSwipeOverlay = lazy(
+  () =>
+    import("./RecipeSwipe").then((m) => ({
+      default: m.RecipeSwipeOverlay,
+    })),
+);
 
 type Planner = ApiResponse<typeof api, "getPlanner">;
 type Meal = Planner["meals"][number];
@@ -2014,12 +2030,20 @@ export function MealPlannerTab() {
       )}
 
       {swipeRequest && (
-        <RecipeSwipeOverlay
-          dateKey={swipeRequest.dateKey}
-          mealType={swipeRequest.mealType}
-          onClose={() => setSwipeRequest(null)}
-          onPickAdded={invalidate}
-        />
+        <Suspense
+          fallback={
+            <p className="py-12 text-center text-sm text-[var(--dim)]">
+              Loading recipe suggestions…
+            </p>
+          }
+        >
+          <RecipeSwipeOverlay
+            dateKey={swipeRequest.dateKey}
+            mealType={swipeRequest.mealType}
+            onClose={() => setSwipeRequest(null)}
+            onPickAdded={invalidate}
+          />
+        </Suspense>
       )}
     </div>
   );
@@ -5109,7 +5133,7 @@ function RecipeLibrarySearch({
   // offered as ingredients (hitItemIsFood above).
   const hit = useQuery({
     queryKey: ["hit"],
-    queryFn: () => api.getHitList({}),
+    queryFn: () => fetchFullHitList(),
   });
   const hitItems = hit.data?.items ?? [];
   const foodItems = hitItems.filter((i) => hitItemIsFood(i.category, i.item));
@@ -5695,6 +5719,8 @@ function RecipeLibrarySearch({
             <img
               src={served.imageUrl}
               alt={`Photo of ${served.name}`}
+              loading="lazy"
+              decoding="async"
               className="h-44 w-full rounded-lg object-cover"
             />
           )}
