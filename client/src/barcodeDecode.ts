@@ -16,8 +16,8 @@
 // Only a device with no camera API at all (no getUserMedia)
 // still reports the scanner as unavailable.
 
-import { BrowserMultiFormatReader } from "@zxing/browser";
-import { BarcodeFormat, DecodeHintType } from "@zxing/library";
+import type { BrowserMultiFormatReader } from "@zxing/browser";
+import type { DecodeHintType } from "@zxing/library";
 
 type NativeDetector = new () => {
   detect: (
@@ -56,28 +56,47 @@ export function barcodeCameraSupported(): boolean {
 // Material # labels are Code 39 / Code 128; retail goods are
 // UPC / EAN) plus QR and Data Matrix, and TRY_HARDER trades a
 // little speed for reading worn or angled labels.
-let sharedReader: BrowserMultiFormatReader | null = null;
-function zxingReader(): BrowserMultiFormatReader {
-  if (!sharedReader) {
-    const hints = new Map<DecodeHintType, unknown>();
-    hints.set(DecodeHintType.POSSIBLE_FORMATS, [
-      BarcodeFormat.CODE_128,
-      BarcodeFormat.CODE_39,
-      BarcodeFormat.CODE_93,
-      BarcodeFormat.EAN_13,
-      BarcodeFormat.EAN_8,
-      BarcodeFormat.UPC_A,
-      BarcodeFormat.UPC_E,
-      BarcodeFormat.ITF,
-      BarcodeFormat.CODABAR,
-      BarcodeFormat.QR_CODE,
-      BarcodeFormat.DATA_MATRIX,
-      BarcodeFormat.PDF_417,
-    ]);
-    hints.set(DecodeHintType.TRY_HARDER, true);
-    sharedReader = new BrowserMultiFormatReader(hints);
+//
+// Lazy loading (Audit #29, 2026-12-16): the ZXing packages are
+// imported DYNAMICALLY here, not at the top of the module —
+// this module is imported by the HIT List and BIT shells for
+// its small helpers (viewfinder geometry, camera support), and
+// a static ZXing import made that whole decoder evaluate the
+// moment either shell opened, even on devices whose platform
+// BarcodeDetector does every scan and even when no scan ever
+// runs. Now the decoder code loads only when a decode actually
+// falls through to ZXing: a photo decode with no native hit,
+// or a live scan on a browser with no native detector (Safari).
+let sharedReaderPromise: Promise<BrowserMultiFormatReader> | null =
+  null;
+function loadZxingReader(): Promise<BrowserMultiFormatReader> {
+  if (!sharedReaderPromise) {
+    sharedReaderPromise = (async () => {
+      const [{ BrowserMultiFormatReader }, lib] = await Promise.all([
+        import("@zxing/browser"),
+        import("@zxing/library"),
+      ]);
+      const { BarcodeFormat, DecodeHintType } = lib;
+      const hints = new Map<DecodeHintType, unknown>();
+      hints.set(DecodeHintType.POSSIBLE_FORMATS, [
+        BarcodeFormat.CODE_128,
+        BarcodeFormat.CODE_39,
+        BarcodeFormat.CODE_93,
+        BarcodeFormat.EAN_13,
+        BarcodeFormat.EAN_8,
+        BarcodeFormat.UPC_A,
+        BarcodeFormat.UPC_E,
+        BarcodeFormat.ITF,
+        BarcodeFormat.CODABAR,
+        BarcodeFormat.QR_CODE,
+        BarcodeFormat.DATA_MATRIX,
+        BarcodeFormat.PDF_417,
+      ]);
+      hints.set(DecodeHintType.TRY_HARDER, true);
+      return new BrowserMultiFormatReader(hints);
+    })();
   }
-  return sharedReader;
+  return sharedReaderPromise;
 }
 
 /**
@@ -106,7 +125,8 @@ export async function decodeBarcodeFromBitmap(
   if (!ctx) return null;
   ctx.drawImage(bitmap, 0, 0);
   try {
-    const text = zxingReader().decodeFromCanvas(canvas).getText().trim();
+    const reader = await loadZxingReader();
+    const text = reader.decodeFromCanvas(canvas).getText().trim();
     return text ? text : null;
   } catch {
     return null;
@@ -297,11 +317,23 @@ export function startLiveBarcodeDecode(
   // each decode fast; the scanners open at a default 2× zoom
   // and ask the camera for its higher resolutions, so a label
   // at a focusable distance still carries plenty of pixels.
-  const reader = zxingReader();
+  // The decoder itself loads asynchronously (Audit #29): the
+  // interval runs from the start but skips frames until the
+  // reader lands, which is imperceptible beside the camera's
+  // own startup.
+  let reader: BrowserMultiFormatReader | null = null;
+  void loadZxingReader()
+    .then((r) => {
+      reader = r;
+    })
+    .catch(() => {
+      // Decoder failed to load — scans simply never fire,
+      // exactly as a decode that finds nothing.
+    });
   const canvas = document.createElement("canvas");
   const ctx = canvas.getContext("2d");
   timer = window.setInterval(() => {
-    if (stopped || !ctx) return;
+    if (stopped || !ctx || !reader) return;
     if (video.readyState < 2 || video.videoWidth === 0) return;
     const vw = video.videoWidth;
     const vh = video.videoHeight;

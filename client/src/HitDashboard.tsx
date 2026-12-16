@@ -1,14 +1,14 @@
-import type { CSSProperties } from "react";
-import { useQuery } from "@tanstack/react-query";
 import {
-CartesianGrid,
-Line,
-LineChart,
-ResponsiveContainer,
-XAxis,
-YAxis,
-} from "recharts";
+lazy,
+Suspense,
+useEffect,
+useRef,
+useState,
+type CSSProperties,
+} from "react";
+import { useQuery } from "@tanstack/react-query";
 import { api } from "./api";
+import { fetchFullHitList } from "./pagedFetch";
 import { RingWheel } from "./RingWheel";
 import {
 InfoButton,
@@ -21,6 +21,78 @@ import {
 requestShoppingSection,
 type ShoppingSectionTarget,
 } from "./shoppingNav";
+
+// Lazy loading (Audit #29, 2026-12-16): the Dashboard's
+// shopping-trend chart — and with it the whole Recharts
+// library — loads only when the trend section approaches the
+// viewport on the real Dashboard (see DeferredTrendChart).
+const HitDashboardTrendChart = lazy(
+  () =>
+    import("./HitDashboardTrendChart").then((m) => ({
+      default: m.HitDashboardTrendChart,
+    })),
+);
+
+/**
+ * The trend chart's in-view gate: holds the chart's space
+ * (same 140px box, so nothing shifts when the chart lands)
+ * and mounts the lazy chart the first time the section comes
+ * within 200px of the viewport. The chooser's doorway preview
+ * and the walk-in fill overlay render this same Dashboard as
+ * a picture — a preview never triggers the load; the real
+ * Dashboard mounts its own gate when the walk lands.
+ */
+function DeferredTrendChart({
+  trend,
+}: {
+  trend: { label: string; spentCents: number | null }[];
+}) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const [inView, setInView] = useState(false);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || inView) return;
+    if (el.closest(".doorway-preview, .entry-fill-overlay")) return;
+    if (typeof IntersectionObserver === "undefined") {
+      setInView(true);
+      return;
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setInView(true);
+          io.disconnect();
+        }
+      },
+      { rootMargin: "200px" },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [inView]);
+  return (
+    <div
+      ref={ref}
+      className="mt-2"
+      style={{ height: 140 }}
+      aria-label="Monthly grocery spend trend"
+    >
+      {inView && (
+        <Suspense
+          fallback={
+            <p
+              className="pt-3 text-sm font-semibold"
+              style={{ color: "var(--dim)" }}
+            >
+              Drawing the trend…
+            </p>
+          }
+        >
+          <HitDashboardTrendChart trend={trend} />
+        </Suspense>
+      )}
+    </div>
+  );
+}
 
 function money(cents: number): string {
   return `$${(cents / 100).toFixed(2)}`;
@@ -128,7 +200,7 @@ export function HitDashboard({
 }) {
   const hit = useQuery({
     queryKey: ["hit"],
-    queryFn: () => api.getHitList({}),
+    queryFn: () => fetchFullHitList(),
   });
   const planner = useQuery({
     queryKey: ["planner"],
@@ -825,41 +897,7 @@ export function HitDashboard({
                     ? ` · ${report.deltaPct > 0 ? "+" : ""}${report.deltaPct}% this month`
                     : ""}
                 </p>
-                <div className="mt-2" style={{ height: 140 }} aria-label="Monthly grocery spend trend">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <LineChart
-                      data={report.trend.map((x) => ({
-                        label: x.label,
-                        spent: x.spentCents != null ? x.spentCents / 100 : null,
-                      }))}
-                      margin={{ top: 8, right: 12, bottom: 0, left: 4 }}
-                    >
-                      <CartesianGrid stroke="var(--border)" strokeDasharray="3 3" vertical={false} />
-                      <XAxis
-                        dataKey="label"
-                        tick={{ fill: "var(--dim)", fontSize: 12, fontWeight: 600 }}
-                        axisLine={{ stroke: "var(--border)" }}
-                        tickLine={false}
-                      />
-                      <YAxis
-                        domain={[0, "auto"]}
-                        tick={{ fill: "var(--dim)", fontSize: 12, fontWeight: 600 }}
-                        axisLine={false}
-                        tickLine={false}
-                        tickFormatter={(v: number) => `$${v}`}
-                        width={52}
-                      />
-                      <Line
-                        type="monotone"
-                        dataKey="spent"
-                        stroke="var(--accent)"
-                        strokeWidth={3}
-                        dot={{ r: 4, strokeWidth: 2 }}
-                        connectNulls={false}
-                      />
-                    </LineChart>
-                  </ResponsiveContainer>
-                </div>
+                <DeferredTrendChart trend={report.trend} />
               </div>
             )}
           </section>

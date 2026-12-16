@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type ApiResponse } from "./api";
+import { fetchFullHitList } from "./pagedFetch";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { TopPopupShell } from "./TopPopup";
@@ -212,7 +213,7 @@ export function RecipeSwipeOverlay({
   // (the same ["hit"] query the rest of the planner runs).
   const hit = useQuery({
     queryKey: ["hit"],
-    queryFn: () => api.getHitList({}),
+    queryFn: () => fetchFullHitList(),
   });
   const foodItems = (hit.data?.items ?? []).filter((i) =>
     hitItemIsFood(i.category, i.item),

@@ -1,6 +1,10 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type ApiResponse } from "./api";
+import {
+  fetchFullBitDiagnostics,
+  fetchFullBitHelpSupport,
+} from "./pagedFetch";
 import { fmtDateTimeDMY } from "./dateFormat";
 import { INFO_BUTTON_STYLE, useHoldInfo } from "./popupHooks";
 
@@ -176,7 +180,7 @@ export function BitDiagnosticsTab({
 
   const diag = useQuery({
     queryKey: ["bit-diagnostics", businessId],
-    queryFn: async () => await api.getBitDiagnostics({ businessId }),
+    queryFn: async () => await fetchFullBitDiagnostics(businessId),
   });
 
   const runChecks = useMutation({
@@ -201,7 +205,7 @@ export function BitDiagnosticsTab({
 
   const helpSupport = useQuery({
     queryKey: ["bit-help-support", businessId],
-    queryFn: async () => await api.getBitHelpSupport({ businessId }),
+    queryFn: async () => await fetchFullBitHelpSupport(businessId),
   });
   const [openConvId, setOpenConvId] = useState<number | null>(null);
 
@@ -310,6 +314,26 @@ export function BitDiagnosticsTab({
               <p className="mt-2 text-sm" style={{ color: "var(--dim)" }}>
                 No health check has been run for this business yet.
               </p>
+            )}
+            {data.healthRuns.length > 1 && (
+              <div className="mt-2">
+                <p className="text-sm font-bold">Earlier runs</p>
+                <ul className="mt-1 flex flex-col">
+                  {data.healthRuns.slice(1).map((r) => (
+                    <li
+                      key={r.id}
+                      className="flex items-center justify-between border-b py-1.5 text-[13px] last:border-b-0"
+                      style={{ borderColor: "var(--border)", color: "var(--dim)" }}
+                    >
+                      <span>{fmtDateTimeDMY(r.createdAt)}</span>
+                      <span>
+                        {r.passCount} passed · {r.warnCount} warning
+                        {r.warnCount === 1 ? "" : "s"} · {r.failCount} failed
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
             )}
             {runError && (
               <p className="mt-2 text-sm font-semibold" style={{ color: "var(--red)" }}>

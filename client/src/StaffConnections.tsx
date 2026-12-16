@@ -67,6 +67,16 @@ function fmtDay(key: string): string {
     timeZone: "UTC",
   });
 }
+function fmtStamp(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString("en-CA", {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
 function fmtTime(t: string): string {
   const [hRaw = "0", mRaw = "0"] = t.split(":");
   const h = Number(hRaw);
@@ -468,6 +478,12 @@ export function StaffConnectionsPanel({
                   {coverageChip(c)}
                 </div>
                 <p className="mt-0.5 text-sm text-[var(--dim)]">{coverageLine(c)}</p>
+                {c.status === "covered" && c.confirmedAt && (
+                  <p className="mt-0.5 text-sm font-semibold text-[var(--accent)]">
+                    ✓ Confirmed by {c.offeredEmployeeName ?? "the employee"}{" "}
+                    on {fmtStamp(c.confirmedAt)} — commitment on record.
+                  </p>
+                )}
                 {c.status === "open" && (
                   <div className="mt-2 flex flex-wrap items-end gap-2">
                     <div className="min-w-40 flex-1">
@@ -971,6 +987,57 @@ export function StaffConnectionsPanel({
               {coverageChip(c)}
             </div>
             <p className="mt-0.5 text-sm text-[var(--dim)]">{coverageLine(c)}</p>
+            {c.status === "covered" && c.confirmedAt && (
+              <p className="mt-0.5 text-sm font-semibold text-[var(--accent)]">
+                ✓ Confirmed by {c.offeredEmployeeName ?? "the employee"} on{" "}
+                {fmtStamp(c.confirmedAt)} — commitment on record.
+              </p>
+            )}
+          </div>
+        ))}
+      </section>
+
+      {/* ---- Confirmed commitments (Build 1 log) ---- */}
+      <section
+        aria-label="Confirmed commitments"
+        className="rounded-3xl border p-4"
+        style={sectionStyle}
+      >
+        <h4 className="text-base font-bold">Confirmed commitments</h4>
+        <p className="mt-0.5 text-sm text-[var(--dim)]">
+          Every shift an employee has confirmed — in the confirmation
+          window, for sister-location coverage or for a swap arranged
+          in their messages — with the exact time they confirmed it.
+          This is the record to rely on if someone doesn&rsquo;t show.
+          Employees&rsquo; chat messages themselves stay between the
+          employees; only these confirmations are visible here.
+        </p>
+        {(conn?.confirmations ?? []).length === 0 && (
+          <p className="mt-2 text-sm text-[var(--dim)]">
+            No confirmed commitments yet.
+          </p>
+        )}
+        {(conn?.confirmations ?? []).map((c) => (
+          <div
+            key={`conf-${c.id}`}
+            className="mt-2 rounded-2xl border p-3"
+            style={{
+              borderColor: "var(--border)",
+              backgroundColor: "var(--surface-alt)",
+            }}
+          >
+            <p className="text-sm font-bold">
+              {c.employeeName} — {fmtDay(c.date)} · {fmtTime(c.startTime)}{" "}
+              – {fmtTime(c.endTime)}
+              {c.role ? ` · ${c.role}` : ""}
+            </p>
+            <p className="mt-0.5 text-sm text-[var(--dim)]">
+              At {c.locationBusinessName} · confirmed{" "}
+              {fmtStamp(c.confirmedAt)}
+              {c.coverageId != null
+                ? " · sister-location coverage"
+                : " · swap arranged in messages"}
+            </p>
           </div>
         ))}
       </section>

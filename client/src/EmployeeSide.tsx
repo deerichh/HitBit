@@ -20,7 +20,7 @@ import { api, type ApiResponse } from "./api";
 import type { Actions } from "../../server/src/actions";
 import { todayKeyInZone } from "./dateFormat";
 import { RoundsTab } from "./BitApp";
-import { BitHelpChat } from "./BitHelpChat";
+import { DeferredHelpChat } from "./DeferredHelpChat";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -29,6 +29,10 @@ type BitBusiness = NonNullable<BitState["business"]>;
 type MeData = ApiResponse<typeof api, "getBitEmployeeMe">;
 type StaffData = ApiResponse<typeof api, "getBitStaff">;
 type StaffEmployee = StaffData["employees"][number];
+type ConnData = ApiResponse<typeof api, "getBitConnections">;
+type CoverageRow = ConnData["coverage"][number];
+type ChatData = ApiResponse<typeof api, "getBitEmployeeChat">;
+type ProposalRow = NonNullable<ChatData["thread"]>["proposals"][number];
 type AvailDay = { am: boolean; mid: boolean; eve: boolean };
 
 const AVAIL_WEEKS = 8;
@@ -105,6 +109,131 @@ function shiftHours(s: { startTime: string; endTime: string }): number {
 function fmtHours(h: number): string {
   return `${Math.round(h * 10) / 10}h`;
 }
+function fmtStamp(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString("en-CA", {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+// ---- The Build 1 confirmation window (Mark feedback,
+// 2026-12-12) -------------------------------------------------
+// Before a swap or coverage acceptance takes effect, this
+// window states the commitment plainly — who is taking the
+// shift, which shift, which location, date and start–end
+// times — and nothing happens until the employee taps the
+// explicit confirm action. No manager approval is involved:
+// confirming IS the acceptance, and it is logged with a
+// timestamp the employee and the manager both see.
+function ShiftConfirmModal({
+  employeeName,
+  locationName,
+  date,
+  startTime,
+  endTime,
+  role,
+  contextLine,
+  pending,
+  onConfirm,
+  onCancel,
+}: {
+  employeeName: string;
+  locationName: string;
+  date: string;
+  startTime: string;
+  endTime: string;
+  role: string;
+  contextLine: string;
+  pending: boolean;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Confirm this shift"
+      className="fixed inset-0 z-50 flex items-end justify-center p-3 pb-safe sm:items-center"
+      style={{ backgroundColor: "rgba(0,0,0,0.45)" }}
+      onClick={onCancel}
+    >
+      <div
+        className="w-full max-w-md rounded-3xl border p-4"
+        style={sectionStyle}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <h3 className="text-base font-bold">Confirm this shift</h3>
+        <p className="mt-1 text-sm text-[var(--dim)]">{contextLine}</p>
+        <dl className="mt-3 flex flex-col gap-1.5 text-sm">
+          <div className="flex justify-between gap-3">
+            <dt className="font-semibold text-[var(--dim)]">Who</dt>
+            <dd className="text-right font-bold">{employeeName} (you)</dd>
+          </div>
+          <div className="flex justify-between gap-3">
+            <dt className="font-semibold text-[var(--dim)]">Shift</dt>
+            <dd className="text-right font-bold">
+              {fmtDayFull(date)}
+            </dd>
+          </div>
+          <div className="flex justify-between gap-3">
+            <dt className="font-semibold text-[var(--dim)]">Time</dt>
+            <dd className="text-right font-bold">
+              {fmtTime(startTime)} – {fmtTime(endTime)}
+            </dd>
+          </div>
+          <div className="flex justify-between gap-3">
+            <dt className="font-semibold text-[var(--dim)]">Location</dt>
+            <dd className="text-right font-bold">{locationName}</dd>
+          </div>
+          {role && (
+            <div className="flex justify-between gap-3">
+              <dt className="font-semibold text-[var(--dim)]">Role</dt>
+              <dd className="text-right font-bold">{role}</dd>
+            </div>
+          )}
+        </dl>
+        <p className="mt-3 text-sm text-[var(--dim)]">
+          Confirming records your commitment with a timestamp — you and
+          your manager can both see it. There&rsquo;s no separate manager
+          approval: your confirmation is the agreement.
+        </p>
+        <div className="mt-3 flex flex-col gap-2">
+          <button
+            type="button"
+            className={primaryBtn}
+            style={{
+              backgroundColor: "var(--accent)",
+              color: "var(--accent-text)",
+              minHeight: 44,
+            }}
+            disabled={pending}
+            onClick={onConfirm}
+          >
+            {pending ? "Confirming…" : "I confirm I'll work this shift"}
+          </button>
+          <button
+            type="button"
+            className={primaryBtn}
+            style={{
+              backgroundColor: "var(--surface-alt)",
+              color: "var(--text)",
+              minHeight: 44,
+            }}
+            disabled={pending}
+            onClick={onCancel}
+          >
+            Go back
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function initials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
   const first = parts[0]?.charAt(0) ?? "?";
@@ -455,9 +584,9 @@ function EmployeeShell({
   business: BitBusiness;
   bitData: BitState;
 }) {
-  const [tab, setTab] = useState<"scheduling" | "checks" | "profile">(
-    "scheduling",
-  );
+  const [tab, setTab] = useState<
+    "scheduling" | "messages" | "checks" | "profile"
+  >("scheduling");
   const linked = me.linked;
   if (!linked) return null;
   return (
@@ -479,7 +608,7 @@ function EmployeeShell({
       </div>
       <p className="mt-2 text-sm text-[var(--dim)]">
         The employee side is deliberately bare-bones: just Scheduling,
-        Inventory Checks, and your own profile.
+        Messages, Inventory Checks, and your own profile.
       </p>
       <div
         role="tablist"
@@ -490,6 +619,7 @@ function EmployeeShell({
         {(
           [
             { id: "scheduling", label: "Scheduling" },
+            { id: "messages", label: "Messages" },
             { id: "checks", label: "Inventory Checks" },
             { id: "profile", label: "My Profile" },
           ] as const
@@ -518,6 +648,15 @@ function EmployeeShell({
           businessId={business.id}
           businessName={business.name}
           employeeId={linked.employeeId}
+          employeeName={linked.employeeName}
+        />
+      )}
+      {tab === "messages" && (
+        <EmployeeMessages
+          businessId={business.id}
+          businessName={business.name}
+          employeeId={linked.employeeId}
+          employeeName={linked.employeeName}
         />
       )}
       {tab === "checks" && (
@@ -546,7 +685,7 @@ function EmployeeShell({
       {/* The Help chatbot rides over the employee side too —
           it serves both roles, and a connected employee is who
           it was built to support. */}
-      <BitHelpChat businessId={business.id} businessName={business.name} />
+      <DeferredHelpChat businessId={business.id} businessName={business.name} />
     </div>
   );
 }
@@ -557,10 +696,12 @@ function EmployeeScheduling({
   businessId,
   businessName,
   employeeId,
+  employeeName,
 }: {
   businessId: number;
   businessName: string;
   employeeId: number;
+  employeeName: string;
 }) {
   const queryClient = useQueryClient();
   const firstWeekStart = useMemo(() => mondayOf(todayKeyInZone()), []);
@@ -645,19 +786,30 @@ function EmployeeScheduling({
       c.offeredEmployeeId === employeeId &&
       c.status === "covered",
   );
+  // Build 1: accepting a coverage offer goes through the
+  // confirmation window first — the acceptance only takes
+  // effect (and is only logged) when the employee confirms.
+  const [confirmingCov, setConfirmingCov] = useState<CoverageRow | null>(
+    null,
+  );
   const respondCoverage = useMutation({
     mutationFn: async (input: {
       coverageId: number;
       decision: "accept" | "decline";
     }) => await api.respondBitCoverage(input),
-    onSuccess: (res, input) =>
+    onSuccess: (res, input) => {
+      setConfirmingCov(null);
       done(
         input.decision === "accept"
-          ? "Accepted — the other location and your manager can both see you're covering."
+          ? "Confirmed — your commitment is on record with its timestamp, and the other location and your manager can both see you're covering."
           : "Declined — your manager will see it and can offer someone else.",
-      )(res),
+      )(res);
+    },
     onError: failed,
   });
+  const myConfirmations = (connQuery.data?.confirmations ?? []).filter(
+    (c) => c.employeeId === employeeId,
+  );
 
   // -- availability book draft --
   const [draft, setDraft] = useState<(AvailDay[] | null)[] | null>(null);
@@ -774,9 +926,7 @@ function EmployeeScheduling({
               className={primaryBtn}
               style={{ backgroundColor: "var(--accent)", color: "var(--accent-text)" }}
               disabled={respondCoverage.isPending}
-              onClick={() =>
-                respondCoverage.mutate({ coverageId: c.id, decision: "accept" })
-              }
+              onClick={() => setConfirmingCov(c)}
             >
               Accept shift
             </button>
@@ -808,8 +958,63 @@ function EmployeeScheduling({
             {fmtDayFull(c.date)}, {fmtTime(c.startTime)} – {fmtTime(c.endTime)}
             {c.role ? ` · ${c.role}` : ""}
           </p>
+          {c.confirmedAt && (
+            <p className="mt-1 text-sm font-semibold text-[var(--accent)]">
+              ✓ You confirmed this shift on {fmtStamp(c.confirmedAt)} —
+              it&rsquo;s on record for you and your manager.
+            </p>
+          )}
         </section>
       ))}
+      {confirmingCov && (
+        <ShiftConfirmModal
+          employeeName={employeeName}
+          locationName={confirmingCov.otherBusinessName}
+          date={confirmingCov.date}
+          startTime={confirmingCov.startTime}
+          endTime={confirmingCov.endTime}
+          role={confirmingCov.role}
+          contextLine={`${confirmingCov.otherBusinessName} (sister location) asked ${businessName} for cover, and your manager offered it to you.`}
+          pending={respondCoverage.isPending}
+          onCancel={() => setConfirmingCov(null)}
+          onConfirm={() =>
+            respondCoverage.mutate({
+              coverageId: confirmingCov.id,
+              decision: "accept",
+            })
+          }
+        />
+      )}
+      {myConfirmations.length > 0 && (
+        <section
+          aria-label="My confirmed commitments"
+          className="rounded-3xl border p-4"
+          style={sectionStyle}
+        >
+          <h3 className="text-base font-bold">My confirmed commitments</h3>
+          <p className="mt-0.5 text-sm text-[var(--dim)]">
+            Every shift you&rsquo;ve confirmed, with when you confirmed
+            it — the same record your manager sees.
+          </p>
+          {myConfirmations.map((c) => (
+            <div
+              key={c.id}
+              className="border-t py-2.5 first:border-t-0"
+              style={{ borderColor: "var(--border)" }}
+            >
+              <p className="text-sm font-bold">
+                {fmtDayFull(c.date)}, {fmtTime(c.startTime)} –{" "}
+                {fmtTime(c.endTime)}
+                {c.role ? ` · ${c.role}` : ""}
+              </p>
+              <p className="text-sm text-[var(--dim)]">
+                At {c.locationBusinessName} · confirmed{" "}
+                {fmtStamp(c.confirmedAt)}
+              </p>
+            </div>
+          ))}
+        </section>
+      )}
 
       {/* My shifts */}
       <section
@@ -1128,6 +1333,592 @@ function EmployeeScheduling({
           )}
         </div>
       </section>
+    </div>
+  );
+}
+
+// ---- Messages pane: employee-to-employee chat (Derek,
+// 2026-12-12) ---------------------------------------------------
+// A conversation-style text chat between the connected staff of
+// this one business — primarily for arranging shift swaps and
+// coverage between themselves. A "Propose swap" in the thread
+// posts a proposal card; when the other employee confirms it
+// through the same Build 1 confirmation window, the arrangement
+// leaves chat text and becomes a timestamped commitment (and
+// the shift itself changes hands). Chats are private to the two
+// employees — the manager sees only the confirmation records,
+// never the messages.
+function EmployeeMessages({
+  businessId,
+  businessName,
+  employeeId,
+  employeeName,
+}: {
+  businessId: number;
+  businessName: string;
+  employeeId: number;
+  employeeName: string;
+}) {
+  const queryClient = useQueryClient();
+  const [peerId, setPeerId] = useState<number | null>(null);
+  const [draft, setDraft] = useState("");
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const chatQuery = useQuery({
+    queryKey: ["bit-employee-chat", businessId, peerId],
+    queryFn: async () =>
+      await api.getBitEmployeeChat({
+        businessId,
+        peerEmployeeId: peerId,
+      }),
+    refetchInterval: 20000,
+  });
+  const staffQuery = useQuery({
+    queryKey: ["bit-staff", businessId],
+    queryFn: async () => await api.getBitStaff({ businessId }),
+  });
+  const chat = chatQuery.data;
+  const thread = chat?.thread ?? null;
+  const myShifts = useMemo(
+    () =>
+      (staffQuery.data?.shifts ?? []).filter(
+        (s) => s.employeeId === employeeId,
+      ),
+    [staffQuery.data, employeeId],
+  );
+  const invalidate = () => {
+    void queryClient.invalidateQueries({
+      queryKey: ["bit-employee-chat"],
+    });
+    void queryClient.invalidateQueries({ queryKey: ["bit-staff"] });
+    void queryClient.invalidateQueries({
+      queryKey: ["bit-connections"],
+    });
+  };
+  const failed = () => {
+    setNotice(null);
+    setError("That didn't go through. Try again.");
+  };
+  const send = useMutation({
+    mutationFn: async () =>
+      await api.sendBitEmployeeMessage({
+        businessId,
+        peerEmployeeId: peerId ?? 0,
+        body: draft.trim(),
+      }),
+    onSuccess: (res) => {
+      if (res.ok) {
+        setDraft("");
+        setError(null);
+        invalidate();
+      } else {
+        setError(res.error ?? "That message couldn't be sent.");
+      }
+    },
+    onError: failed,
+  });
+  // -- propose swap form --
+  const [propShiftId, setPropShiftId] = useState("");
+  const [propDate, setPropDate] = useState("");
+  const [propStart, setPropStart] = useState("12:00");
+  const [propEnd, setPropEnd] = useState("18:00");
+  const [propRole, setPropRole] = useState("");
+  const [propError, setPropError] = useState<string | null>(null);
+  const propose = useMutation({
+    mutationFn: async () =>
+      await api.proposeBitSwap({
+        businessId,
+        peerEmployeeId: peerId ?? 0,
+        shiftId: propShiftId ? Number(propShiftId) : null,
+        date: propShiftId ? null : propDate || null,
+        startTime: propShiftId ? null : propStart,
+        endTime: propShiftId ? null : propEnd,
+        role: propRole.trim(),
+      }),
+    onSuccess: (res) => {
+      if (res.ok) {
+        setPropError(null);
+        setPropShiftId("");
+        setNotice(
+          "Swap proposed — it takes effect only when they confirm it in the confirmation window.",
+        );
+        invalidate();
+      } else {
+        setPropError(res.error ?? "That proposal couldn't be sent.");
+      }
+    },
+    onError: () => setPropError("That proposal couldn't be sent. Try again."),
+  });
+  // -- respond to a proposal (through the confirmation window) --
+  const [confirmingProp, setConfirmingProp] =
+    useState<ProposalRow | null>(null);
+  const respondProp = useMutation({
+    mutationFn: async (input: {
+      proposalId: number;
+      decision: "confirm" | "decline";
+    }) => await api.respondBitSwapProposal(input),
+    onSuccess: (res, input) => {
+      setConfirmingProp(null);
+      if (res.ok) {
+        setError(null);
+        setNotice(
+          input.decision === "confirm"
+            ? "Confirmed — the shift is yours now, and your commitment is on record with its timestamp."
+            : "Declined — they've been told in the thread.",
+        );
+        invalidate();
+      } else {
+        setNotice(null);
+        setError(res.error ?? "That didn't go through. Try again.");
+      }
+    },
+    onError: failed,
+  });
+  const proposalById = useMemo(() => {
+    const map = new Map<number, ProposalRow>();
+    for (const p of thread?.proposals ?? []) map.set(p.id, p);
+    return map;
+  }, [thread]);
+
+  if (chatQuery.isPending || !chat) {
+    return (
+      <p className="pt-4 text-sm text-[var(--dim)]">Loading messages…</p>
+    );
+  }
+  if (!chat.linked) {
+    return (
+      <p className="pt-4 text-sm text-[var(--dim)]">
+        Messages open once this copy is connected to your profile.
+      </p>
+    );
+  }
+  return (
+    <div className="flex flex-col gap-3 pt-3">
+      {notice && (
+        <p
+          role="status"
+          className="rounded-2xl border px-3 py-2 text-sm font-semibold"
+          style={{
+            borderColor: "var(--accent)",
+            backgroundColor: "var(--accent-soft)",
+          }}
+        >
+          {notice}
+        </p>
+      )}
+      {error && (
+        <p
+          role="alert"
+          className="rounded-2xl border px-3 py-2 text-sm font-semibold text-[var(--red)]"
+          style={{
+            borderColor: "var(--red)",
+            backgroundColor: "var(--red-soft)",
+          }}
+        >
+          {error}
+        </p>
+      )}
+      {peerId == null ? (
+        <section
+          aria-label="Conversations"
+          className="rounded-3xl border p-4"
+          style={sectionStyle}
+        >
+          <h3 className="text-base font-bold">Messages</h3>
+          <p className="mt-0.5 text-sm text-[var(--dim)]">
+            Message anyone on the {businessName} team — handy for
+            arranging a swap or cover between yourselves. Chats are
+            between you and them; your manager sees only the shifts
+            you confirm, never the messages.
+          </p>
+          {chat.peers.length === 0 && (
+            <p className="mt-2 text-sm text-[var(--dim)]">
+              No one else is on the team yet.
+            </p>
+          )}
+          <ul className="mt-1 flex flex-col">
+            {chat.peers.map((p) => {
+              const conv = chat.conversations.find(
+                (c) => c.peerEmployeeId === p.id,
+              );
+              return (
+                <li
+                  key={p.id}
+                  className="border-b py-2.5 last:border-b-0"
+                  style={{ borderColor: "var(--border)" }}
+                >
+                  <button
+                    type="button"
+                    className="flex w-full items-center gap-3 text-left"
+                    style={{ minHeight: 44 }}
+                    onClick={() => setPeerId(p.id)}
+                    aria-label={`Message ${p.name}`}
+                  >
+                    <span
+                      aria-hidden
+                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-sm font-bold"
+                      style={{
+                        backgroundColor: "var(--accent-soft)",
+                        color: "var(--accent)",
+                      }}
+                    >
+                      {initials(p.name)}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-sm font-bold">
+                        {p.name}
+                        {p.connected ? "" : " · not connected yet"}
+                      </span>
+                      <span className="block truncate text-sm text-[var(--dim)]">
+                        {conv?.lastBody ??
+                          (p.roles.length > 0
+                            ? p.roles.join(", ")
+                            : "Tap to message")}
+                      </span>
+                    </span>
+                    {conv?.lastAt && (
+                      <span className="shrink-0 text-xs text-[var(--dim)]">
+                        {fmtStamp(conv.lastAt)}
+                      </span>
+                    )}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      ) : (
+        <>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              className={smallBtn}
+              style={{
+                backgroundColor: "var(--surface-alt)",
+                color: "var(--text)",
+                minHeight: 40,
+              }}
+              onClick={() => setPeerId(null)}
+            >
+              ‹ All messages
+            </button>
+            <p className="text-base font-bold">
+              {thread?.peerName ?? "Conversation"}
+            </p>
+          </div>
+          <section
+            aria-label={`Conversation with ${thread?.peerName ?? "co-worker"}`}
+            className="rounded-3xl border p-4"
+            style={sectionStyle}
+          >
+            {(!thread || thread.messages.length === 0) && (
+              <p className="text-sm text-[var(--dim)]">
+                No messages yet — say hello, or propose a swap below.
+              </p>
+            )}
+            <div className="flex flex-col gap-2">
+              {(thread?.messages ?? []).map((m) => {
+                if (m.kind === "proposal" && m.proposalId != null) {
+                  const p = proposalById.get(m.proposalId);
+                  if (p) {
+                    const waitingOnMe =
+                      p.status === "proposed" &&
+                      p.recipientEmployeeId === employeeId;
+                    return (
+                      <div
+                        key={m.id}
+                        className="rounded-2xl border p-3"
+                        style={{
+                          borderColor: "var(--accent)",
+                          backgroundColor: "var(--accent-soft)",
+                        }}
+                      >
+                        <p className="text-sm font-bold">
+                          {p.mine
+                            ? `You proposed a swap to ${p.recipientName}`
+                            : `${p.proposerName} proposes a swap`}
+                        </p>
+                        <p className="mt-0.5 text-sm">
+                          {fmtDayFull(p.date)}, {fmtTime(p.startTime)} –{" "}
+                          {fmtTime(p.endTime)}
+                          {p.role ? ` · ${p.role}` : ""} at {businessName}
+                        </p>
+                        {p.status === "proposed" && (
+                          <p className="mt-0.5 text-sm text-[var(--dim)]">
+                            {waitingOnMe
+                              ? "It takes effect only if you confirm it — confirming records your commitment with a timestamp."
+                              : `Waiting on ${p.recipientName} to confirm.`}
+                          </p>
+                        )}
+                        {p.status === "confirmed" && (
+                          <p className="mt-0.5 text-sm font-semibold text-[var(--accent)]">
+                            ✓ Confirmed
+                            {p.confirmedAt
+                              ? ` on ${fmtStamp(p.confirmedAt)}`
+                              : ""}{" "}
+                            — on record for both of you and your manager.
+                          </p>
+                        )}
+                        {p.status === "declined" && (
+                          <p className="mt-0.5 text-sm font-semibold text-[var(--red)]">
+                            Declined.
+                          </p>
+                        )}
+                        {waitingOnMe && (
+                          <div className="mt-2 flex gap-2">
+                            <button
+                              type="button"
+                              className={primaryBtn}
+                              style={{
+                                backgroundColor: "var(--accent)",
+                                color: "var(--accent-text)",
+                              }}
+                              disabled={respondProp.isPending}
+                              onClick={() => setConfirmingProp(p)}
+                            >
+                              Confirm this shift
+                            </button>
+                            <button
+                              type="button"
+                              className={primaryBtn}
+                              style={{
+                                backgroundColor: "var(--surface)",
+                                color: "var(--text)",
+                              }}
+                              disabled={respondProp.isPending}
+                              onClick={() =>
+                                respondProp.mutate({
+                                  proposalId: p.id,
+                                  decision: "decline",
+                                })
+                              }
+                            >
+                              Decline
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  }
+                }
+                return (
+                  <div
+                    key={m.id}
+                    className={`max-w-[85%] rounded-2xl px-3 py-2 ${
+                      m.mine ? "self-end" : "self-start"
+                    }`}
+                    style={
+                      m.mine
+                        ? {
+                            backgroundColor: "var(--accent)",
+                            color: "var(--accent-text)",
+                          }
+                        : {
+                            backgroundColor: "var(--surface-alt)",
+                            color: "var(--text)",
+                          }
+                    }
+                  >
+                    {!m.mine && (
+                      <p className="text-xs font-bold opacity-80">
+                        {m.senderName}
+                      </p>
+                    )}
+                    <p className="text-sm">{m.body}</p>
+                    <p className="mt-0.5 text-right text-[11px] opacity-70">
+                      {fmtStamp(m.createdAt)}
+                    </p>
+                  </div>
+                );
+              })}
+            </div>
+            <form
+              className="mt-3 flex gap-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!draft.trim()) {
+                  setError("Write a message first.");
+                  return;
+                }
+                setError(null);
+                send.mutate();
+              }}
+            >
+              <input
+                {...FIELDS.sendBitEmployeeMessage.body}
+                aria-label="Message text"
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                placeholder={`Message ${thread?.peerName ?? ""}…`}
+                autoComplete="off"
+                className="min-w-0 flex-1 rounded-full border px-3.5 py-2.5 text-sm"
+                style={inputStyle}
+              />
+              <button
+                type="submit"
+                className={primaryBtn}
+                style={{
+                  backgroundColor: "var(--accent)",
+                  color: "var(--accent-text)",
+                  minHeight: 44,
+                }}
+                disabled={send.isPending}
+              >
+                {send.isPending ? "Sending…" : "Send"}
+              </button>
+            </form>
+          </section>
+          <section
+            aria-label="Propose a swap"
+            className="rounded-3xl border p-4"
+            style={sectionStyle}
+          >
+            <h3 className="text-base font-bold">Propose a swap</h3>
+            <p className="mt-0.5 text-sm text-[var(--dim)]">
+              Offer {thread?.peerName ?? "them"} one of your shifts, or
+              describe a shift you need covered. Nothing is committed
+              until they confirm it in the confirmation window — that
+              confirmation is the record your manager sees.
+            </p>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!propShiftId && !propDate) {
+                  setPropError(
+                    "Pick one of your shifts, or add the date of the shift you need covered.",
+                  );
+                  return;
+                }
+                if (!propShiftId && propEnd <= propStart) {
+                  setPropError("The end time must be after the start time.");
+                  return;
+                }
+                setPropError(null);
+                propose.mutate();
+              }}
+            >
+              {myShifts.length > 0 && (
+                <div>
+                  <label className={labelClass} htmlFor="prop-shift">
+                    One of my shifts (optional)
+                  </label>
+                  <select
+                    id="prop-shift"
+                    className={inputClass}
+                    style={inputStyle}
+                    value={propShiftId}
+                    onChange={(e) => setPropShiftId(e.target.value)}
+                  >
+                    <option value="">Describe a shift instead…</option>
+                    {myShifts.map((s) => (
+                      <option key={s.id} value={String(s.id)}>
+                        {fmtDay(s.date)} · {fmtTime(s.startTime)} –{" "}
+                        {fmtTime(s.endTime)}
+                        {s.role ? ` · ${s.role}` : ""}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              {!propShiftId && (
+                <div className="grid gap-2 sm:grid-cols-3">
+                  <div>
+                    <label className={labelClass} htmlFor="prop-date">
+                      Day
+                    </label>
+                    <input
+                      id="prop-date"
+                      type="date"
+                      className={inputClass}
+                      style={inputStyle}
+                      value={propDate}
+                      onChange={(e) => setPropDate(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label className={labelClass} htmlFor="prop-start">
+                      Start
+                    </label>
+                    <input
+                      id="prop-start"
+                      type="time"
+                      className={inputClass}
+                      style={inputStyle}
+                      value={propStart}
+                      onChange={(e) => setPropStart(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label className={labelClass} htmlFor="prop-end">
+                      End
+                    </label>
+                    <input
+                      id="prop-end"
+                      type="time"
+                      className={inputClass}
+                      style={inputStyle}
+                      value={propEnd}
+                      onChange={(e) => setPropEnd(e.target.value)}
+                    />
+                  </div>
+                </div>
+              )}
+              <label className={labelClass} htmlFor="prop-role">
+                Role (optional)
+              </label>
+              <input
+                {...FIELDS.proposeBitSwap.role}
+                id="prop-role"
+                className={inputClass}
+                style={inputStyle}
+                value={propRole}
+                onChange={(e) => setPropRole(e.target.value)}
+                placeholder="e.g. Counter"
+                autoComplete="off"
+              />
+              {propError && (
+                <p
+                  role="alert"
+                  className="mt-2 text-sm font-semibold text-[var(--red)]"
+                >
+                  {propError}
+                </p>
+              )}
+              <button
+                type="submit"
+                className={`${primaryBtn} mt-3`}
+                style={{
+                  backgroundColor: "var(--accent)",
+                  color: "var(--accent-text)",
+                  minHeight: 44,
+                }}
+                disabled={propose.isPending}
+              >
+                {propose.isPending ? "Sending…" : "Propose swap"}
+              </button>
+            </form>
+          </section>
+        </>
+      )}
+      {confirmingProp && (
+        <ShiftConfirmModal
+          employeeName={employeeName}
+          locationName={businessName}
+          date={confirmingProp.date}
+          startTime={confirmingProp.startTime}
+          endTime={confirmingProp.endTime}
+          role={confirmingProp.role}
+          contextLine={`${confirmingProp.proposerName} proposed this swap in your messages. Confirming hands the shift to you.`}
+          pending={respondProp.isPending}
+          onCancel={() => setConfirmingProp(null)}
+          onConfirm={() =>
+            respondProp.mutate({
+              proposalId: confirmingProp.id,
+              decision: "confirm",
+            })
+          }
+        />
+      )}
     </div>
   );
 }

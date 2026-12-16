@@ -61,12 +61,18 @@ function downloadTextFile(text: string, filename: string): boolean {
 export function BitHelpChat({
   businessId,
   businessName,
+  startOpen = false,
 }: {
   businessId: number;
   businessName: string;
+  /** Lazy loading (Audit #29, 2026-12-16): the chat now mounts
+      only when its Help button is first tapped, through the
+      DeferredHelpChat gate — so it mounts already open, the
+      tap that summoned it being the open action. */
+  startOpen?: boolean;
 }) {
   const queryClient = useQueryClient();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(startOpen);
   const [input, setInput] = useState("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [conversationId, setConversationId] = useState<number | null>(null);

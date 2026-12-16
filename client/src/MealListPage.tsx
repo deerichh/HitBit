@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "./api";
+import { fetchFullHitList } from "./pagedFetch";
 import { MealIdeas, ScanRecipePanel } from "./MealPlannerTab";
 
 /**
@@ -35,7 +36,7 @@ export function MealListPage() {
   // suggestions, as they did in the Meal Planner.
   const hit = useQuery({
     queryKey: ["hit"],
-    queryFn: () => api.getHitList({}),
+    queryFn: () => fetchFullHitList(),
   });
   const meals = planner.data?.meals ?? [];
   const knownItems = (hit.data?.items ?? []).map((i) => i.item);

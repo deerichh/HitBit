@@ -554,6 +554,20 @@
       "when": 1797025006602,
       "tag": "0079_bit_employee_connections_availability_book_and_sister_locations",
       "breakpoints": true
+    },
+    {
+      "idx": 79,
+      "version": "6",
+      "when": 1797100010305,
+      "tag": "0080_swap_confirmation_and_servings_model",
+      "breakpoints": true
+    },
+    {
+      "idx": 80,
+      "version": "6",
+      "when": 1797448556358,
+      "tag": "0081_rate_limit_events",
+      "breakpoints": true
     }
   ]
 }

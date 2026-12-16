@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "./api";
+import { fetchFullHitList } from "./pagedFetch";
 import { TopPopupShell } from "./TopPopup";
 import { InfoButton, InfoText } from "./InfoButton";
 
@@ -40,7 +41,7 @@ export function HitParSettingsItem() {
   });
   const hit = useQuery({
     queryKey: ["hitList"],
-    queryFn: async () => await api.getHitList({}),
+    queryFn: async () => await fetchFullHitList(),
   });
   const enabled = pars.data?.enabled ?? false;
 
