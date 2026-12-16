@@ -409,6 +409,85 @@ async function withClientOp<T>(
  * across every replay of that one action. */
 const clientOpIdField = z.string().min(1).max(80).optional();
 
+// ---- Rate limiting (Audit Fail #10, 2026-12-16) -------------------
+// Database-backed throttle for the abuse-prone actions. Backed by
+// the rate_limit_events table — NOT process memory, since action
+// invocations may not share memory. Every check lives INSIDE the
+// action handler, after any clientOps idempotency replay check
+// (withClientOp above returns a stored response for a known
+// clientOpId before the handler body runs), so a queued offline
+// retry that replays an already-recorded op is never double-counted
+// into a lockout. None of the throttled actions currently accept a
+// clientOpId, so their checks sit at the top of the handler body.
+const RATE_LIMIT_ERROR =
+  "Too many attempts — wait a moment and try again.";
+
+/**
+ * Counts one attempt against `scopeKey`'s allowance: if the scope
+ * already has `limit` events inside the current `windowSeconds`
+ * window, the attempt is rejected — returns false and records NO
+ * event for it. Otherwise records one event for this attempt and
+ * returns true. Rows for this scope older than the window are
+ * deleted opportunistically on every run, so the table stays small.
+ */
+async function assertRateLimit(
+  ctx: Ctx,
+  scopeKey: string,
+  limit: number,
+  windowSeconds: number,
+): Promise<boolean> {
+  const db = ctx.db<typeof schema>();
+  const now = Date.now();
+  const windowStart = now - windowSeconds * 1000;
+  await db
+    .delete(schema.rateLimitEvents)
+    .where(
+      and(
+        eq(schema.rateLimitEvents.scopeKey, scopeKey),
+        lt(schema.rateLimitEvents.createdAt, windowStart),
+      ),
+    );
+  const rows = await db
+    .select({ id: schema.rateLimitEvents.id })
+    .from(schema.rateLimitEvents)
+    .where(
+      and(
+        eq(schema.rateLimitEvents.scopeKey, scopeKey),
+        gte(schema.rateLimitEvents.createdAt, windowStart),
+      ),
+    );
+  if (rows.length >= limit) return false;
+  await db
+    .insert(schema.rateLimitEvents)
+    .values({ scopeKey, createdAt: now });
+  return true;
+}
+
+/**
+ * One-way hash of a presented secret for use inside a rate-limit
+ * scope key, so the raw value is never stored in the rate-limit
+ * table. Two cyrb53 passes with different seeds, hex-encoded.
+ */
+function hashRateLimitValue(value: string): string {
+  const cyrb53 = (str: string, seed: number): number => {
+    let h1 = 0xdeadbeef ^ seed;
+    let h2 = 0x41c6ce57 ^ seed;
+    for (let i = 0, ch; i < str.length; i++) {
+      ch = str.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 2654435761);
+      h2 = Math.imul(h2 ^ ch, 1597334677);
+    }
+    h1 =
+      Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^
+      Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+    h2 =
+      Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^
+      Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+    return 4294967296 * (2097151 & h2) + (h1 >>> 0);
+  };
+  return `${cyrb53(value, 1).toString(16)}-${cyrb53(value, 2).toString(16)}`;
+}
+
 /**
  * Records ONE stock change against the authoritative inventory:
  * the item's stored count moves by `delta` (never below 0) and
@@ -1667,7 +1746,7 @@ function parseAvailDays(
 // the business's FULL dataset as plain JSON — readable outside the
 // app, with no rebuild and no running server needed to inspect it.
 
-const DIAG_APP_VERSION = "HitBit Alpha 0.25";
+const DIAG_APP_VERSION = "HitBit Alpha 0.26";
 
 type DiagLevel = "info" | "warn" | "error";
 
@@ -1941,6 +2020,155 @@ function diagParseDetail(json: string | null): Record<string, unknown> | null {
   } catch {
     return null;
   }
+}
+
+// ---- Pagination (Audit Fix #32, 2026-12-16) ----------------------
+// Large list responses are paged: no single response hauls an
+// entire dataset. Every paged response carries a page meta
+// (offset / limit / total / hasMore / nextOffset) with EXACT
+// totals, so a client that walks the pages assembles exactly
+// the full set — nothing is ever silently truncated. Clients
+// walk pages to preserve today's full-view behaviour (search
+// still searches everything; counts and totals come from the
+// server's totals, not from the page size).
+const PAGE_MAX_LIMIT = 200;
+const pageOffsetField = z.number().int().min(0).max(1_000_000).optional();
+const pageLimitField = z
+  .number()
+  .int()
+  .min(1)
+  .max(PAGE_MAX_LIMIT)
+  .optional();
+const pageMetaShape = z.object({
+  offset: z.number(),
+  limit: z.number(),
+  total: z.number(),
+  hasMore: z.boolean(),
+  nextOffset: z.number().nullable(),
+});
+type PageMeta = z.infer<typeof pageMetaShape>;
+function makePageMeta(offset: number, limit: number, total: number): PageMeta {
+  const next = offset + limit;
+  const hasMore = next < total;
+  return { offset, limit, total, hasMore, nextOffset: hasMore ? next : null };
+}
+
+function diagEventToShape(
+  e: typeof schema.bitDiagnosticEvents.$inferSelect,
+): z.infer<typeof diagEventShape> {
+  return {
+    id: e.id,
+    businessId: e.businessId,
+    level: e.level,
+    kind: e.kind,
+    message: e.message,
+    detail: diagParseDetail(e.detailJson),
+    actor: actorOf(e.actor),
+    createdAt: e.createdAt.toISOString(),
+  };
+}
+
+function healthRunToShape(
+  r: typeof schema.bitHealthRuns.$inferSelect,
+): z.infer<typeof healthRunShape> {
+  return {
+    id: r.id,
+    businessId: r.businessId,
+    passCount: r.passCount,
+    warnCount: r.warnCount,
+    failCount: r.failCount,
+    results: diagParseResults(r.resultsJson),
+    createdAt: r.createdAt.toISOString(),
+  };
+}
+
+type DiagTimelineEntry = {
+  at: string;
+  kind: string;
+  level: "info" | "warn" | "error";
+  message: string;
+};
+
+/** The Diagnostics derived activity timeline for one business,
+    built in full from the business's own records (finished
+    checks, stock events, batches, waste, requisitions, POS
+    syncs, manifest imports), newest first. Built whole
+    server-side and paged by the caller (Audit Fix #32) — the
+    per-source caps the old inline build used are gone, so the
+    timeline total is the true total. */
+async function buildBitTimeline(
+  ctx: Ctx,
+  businessId: number,
+): Promise<DiagTimelineEntry[]> {
+  const db = ctx.db<typeof schema>();
+  const B = businessId;
+  const [rounds, production, waste, reqs, stockEvents, posRuns, manifestImports] =
+    await Promise.all([
+      db.select().from(schema.bitRounds)
+        .where(eq(schema.bitRounds.businessId, B))
+        .orderBy(desc(schema.bitRounds.id)),
+      db.select().from(schema.bitProductionLog)
+        .where(eq(schema.bitProductionLog.businessId, B))
+        .orderBy(desc(schema.bitProductionLog.id)),
+      db.select().from(schema.bitWasteLog)
+        .where(eq(schema.bitWasteLog.businessId, B))
+        .orderBy(desc(schema.bitWasteLog.id)),
+      db.select().from(schema.bitRequisitions)
+        .where(eq(schema.bitRequisitions.businessId, B))
+        .orderBy(desc(schema.bitRequisitions.id)),
+      db.select().from(schema.bitStockEvents)
+        .where(eq(schema.bitStockEvents.businessId, B))
+        .orderBy(desc(schema.bitStockEvents.id)),
+      db.select().from(schema.bitPosSyncRuns)
+        .where(eq(schema.bitPosSyncRuns.businessId, B))
+        .orderBy(desc(schema.bitPosSyncRuns.id)),
+      db.select().from(schema.bitManifestImports)
+        .where(eq(schema.bitManifestImports.businessId, B))
+        .orderBy(desc(schema.bitManifestImports.id)),
+    ]);
+  const timeline: DiagTimelineEntry[] = [];
+  for (const r of rounds)
+    timeline.push({
+      at: r.createdAt.toISOString(), kind: "round", level: "info",
+      message: `Check finished by ${r.counterName} — ${r.counted} of ${r.total} counted.`,
+    });
+  for (const e of stockEvents)
+    timeline.push({
+      at: e.createdAt.toISOString(), kind: "stock_event",
+      level: e.undone === 1 ? "warn" : "info",
+      message: `${e.itemName}: ${e.delta > 0 ? "+" : ""}${e.delta} (${e.source === "voice_count" ? "voice entry" : e.source === "requisition_received" ? "requisition received" : "manual entry"})${e.undone === 1 ? " — undone" : ""}.`,
+    });
+  for (const p of production)
+    timeline.push({
+      at: p.createdAt.toISOString(), kind: "production",
+      level: p.undone === 1 ? "warn" : "info",
+      message: `Batch logged: ${p.itemName} +${p.yieldQty} ${p.unit} (made ${p.madeOn})${p.undone === 1 ? " — undone" : ""}.`,
+    });
+  for (const w of waste)
+    timeline.push({
+      at: w.createdAt.toISOString(), kind: "waste",
+      level: w.undone === 1 ? "warn" : "info",
+      message: `Waste logged: ${w.itemName} −${w.quantity} ${w.unit} (${w.reason})${w.undone === 1 ? " — undone" : ""}.`,
+    });
+  for (const r of reqs)
+    timeline.push({
+      at: r.sentAt.toISOString(), kind: "requisition", level: "info",
+      message: `Requisition ${r.reqNo} sent (${r.status}).`,
+    });
+  for (const s of posRuns)
+    timeline.push({
+      at: s.createdAt.toISOString(), kind: "pos_sync",
+      level: s.status === "error" ? "error" : "info",
+      message: `POS sync (${s.provider}, ${s.dayKey ?? "—"}): ${s.status}${s.error ? ` — ${s.error}` : ""}.`,
+    });
+  for (const m of manifestImports)
+    timeline.push({
+      at: m.createdAt.toISOString(), kind: "manifest_import",
+      level: m.undone === 1 ? "warn" : "info",
+      message: `Manifest import recorded${m.undone === 1 ? " — undone" : ""}.`,
+    });
+  timeline.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
+  return timeline;
 }
 
 /** The help bot's view of a business: which curated topics apply
@@ -3346,6 +3574,11 @@ const hitListResponse = z.object({
   // below are still returned (they are remembered) but the UI
   // hides them and the Shopping List ignores them.
   parsEnabled: z.boolean(),
+  // Pagination (Audit Fix #32): `items` carries ONE page of the
+  // inventory; itemsPage gives the exact total and the next
+  // page's offset. Clients walk the pages to assemble the full
+  // list — totalItems above is always the full count.
+  itemsPage: pageMetaShape,
   items: z.array(
     z.object({
       category: z.string(),
@@ -16112,10 +16345,12 @@ export const Actions = {
 
   getHitList: defineAction({
     description:
-      "Returns the household inventory — the app's own database is the authority (the Google Sheet was retired; see retireGoogleSheet): the inventory rows merged with items added in the app (which carry their price-check results), with totals, when the inventory last changed, and the most recent daily stock snapshot date (lastCountedDate — the counted-last stamp; null when no snapshot exists). Each item's stock is simply its stored count — every change is saved to it directly, so the legacy sheetStock / pendingDelta / pendingSync fields always mirror the count / 0 / false, and pendingSyncCount / pendingStockCount are always 0. Each item also carries its sale-watch star state, a run-out forecast in days when snapshot history supports one, and its optional app-side expiry date. watchedItems lists every starred item so sale scans can include them regardless of stock.",
-    request: z.object({}),
+      "Returns the household inventory — the app's own database is the authority (the Google Sheet was retired; see retireGoogleSheet): the inventory rows merged with items added in the app (which carry their price-check results), with totals, when the inventory last changed, and the most recent daily stock snapshot date (lastCountedDate — the counted-last stamp; null when no snapshot exists). Each item's stock is simply its stored count — every change is saved to it directly, so the legacy sheetStock / pendingDelta / pendingSync fields always mirror the count / 0 / false, and pendingSyncCount / pendingStockCount are always 0. Each item also carries its sale-watch star state, a run-out forecast in days when snapshot history supports one, and its optional app-side expiry date. watchedItems lists every starred item so sale scans can include them regardless of stock. Paged (Audit Fix #32): items carries one page (offset / limit, default first 100); itemsPage reports the exact total and next offset, and totalItems is always the full inventory count — clients walk the pages for the full list.",
+    request: z.object({ offset: pageOffsetField, limit: pageLimitField }),
     response: hitListResponse,
-    handler: async (ctx): Promise<z.infer<typeof hitListResponse>> => {
+    handler: async (ctx, args): Promise<z.infer<typeof hitListResponse>> => {
+      const pageOffset = args.offset ?? 0;
+      const pageLimit = args.limit ?? 100;
       const db = ctx.db<typeof schema>();
       // Fail any app-added item's price check that has been pending
       // far past its start: its background task never reported
@@ -16256,7 +16491,8 @@ export const Actions = {
           .map((r) => r.item)
           .sort((a, b) => a.localeCompare(b)),
         parsEnabled,
-        items: visible,
+        itemsPage: makePageMeta(pageOffset, pageLimit, visible.length),
+        items: visible.slice(pageOffset, pageOffset + pageLimit),
       };
     },
   }),
@@ -19143,6 +19379,8 @@ export const Actions = {
     }),
     response: z.object({ saved: z.boolean() }),
     handler: async (ctx, args): Promise<{ saved: boolean }> => {
+      if (!(await assertRateLimit(ctx, "recipe-import", 20, 3600)))
+        throw new Error(RATE_LIMIT_ERROR);
       const db = ctx.db<typeof schema>();
       const rows = await db
         .select()
@@ -19207,6 +19445,9 @@ export const Actions = {
       importId: number | null;
       error: string | null;
     }> => {
+      if (!(await assertRateLimit(ctx, "recipe-import", 20, 3600))) {
+        return { started: false, importId: null, error: RATE_LIMIT_ERROR };
+      }
       const mime = args.file.mimeType.trim().toLowerCase();
       const SUPPORTED = new Set([
         "image/jpeg",
@@ -23266,8 +23507,8 @@ export const Actions = {
 
   getReceiptFiles: defineAction({
     description:
-      "Lists EVERY receipt scan's saved photo for the Shopping List tab's 'Receipt log' (Beta 0.25, records added Beta 0.27), newest first — unlike getReceiptScans, which caps at the 12 most recent for the review area. Each file: when the photo was sent, the scan's status, the receipt's grand total when one was read (null otherwise), the reader's note (which names the store and receipt date when legible), how many lines the read stored on the scan, and a URL for the stored photo (null only for a scan whose photo was never saved). Beta 0.27 adds the receipt's RECORD: the store and the receipt's own date (yyyy-mm-dd) — the scan's structured fields when the read captured them, else parsed from its note, else null — whether the receipt has been saved to the Receipt log (recorded: a receipt_records row exists for the scan, written automatically at Confirm), whether it was completed by logging its amount only (amountOnly — total saved, no items added), how many units the confirmation recorded into the inventory (confirmedUnits, confirmed scans only, already-counted lines excluded — the count in the log entry's confirmed block), and the record's lines (each line's display name — the matched HIT List item, or the printed text when it matched nothing — the text as printed, the matched HIT List item or null when the line matched nothing (Beta 0.28: a null item marks a leftover line, which the log shows only inside that receipt's own opened detail, with its plus/minus inventory counter for adding it as a count), the quantity and the price in dollars when one was read, whether the line was already added to the inventory as a count from its New items row (addedAsCount), and whether it was already counted from the Shopping List before the receipt was logged (alreadyCounted)). The tab files these by month — the receipt's own month when its date is known, else the month it was sent; each month labelled with its full span, the 1st through the 28th, 29th, 30th or 31st as the month falls — and rolls a year up into a single year group once it holds files in all 12 months, the same month/year filing as the Receipt Logs. Read-only: filing is presentation over the saved scans and their records; nothing is moved or copied.",
-    request: z.object({}),
+      "Lists EVERY receipt scan's saved photo for the Shopping List tab's 'Receipt log' (Beta 0.25, records added Beta 0.27), newest first — unlike getReceiptScans, which caps at the 12 most recent for the review area. Each file: when the photo was sent, the scan's status, the receipt's grand total when one was read (null otherwise), the reader's note (which names the store and receipt date when legible), how many lines the read stored on the scan, and a URL for the stored photo (null only for a scan whose photo was never saved). Beta 0.27 adds the receipt's RECORD: the store and the receipt's own date (yyyy-mm-dd) — the scan's structured fields when the read captured them, else parsed from its note, else null — whether the receipt has been saved to the Receipt log (recorded: a receipt_records row exists for the scan, written automatically at Confirm), whether it was completed by logging its amount only (amountOnly — total saved, no items added), how many units the confirmation recorded into the inventory (confirmedUnits, confirmed scans only, already-counted lines excluded — the count in the log entry's confirmed block), and the record's lines (each line's display name — the matched HIT List item, or the printed text when it matched nothing — the text as printed, the matched HIT List item or null when the line matched nothing (Beta 0.28: a null item marks a leftover line, which the log shows only inside that receipt's own opened detail, with its plus/minus inventory counter for adding it as a count), the quantity and the price in dollars when one was read, whether the line was already added to the inventory as a count from its New items row (addedAsCount), and whether it was already counted from the Shopping List before the receipt was logged (alreadyCounted)). The tab files these by month — the receipt's own month when its date is known, else the month it was sent; each month labelled with its full span, the 1st through the 28th, 29th, 30th or 31st as the month falls — and rolls a year up into a single year group once it holds files in all 12 months, the same month/year filing as the Receipt Logs. Read-only: filing is presentation over the saved scans and their records; nothing is moved or copied. Paged (Audit Fix #32): one page per response (offset / limit, default first 100) with filesPage carrying the exact total — the tab walks the pages and files the complete set.",
+    request: z.object({ offset: pageOffsetField, limit: pageLimitField }),
     response: z.object({
       files: z.array(
         z.object({
@@ -23296,23 +23537,39 @@ export const Actions = {
           ),
         }),
       ),
+      // Pagination (Audit Fix #32): files carries ONE page
+      // (offset / limit, default first 100 — the old silent
+      // 1,000-row cap is gone); filesPage reports the exact
+      // total. The Receipt log walks the pages to file every
+      // receipt by month exactly as before.
+      filesPage: pageMetaShape,
     }),
-    handler: async (ctx) => {
+    handler: async (ctx, args) => {
       const db = ctx.db<typeof schema>();
+      const pageOffset = args.offset ?? 0;
+      const pageLimit = args.limit ?? 100;
+      const totalRows = await db
+        .select({ id: schema.receiptScans.id })
+        .from(schema.receiptScans);
       const rows = await db
         .select()
         .from(schema.receiptScans)
         .orderBy(desc(schema.receiptScans.id))
-        .limit(1000);
-      const recordRows = await db
-        .select({
-          receiptScanId: schema.receiptRecords.receiptScanId,
-          receiptDate: schema.receiptRecords.receiptDate,
-          store: schema.receiptRecords.store,
-          total: schema.receiptRecords.total,
-          linesJson: schema.receiptRecords.linesJson,
-        })
-        .from(schema.receiptRecords);
+        .limit(pageLimit)
+        .offset(pageOffset);
+      const pageIds = rows.map((r) => r.id);
+      const recordRows = pageIds.length > 0
+        ? await db
+            .select({
+              receiptScanId: schema.receiptRecords.receiptScanId,
+              receiptDate: schema.receiptRecords.receiptDate,
+              store: schema.receiptRecords.store,
+              total: schema.receiptRecords.total,
+              linesJson: schema.receiptRecords.linesJson,
+            })
+            .from(schema.receiptRecords)
+            .where(inArray(schema.receiptRecords.receiptScanId, pageIds))
+        : [];
       const recordByScan = new Map(recordRows.map((r) => [r.receiptScanId, r]));
       const files: {
         id: number;
@@ -23429,7 +23686,10 @@ export const Actions = {
           lines,
         });
       }
-      return { files };
+      return {
+        files,
+        filesPage: makePageMeta(pageOffset, pageLimit, totalRows.length),
+      };
     },
   }),
 
@@ -25029,7 +25289,14 @@ export const Actions = {
   getBitState: defineAction({
     description:
       "Reads the whole BIT (Business Inventory Tracker) side in one call: the business profile from the setup wizard (null until setup is completed) with its categories (the only organizing concept — for a business set up under the earlier category-or-zone choice, its existing groups are presented as its categories and each item's category is its group) and its saved POS connection (null until one is connected from the Inventory tab), the business's active-list items (items) and its manifest-only items (manifestItems) — each with its on-hand (book) count, par, unit, pack size, supplier, SKU, category and tags — plus the saved manifest files (manifestFiles) kept in the app's file storage, the recent finished rounds with their variance / below-par / freezer summaries, and the manifest photo scans awaiting or holding a reader proposal. The business also carries its business-type needs profile (Alpha 0.75 — expiry tracking / waste log / fractional counting, keyed off the stored type), each item its optional expiry date, and, for waste-log businesses (Restaurant, Independent Restaurant, Ice Cream Shop profiles), the waste history. For a requisition business (usesRequisition — TFS station 226) it also returns the current outstanding requisition with its check-off lines, the closed requisition history, the not-received lines carried onto the next build as resubmissions, and the catalogue draft extras on the requisition being built. The business also carries the requisition approver (District Chief) name, the recorded-at stamps for the Duty Officer and approver names (audit #15), and the Duty Officer names remembered for the business (every name recorded, offered as a dropdown in the D.O. name fields), each requisition its snapshotted prepared-by / approved-by names and dates, and each item its own last-counted stamp from the finished-check snapshots (audit #16; null when never counted). (The Quartermaster catalogue entries themselves are tracked inventory items since Alpha 0.72 and come back in the items list under their own category.)",
-    request: z.object({ businessId: bitBusinessIdRequest }),
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      // Pagination (Audit Fix #32): the item catalogue is paged
+      // — itemOffset / itemLimit select one page of the combined
+      // items + manifestItems ordering (sortOrder, then id).
+      itemOffset: pageOffsetField,
+      itemLimit: pageLimitField,
+    }),
     response: z.object({
       businesses: z.array(
         z.object({
@@ -25180,6 +25447,14 @@ export const Actions = {
       // the category sections. Picking one from a search
       // (addBitItemToList) moves it into `items`, starred.
       manifestItems: z.array(bitItemShape),
+      // Pagination (Audit Fix #32): items + manifestItems
+      // together carry ONE page of the business's catalogue;
+      // itemsTotal is the exact full count and itemsPage the
+      // page meta (nextOffset walks the rest, via this action
+      // or getBitItemsPage). Clients walk the pages so search
+      // and counts still cover everything.
+      itemsTotal: z.number(),
+      itemsPage: pageMetaShape,
       // The saved manifest files behind the manifest (Beta
       // 0.16): every manifest uploaded to the app, kept as its
       // own file in the app's file storage, newest first.
@@ -25255,6 +25530,15 @@ export const Actions = {
           ? allBizRows.find((r) => r.id === args.businessId)
           : allBizRows[0];
       const businessId = biz?.id ?? -1;
+      // Pagination (Audit Fix #32): one page of the catalogue
+      // per response; the exact total rides along in itemsPage.
+      const itemOffset = args.itemOffset ?? 0;
+      const itemLimit = args.itemLimit ?? 100;
+      const itemTotalRows = await db
+        .select({ id: schema.bitItems.id })
+        .from(schema.bitItems)
+        .where(eq(schema.bitItems.businessId, businessId));
+      const itemsTotal = itemTotalRows.length;
       // The uploaded SOG's viewable URL, resolved once here so
       // the business object can carry it (null when no SOG is
       // on file for this business).
@@ -25267,7 +25551,9 @@ export const Actions = {
             .select()
             .from(schema.bitItems)
             .where(eq(schema.bitItems.businessId, businessId))
-            .orderBy(asc(schema.bitItems.sortOrder), asc(schema.bitItems.id)),
+            .orderBy(asc(schema.bitItems.sortOrder), asc(schema.bitItems.id))
+            .limit(itemLimit)
+            .offset(itemOffset),
           db
             .select()
             .from(schema.bitRounds)
@@ -25586,6 +25872,8 @@ export const Actions = {
           : null,
         items: mappedItems.filter((i) => i.onList),
         manifestItems: mappedItems.filter((i) => !i.onList),
+        itemsTotal,
+        itemsPage: makePageMeta(itemOffset, itemLimit, itemsTotal),
         manifestFiles: manifestFileRows.map((f) => ({
           id: f.id,
           name: f.name,
@@ -25720,6 +26008,84 @@ export const Actions = {
     },
   }),
 
+  getBitItemsPage: defineAction({
+    description:
+      "Returns ONE page of a BIT business's item catalogue (Audit Fix #32 pagination): the combined active-list + manifest ordering (sortOrder, then id — the same order getBitState pages), each item in the same shape getBitState returns (category presented as its group, last-counted stamp filled), plus the exact totals (total, totalActive, totalManifest) and the page meta with the next page's offset. Clients walk the pages (getBitState returns the first) to assemble the full catalogue, so search still covers everything and no single response hauls the whole 485-item manifest.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      offset: pageOffsetField,
+      limit: pageLimitField,
+    }),
+    response: z.object({
+      items: z.array(bitItemShape),
+      page: pageMetaShape,
+      totalActive: z.number(),
+      totalManifest: z.number(),
+    }),
+    handler: async (ctx, args) => {
+      const db = ctx.db<typeof schema>();
+      const offset = args.offset ?? 0;
+      const limit = args.limit ?? 100;
+      const biz = await resolveBitBusiness(ctx, args.businessId ?? undefined);
+      if (!biz) {
+        return {
+          items: [],
+          page: makePageMeta(offset, limit, 0),
+          totalActive: 0,
+          totalManifest: 0,
+        };
+      }
+      const [allOnListRows, itemRows, itemSnapRows] = await Promise.all([
+        db
+          .select({ onList: schema.bitItems.onList })
+          .from(schema.bitItems)
+          .where(eq(schema.bitItems.businessId, biz.id)),
+        db
+          .select()
+          .from(schema.bitItems)
+          .where(eq(schema.bitItems.businessId, biz.id))
+          .orderBy(asc(schema.bitItems.sortOrder), asc(schema.bitItems.id))
+          .limit(limit)
+          .offset(offset),
+        db
+          .select({
+            itemId: schema.bitItemSnapshots.itemId,
+            createdAt: schema.bitItemSnapshots.createdAt,
+          })
+          .from(schema.bitItemSnapshots)
+          .where(eq(schema.bitItemSnapshots.businessId, biz.id)),
+      ]);
+      const lastCountedByItem = new Map<number, number>();
+      for (const s of itemSnapRows) {
+        if (s.itemId == null) continue;
+        const t = s.createdAt.getTime();
+        if (t > (lastCountedByItem.get(s.itemId) ?? 0))
+          lastCountedByItem.set(s.itemId, t);
+      }
+      const total = allOnListRows.length;
+      const totalActive = allOnListRows.filter((r) => r.onList === 1).length;
+      return {
+        items: itemRows.map((r) => {
+          const item = bitRowToItem(r);
+          const group = bitRowGroup(r, biz);
+          const lastCountedMs = lastCountedByItem.get(r.id);
+          return {
+            ...item,
+            category: group,
+            zone: group,
+            lastCountedAt:
+              lastCountedMs != null
+                ? new Date(lastCountedMs).toISOString()
+                : null,
+          };
+        }),
+        page: makePageMeta(offset, limit, total),
+        totalActive,
+        totalManifest: total - totalActive,
+      };
+    },
+  }),
+
   seedDailyScoopBusiness: defineAction({
     description:
       "RETIRED (Derek, 2026-12-08): The Daily Scoop business was removed from BIT at the user's direction and this action no longer creates it — it always reports created: false. Removal itself is removeDailyScoopBusiness. No other business is touched.",
@@ -25752,7 +26118,7 @@ export const Actions = {
 
   getBitAnalytics: defineAction({
     description:
-      "Reads one BIT business's analytics dataset (Alpha 0.76): the stored monthly results (days open, transactions, units sold, revenue, COGS, waste cost, gross and net profit, orders placed, stockout events, ending inventory value), the annual menu results, and the dataset summary (label, period, stockout lost revenue/units, notable waste breakdown, per-item unit costs). available is false when the business has no dataset on file. (The BIT Sim 01 dataset's business, The Daily Scoop, was removed at the user's direction on 2026-12-08; Ed's Real Scoop's Analytics tab shows its live state plus a client-side simulated sample toggle.)",
+      "Reads one BIT business's analytics dataset (Alpha 0.76): the stored monthly results (days open, transactions, units sold, revenue, COGS, waste cost, gross and net profit, orders placed, stockout events, ending inventory value), the annual menu results, and the dataset summary (label, period, stockout lost revenue/units, notable waste breakdown, per-item unit costs). For ice-cream businesses it also returns the servings layer (Build 2 — cone-based servings, Mark feedback 2026-12-12): per serving type (single / double / waffle) the quantity sold, its own price and revenue (quantity × price), the scoops-per-serving used (1 / 2 / the business's configurable waffle setting, default 1 — never hard-coded), and the derived scoops (quantity × scoops-per-serving), plus the totals the production analytics run off (total servings, total derived scoops, total serving revenue). available is false when the business has no monthly dataset on file; the servings block still reports the business's stored setting and any serving rows on file. (The BIT Sim 01 dataset's business, The Daily Scoop, was removed at the user's direction on 2026-12-08; Ed's Real Scoop's Analytics tab shows its live state plus a client-side simulated sample toggle, whose servings are expressed client-side in the same shape.)",
     request: z.object({ businessId: bitBusinessIdRequest }),
     response: z.object({
       available: z.boolean(),
@@ -25771,23 +26137,118 @@ export const Actions = {
       stockoutEvents: z.number(),
       tubWaste: z.array(z.object({ name: z.string(), tubs: z.number() })),
       itemCosts: z.record(z.string(), z.number()),
+      servings: z.object({
+        isIceCream: z.boolean(),
+        waffleScoopsPerServing: z.number(),
+        rows: z.array(
+          z.object({
+            type: z.enum(["single", "double", "waffle"]),
+            label: z.string(),
+            quantity: z.number(),
+            price: z.number(),
+            revenue: z.number(),
+            scoopsPerServing: z.number(),
+            derivedScoops: z.number(),
+          }),
+        ),
+        totalServings: z.number(),
+        totalDerivedScoops: z.number(),
+        totalRevenue: z.number(),
+      }),
     }),
     handler: async (ctx, args) => {
       const db = ctx.db<typeof schema>();
       const biz = await resolveBitBusiness(ctx, args.businessId);
+      const emptyServings = {
+        isIceCream: false,
+        waffleScoopsPerServing: 1,
+        rows: [] as {
+          type: "single" | "double" | "waffle";
+          label: string;
+          quantity: number;
+          price: number;
+          revenue: number;
+          scoopsPerServing: number;
+          derivedScoops: number;
+        }[],
+        totalServings: 0,
+        totalDerivedScoops: 0,
+        totalRevenue: 0,
+      };
       const empty = {
         available: false,
         label: null,
         periodLabel: null,
-        months: [],
-        menu: [],
+        months: [] as z.infer<typeof bitAnalyticsMonthShape>[],
+        menu: [] as { name: string; units: number; revenue: number }[],
         lostRevenue: 0,
         lostUnits: 0,
         stockoutEvents: 0,
-        tubWaste: [],
-        itemCosts: {},
+        tubWaste: [] as { name: string; tubs: number }[],
+        itemCosts: {} as Record<string, number>,
+        servings: emptyServings,
       };
       if (!biz) return empty;
+      // Servings layer: built from the business's own setting +
+      // stored rows whether or not a monthly dataset exists.
+      const servingRows = await db
+        .select()
+        .from(schema.bitAnalyticsServings)
+        .where(eq(schema.bitAnalyticsServings.businessId, biz.id))
+        .orderBy(asc(schema.bitAnalyticsServings.sortOrder));
+      const waffleScoops = Math.max(
+        1,
+        Math.round(biz.waffleScoopsPerServing ?? 1),
+      );
+      const scoopsFor = (t: string): number =>
+        t === "single" ? 1 : t === "double" ? 2 : waffleScoops;
+      const labelFor = (t: string): string =>
+        t === "single"
+          ? "Single (1 scoop)"
+          : t === "double"
+            ? "Double (2 scoops)"
+            : "Waffle";
+      const storedByType = new Map(servingRows.map((r) => [r.servingType, r]));
+      const fallbackPrice = (t: string): number =>
+        t === "single"
+          ? (biz.servingSinglePrice ?? 0)
+          : t === "double"
+            ? (biz.servingDoublePrice ?? 0)
+            : (biz.servingWafflePrice ?? 0);
+      const servingsRows = (["single", "double", "waffle"] as const).map(
+        (t) => {
+          const stored = storedByType.get(t);
+          const quantity = stored?.quantity ?? 0;
+          const price = stored?.price ?? fallbackPrice(t);
+          const sps = scoopsFor(t);
+          return {
+            type: t,
+            label: labelFor(t),
+            quantity,
+            price,
+            revenue: Math.round(quantity * price * 100) / 100,
+            scoopsPerServing: sps,
+            derivedScoops: quantity * sps,
+          };
+        },
+      );
+      const servings = {
+        isIceCream: biz.businessType
+          .trim()
+          .toLowerCase()
+          .includes("ice cream"),
+        waffleScoopsPerServing: waffleScoops,
+        rows: servingsRows,
+        totalServings: servingsRows.reduce((a, r) => a + r.quantity, 0),
+        totalDerivedScoops: servingsRows.reduce(
+          (a, r) => a + r.derivedScoops,
+          0,
+        ),
+        totalRevenue:
+          Math.round(
+            servingsRows.reduce((a, r) => a + r.revenue, 0) * 100,
+          ) / 100,
+      };
       const [monthRows, menuRows, summaryRows] = await Promise.all([
         db
           .select()
@@ -25805,7 +26266,7 @@ export const Actions = {
           .where(eq(schema.bitAnalyticsSummary.businessId, biz.id))
           .limit(1),
       ]);
-      if (monthRows.length === 0) return empty;
+      if (monthRows.length === 0) return { ...empty, servings };
       const summary = summaryRows[0];
       let tubWaste: { name: string; tubs: number }[] = [];
       let itemCosts: Record<string, number> = {};
@@ -25866,6 +26327,157 @@ export const Actions = {
         stockoutEvents: summary?.stockoutEvents ?? 0,
         tubWaste,
         itemCosts,
+        servings,
+      };
+    },
+  }),
+
+  saveBitServingSettings: defineAction({
+    description:
+      "Saves an ice-cream business's servings settings (Build 2): the scoops in a waffle serving (configurable per business, default 1 — the exact number is still to be confirmed with Mark, so it lives here as a setting and every derived-scoop figure reads it) and the business's own price for each serving type (Single / Double / Waffle). Refused for non-ice-cream businesses, which have no servings layer.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      waffleScoopsPerServing: z.number().int().min(1).max(6),
+      singlePrice: z.number().min(0).max(1000).nullable(),
+      doublePrice: z.number().min(0).max(1000).nullable(),
+      wafflePrice: z.number().min(0).max(1000).nullable(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; error: string | null }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) return { ok: false, error: "Set up the business first." };
+      if (!biz.businessType.trim().toLowerCase().includes("ice cream")) {
+        return {
+          ok: false,
+          error: "Servings are an ice-cream counting model — this business doesn't use it.",
+        };
+      }
+      await db
+        .update(schema.bitBusiness)
+        .set({
+          waffleScoopsPerServing: args.waffleScoopsPerServing,
+          servingSinglePrice: args.singlePrice,
+          servingDoublePrice: args.doublePrice,
+          servingWafflePrice: args.wafflePrice,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.bitBusiness.id, biz.id));
+      // Keep any stored serving rows' prices in step with the
+      // business's menu prices.
+      const priceFor = (t: string): number | null =>
+        t === "single"
+          ? args.singlePrice
+          : t === "double"
+            ? args.doublePrice
+            : args.wafflePrice;
+      const rows = await db
+        .select()
+        .from(schema.bitAnalyticsServings)
+        .where(eq(schema.bitAnalyticsServings.businessId, biz.id));
+      for (const r of rows) {
+        const p = priceFor(r.servingType);
+        if (p != null) {
+          await db
+            .update(schema.bitAnalyticsServings)
+            .set({ price: p })
+            .where(eq(schema.bitAnalyticsServings.id, r.id));
+        }
+      }
+      ctx.invalidateQueries();
+      return { ok: true, error: null };
+    },
+  }),
+
+  saveBitServingSales: defineAction({
+    description:
+      "Records how many of each serving type an ice-cream business sold over its analytics period (Build 2): one quantity per serving type (Single / Double / Waffle), each priced at the business's own price for that type. Scoop usage is never entered directly — it is derived from these quantities (Single ×1, Double ×2, Waffle × the business's waffle setting) wherever the production analytics need scoops. Refused for non-ice-cream businesses.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      singleQty: z.number().int().min(0).max(10000000),
+      doubleQty: z.number().int().min(0).max(10000000),
+      waffleQty: z.number().int().min(0).max(10000000),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+      totalDerivedScoops: z.number(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: boolean;
+      error: string | null;
+      totalDerivedScoops: number;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) {
+        return { ok: false, error: "Set up the business first.", totalDerivedScoops: 0 };
+      }
+      if (!biz.businessType.trim().toLowerCase().includes("ice cream")) {
+        return {
+          ok: false,
+          error: "Servings are an ice-cream counting model — this business doesn't use it.",
+          totalDerivedScoops: 0,
+        };
+      }
+      const waffleScoops = Math.max(
+        1,
+        Math.round(biz.waffleScoopsPerServing ?? 1),
+      );
+      const entries: {
+        type: "single" | "double" | "waffle";
+        qty: number;
+        price: number;
+        order: number;
+      }[] = [
+        { type: "single", qty: args.singleQty, price: biz.servingSinglePrice ?? 0, order: 0 },
+        { type: "double", qty: args.doubleQty, price: biz.servingDoublePrice ?? 0, order: 1 },
+        { type: "waffle", qty: args.waffleQty, price: biz.servingWafflePrice ?? 0, order: 2 },
+      ];
+      const existing = await db
+        .select()
+        .from(schema.bitAnalyticsServings)
+        .where(eq(schema.bitAnalyticsServings.businessId, biz.id));
+      const byType = new Map(existing.map((r) => [r.servingType, r]));
+      const statements: BatchItem<"sqlite">[] = [];
+      for (const e of entries) {
+        const row = byType.get(e.type);
+        if (row) {
+          statements.push(
+            db
+              .update(schema.bitAnalyticsServings)
+              .set({ quantity: e.qty, price: e.price })
+              .where(eq(schema.bitAnalyticsServings.id, row.id)),
+          );
+        } else {
+          statements.push(
+            db.insert(schema.bitAnalyticsServings).values({
+              businessId: biz.id,
+              servingType: e.type,
+              quantity: e.qty,
+              price: e.price,
+              sortOrder: e.order,
+            }),
+          );
+        }
+      }
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        error: null,
+        totalDerivedScoops:
+          args.singleQty * 1 + args.doubleQty * 2 + args.waffleQty * waffleScoops,
       };
     },
   }),
@@ -26305,6 +26917,8 @@ export const Actions = {
       itemCount: number;
       addedNames: string[];
     }> => {
+      if (!(await assertRateLimit(ctx, "import-bit-tfs-filled-requisition", 20, 3600)))
+        throw new Error(RATE_LIMIT_ERROR);
       const db = ctx.db<typeof schema>();
       const all = await db
         .select()
@@ -33619,7 +34233,7 @@ export const Actions = {
 
   getBitConnections: defineAction({
     description:
-      "Reads the Staff tab's Connections view for one BIT business: the business's join code (for employees asking to join) and link code (for sister locations), generated on first read and stable after; every sister-location link touching this business (direction and status — a 'requested' link from another business is waiting for THIS business's approval); every coverage request in or out (open / offered / covered / declined, with the offered employee); and, per employee, how much of the dated availability book they have set inside the 8-week window starting firstWeekStart — weeks set and the furthest week set — so a week with no row reads 'not set yet', never as time off.",
+      "Reads the Staff tab's Connections view for one BIT business: the business's join code (for employees asking to join) and link code (for sister locations), generated on first read and stable after; every sister-location link touching this business (direction and status — a 'requested' link from another business is waiting for THIS business's approval); every coverage request in or out (open / offered / covered / declined, with the offered employee and, once the employee confirms, the confirmed-at stamp); the shift-confirmation log for this business (every documented commitment an employee confirmed — employee, shift, location, confirmed-at — newest first, the manager's record if an employee doesn't show); and, per employee, how much of the dated availability book they have set inside the 8-week window starting firstWeekStart — weeks set and the furthest week set — so a week with no row reads 'not set yet', never as time off.",
     request: z.object({
       businessId: bitBusinessIdRequest,
       firstWeekStart: z
@@ -33651,6 +34265,21 @@ export const Actions = {
           status: z.enum(["open", "offered", "covered", "declined"]),
           offeredEmployeeId: z.number().nullable(),
           offeredEmployeeName: z.string().nullable(),
+          confirmedAt: z.string().nullable(),
+        }),
+      ),
+      confirmations: z.array(
+        z.object({
+          id: z.number(),
+          coverageId: z.number().nullable(),
+          employeeId: z.number(),
+          employeeName: z.string(),
+          locationBusinessName: z.string(),
+          date: z.string(),
+          startTime: z.string(),
+          endTime: z.string(),
+          role: z.string(),
+          confirmedAt: z.string(),
         }),
       ),
       availability: z.array(
@@ -33667,9 +34296,44 @@ export const Actions = {
       const empty = {
         joinCode: null,
         linkCode: null,
-        links: [],
-        coverage: [],
-        availability: [],
+        links: [] as {
+          id: number;
+          otherBusinessId: number;
+          otherBusinessName: string;
+          direction: "outgoing" | "incoming";
+          status: "requested" | "linked";
+        }[],
+        coverage: [] as {
+          id: number;
+          direction: "incoming" | "outgoing";
+          otherBusinessId: number;
+          otherBusinessName: string;
+          date: string;
+          startTime: string;
+          endTime: string;
+          role: string;
+          status: "open" | "offered" | "covered" | "declined";
+          offeredEmployeeId: number | null;
+          offeredEmployeeName: string | null;
+          confirmedAt: string | null;
+        }[],
+        confirmations: [] as {
+          id: number;
+          coverageId: number | null;
+          employeeId: number;
+          employeeName: string;
+          locationBusinessName: string;
+          date: string;
+          startTime: string;
+          endTime: string;
+          role: string;
+          confirmedAt: string;
+        }[],
+        availability: [] as {
+          employeeId: number;
+          weeksSet: number;
+          furthestWeekStart: string | null;
+        }[],
       };
       if (!biz) return empty;
       const codes = await ensureBitBusinessCodes(ctx, biz);
@@ -33737,8 +34401,29 @@ export const Actions = {
             status: c.status,
             offeredEmployeeId: c.offeredEmployeeId,
             offeredEmployeeName: c.offeredEmployeeName,
+            confirmedAt: c.confirmedAt
+              ? c.confirmedAt.toISOString()
+              : null,
           };
         });
+      const confRows = await db
+        .select()
+        .from(schema.bitShiftConfirmations)
+        .where(eq(schema.bitShiftConfirmations.businessId, biz.id))
+        .orderBy(desc(schema.bitShiftConfirmations.id))
+        .limit(50);
+      const confirmations = confRows.map((r) => ({
+        id: r.id,
+        coverageId: r.coverageId,
+        employeeId: r.employeeId,
+        employeeName: r.employeeName,
+        locationBusinessName: r.locationBusinessName,
+        date: r.date,
+        startTime: r.startTime,
+        endTime: r.endTime,
+        role: r.role,
+        confirmedAt: r.confirmedAt.toISOString(),
+      }));
       // The 8 week-starts of the book window from firstWeekStart.
       const windowStarts = new Set<string>();
       {
@@ -33773,6 +34458,7 @@ export const Actions = {
         linkCode: codes.linkCode,
         links,
         coverage,
+        confirmations,
         availability: [...byEmployee.entries()].map(
           ([employeeId, v]) => ({ employeeId, ...v }),
         ),
@@ -34019,7 +34705,7 @@ export const Actions = {
 
   respondBitCoverage: defineAction({
     description:
-      "The offered employee's answer to a sister location's coverage request, from their own side: 'accept' marks the request covered (both locations and the manager see it), 'decline' marks it declined. Only the employee the shift was offered to, on the copy linked as that employee, can answer, and only while the offer is open.",
+      "The offered employee's confirmed answer to a sister location's coverage request, from their own side (Build 1 — swap/coverage confirmation, Mark feedback 2026-12-12): the employee first sees a confirmation window stating the commitment plainly (who, which shift, which location, date and start–end times) and taps 'I confirm I'll work this shift'; only that confirmation calls this action with decision 'accept', which marks the request covered, stamps confirmed_at on it, and writes the full commitment snapshot to the bit_shift_confirmations log — the documented record both the employee and the manager see, with NO manager approval involved. 'decline' marks it declined and logs nothing. Only the employee the shift was offered to, on the copy linked as that employee, can answer, and only while the offer is open.",
     request: z.object({
       coverageId: z.number().int().positive(),
       decision: z.enum(["accept", "decline"]),
@@ -34027,15 +34713,24 @@ export const Actions = {
     response: z.object({
       ok: z.boolean(),
       error: z.string().nullable(),
+      confirmedAt: z.string().nullable(),
     }),
     handler: async (
       ctx,
       args,
-    ): Promise<{ ok: boolean; error: string | null }> => {
+    ): Promise<{
+      ok: boolean;
+      error: string | null;
+      confirmedAt: string | null;
+    }> => {
       const db = ctx.db<typeof schema>();
       const identity = await loadBitIdentity(ctx);
       if (identity.employeeId == null) {
-        return { ok: false, error: "This copy isn't linked to an employee profile." };
+        return {
+          ok: false,
+          error: "This copy isn't linked to an employee profile.",
+          confirmedAt: null,
+        };
       }
       const rows = await db
         .select()
@@ -34047,17 +34742,642 @@ export const Actions = {
         cov.status !== "offered" ||
         cov.offeredEmployeeId !== identity.employeeId
       ) {
-        return { ok: false, error: "That offer isn't waiting on you anymore." };
+        return {
+          ok: false,
+          error: "That offer isn't waiting on you anymore.",
+          confirmedAt: null,
+        };
       }
-      await db
-        .update(schema.bitCoverageRequests)
-        .set({
-          status: args.decision === "accept" ? "covered" : "declined",
-          updatedAt: new Date(),
-        })
-        .where(eq(schema.bitCoverageRequests.id, cov.id));
+      if (args.decision === "decline") {
+        await db
+          .update(schema.bitCoverageRequests)
+          .set({ status: "declined", updatedAt: new Date() })
+          .where(eq(schema.bitCoverageRequests.id, cov.id));
+        ctx.invalidateQueries();
+        return { ok: true, error: null, confirmedAt: null };
+      }
+      const now = new Date();
+      // The shift is AT the asking location (from_business_id);
+      // the record is filed under the providing business
+      // (to_business_id — the employee's own manager).
+      const allBiz = await db
+        .select({ id: schema.bitBusiness.id, name: schema.bitBusiness.name })
+        .from(schema.bitBusiness);
+      const locationName =
+        allBiz.find((b) => b.id === cov.fromBusinessId)?.name ??
+        "Sister location";
+      const empRows = await db
+        .select({ name: schema.bitEmployees.name })
+        .from(schema.bitEmployees)
+        .where(eq(schema.bitEmployees.id, identity.employeeId));
+      const empName =
+        cov.offeredEmployeeName ?? empRows[0]?.name ?? "Employee";
+      await db.batch([
+        db
+          .update(schema.bitCoverageRequests)
+          .set({ status: "covered", confirmedAt: now, updatedAt: now })
+          .where(eq(schema.bitCoverageRequests.id, cov.id)),
+        db.insert(schema.bitShiftConfirmations).values({
+          businessId: cov.toBusinessId,
+          coverageId: cov.id,
+          employeeId: identity.employeeId,
+          employeeName: empName,
+          locationBusinessId: cov.fromBusinessId,
+          locationBusinessName: locationName,
+          date: cov.date,
+          startTime: cov.startTime,
+          endTime: cov.endTime,
+          role: cov.role,
+          confirmedAt: now,
+        }),
+      ]);
       ctx.invalidateQueries();
-      return { ok: true, error: null };
+      return { ok: true, error: null, confirmedAt: now.toISOString() };
+    },
+  }),
+
+  getBitEmployeeChat: defineAction({
+    description:
+      "Reads the employee-to-employee chat for the copy's linked employee at one BIT business (Derek, 2026-12-12): the business's other active staff the employee can message (connected or not — a message waits for them in-app), the employee's existing 1:1 conversations with each thread's latest message, and — when peerEmployeeId names one — that thread in full: its messages and its swap proposals with their status. Strictly employee-to-employee: only the copy linked as an employee of this business can read it, and no manager-side action reads these threads — the manager sees only confirmed commitments (bit_shift_confirmations), never chat text.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      peerEmployeeId: z.number().int().positive().nullable().optional(),
+    }),
+    response: z.object({
+      linked: z.boolean(),
+      meEmployeeId: z.number().nullable(),
+      peers: z.array(
+        z.object({
+          id: z.number(),
+          name: z.string(),
+          roles: z.array(z.string()),
+          connected: z.boolean(),
+        }),
+      ),
+      conversations: z.array(
+        z.object({
+          id: z.number(),
+          peerEmployeeId: z.number(),
+          peerName: z.string(),
+          lastBody: z.string().nullable(),
+          lastAt: z.string().nullable(),
+        }),
+      ),
+      thread: z
+        .object({
+          conversationId: z.number(),
+          peerEmployeeId: z.number(),
+          peerName: z.string(),
+          messages: z.array(
+            z.object({
+              id: z.number(),
+              senderEmployeeId: z.number(),
+              senderName: z.string(),
+              body: z.string(),
+              kind: z.enum(["text", "proposal"]),
+              proposalId: z.number().nullable(),
+              createdAt: z.string(),
+              mine: z.boolean(),
+            }),
+          ),
+          proposals: z.array(
+            z.object({
+              id: z.number(),
+              proposerEmployeeId: z.number(),
+              proposerName: z.string(),
+              recipientEmployeeId: z.number(),
+              recipientName: z.string(),
+              shiftId: z.number().nullable(),
+              date: z.string(),
+              startTime: z.string(),
+              endTime: z.string(),
+              role: z.string(),
+              status: z.enum(["proposed", "confirmed", "declined"]),
+              confirmedAt: z.string().nullable(),
+              mine: z.boolean(),
+            }),
+          ),
+        })
+        .nullable(),
+    }),
+    handler: async (ctx, args) => {
+      const db = ctx.db<typeof schema>();
+      const empty = {
+        linked: false,
+        meEmployeeId: null,
+        peers: [] as {
+          id: number;
+          name: string;
+          roles: string[];
+          connected: boolean;
+        }[],
+        conversations: [] as {
+          id: number;
+          peerEmployeeId: number;
+          peerName: string;
+          lastBody: string | null;
+          lastAt: string | null;
+        }[],
+        thread: null,
+      };
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) return empty;
+      const identity = await loadBitIdentity(ctx);
+      if (identity.employeeId == null || identity.businessId !== biz.id) {
+        return empty;
+      }
+      const meId = identity.employeeId;
+      const empRows = await db
+        .select()
+        .from(schema.bitEmployees)
+        .where(eq(schema.bitEmployees.businessId, biz.id))
+        .orderBy(asc(schema.bitEmployees.name));
+      const meRow = empRows.find((e) => e.id === meId);
+      if (!meRow) return empty;
+      const nameOf = new Map(empRows.map((e) => [e.id, e.name]));
+      const peers = empRows
+        .filter((e) => e.id !== meId && e.status === "active")
+        .map((e) => {
+          let roles: string[] = [];
+          try {
+            const parsed: unknown = JSON.parse(e.rolesJson);
+            if (Array.isArray(parsed)) {
+              roles = parsed.filter(
+                (r): r is string => typeof r === "string",
+              );
+            }
+          } catch {
+            roles = [];
+          }
+          return {
+            id: e.id,
+            name: e.name,
+            roles,
+            connected: e.connectionStatus === "connected",
+          };
+        });
+      const convRows = await db
+        .select()
+        .from(schema.bitEmployeeConversations)
+        .where(
+          eq(schema.bitEmployeeConversations.businessId, biz.id),
+        )
+        .orderBy(desc(schema.bitEmployeeConversations.updatedAt));
+      const myConvs = convRows.filter(
+        (c) => c.employeeLowId === meId || c.employeeHighId === meId,
+      );
+      const conversations: typeof empty.conversations = [];
+      for (const c of myConvs) {
+        const peerId =
+          c.employeeLowId === meId ? c.employeeHighId : c.employeeLowId;
+        const msgs = await db
+          .select()
+          .from(schema.bitEmployeeMessages)
+          .where(eq(schema.bitEmployeeMessages.conversationId, c.id))
+          .orderBy(desc(schema.bitEmployeeMessages.id))
+          .limit(1);
+        const last = msgs[0];
+        conversations.push({
+          id: c.id,
+          peerEmployeeId: peerId,
+          peerName: nameOf.get(peerId) ?? "Former staff",
+          lastBody: last?.body ?? null,
+          lastAt: last ? last.createdAt.toISOString() : null,
+        });
+      }
+      type ChatThread = {
+        conversationId: number;
+        peerEmployeeId: number;
+        peerName: string;
+        messages: {
+          id: number;
+          senderEmployeeId: number;
+          senderName: string;
+          body: string;
+          kind: "text" | "proposal";
+          proposalId: number | null;
+          createdAt: string;
+          mine: boolean;
+        }[];
+        proposals: {
+          id: number;
+          proposerEmployeeId: number;
+          proposerName: string;
+          recipientEmployeeId: number;
+          recipientName: string;
+          shiftId: number | null;
+          date: string;
+          startTime: string;
+          endTime: string;
+          role: string;
+          status: "proposed" | "confirmed" | "declined";
+          confirmedAt: string | null;
+          mine: boolean;
+        }[];
+      };
+      let thread: ChatThread | null = null;
+      if (args.peerEmployeeId != null && args.peerEmployeeId !== meId) {
+        const peer = empRows.find((e) => e.id === args.peerEmployeeId);
+        if (peer) {
+          const low = Math.min(meId, peer.id);
+          const high = Math.max(meId, peer.id);
+          const conv = myConvs.find(
+            (c) => c.employeeLowId === low && c.employeeHighId === high,
+          );
+          if (conv) {
+            const [msgRows, propRows] = await Promise.all([
+              db
+                .select()
+                .from(schema.bitEmployeeMessages)
+                .where(
+                  eq(schema.bitEmployeeMessages.conversationId, conv.id),
+                )
+                .orderBy(
+                  asc(schema.bitEmployeeMessages.id),
+                )
+                .limit(200),
+              db
+                .select()
+                .from(schema.bitSwapProposals)
+                .where(eq(schema.bitSwapProposals.conversationId, conv.id))
+                .orderBy(asc(schema.bitSwapProposals.id)),
+            ]);
+            thread = {
+              conversationId: conv.id,
+              peerEmployeeId: peer.id,
+              peerName: peer.name,
+              messages: msgRows.map((m) => ({
+                id: m.id,
+                senderEmployeeId: m.senderEmployeeId,
+                senderName: m.senderName,
+                body: m.body,
+                kind: m.kind,
+                proposalId: m.proposalId,
+                createdAt: m.createdAt.toISOString(),
+                mine: m.senderEmployeeId === meId,
+              })),
+              proposals: propRows.map((p) => ({
+                id: p.id,
+                proposerEmployeeId: p.proposerEmployeeId,
+                proposerName: p.proposerName,
+                recipientEmployeeId: p.recipientEmployeeId,
+                recipientName: p.recipientName,
+                shiftId: p.shiftId,
+                date: p.date,
+                startTime: p.startTime,
+                endTime: p.endTime,
+                role: p.role,
+                status: p.status,
+                confirmedAt: p.confirmedAt
+                  ? p.confirmedAt.toISOString()
+                  : null,
+                mine: p.proposerEmployeeId === meId,
+              })),
+            };
+          } else {
+            thread = {
+              conversationId: 0,
+              peerEmployeeId: peer.id,
+              peerName: peer.name,
+              messages: [],
+              proposals: [],
+            };
+          }
+        }
+      }
+      return {
+        linked: true,
+        meEmployeeId: meId,
+        peers,
+        conversations,
+        thread,
+      };
+    },
+  }),
+
+  sendBitEmployeeMessage: defineAction({
+    description:
+      "Sends one text message from the copy's linked employee to another employee of the same BIT business, in their 1:1 chat thread (created on first message). Employee-to-employee only — the sender is always the employee this copy is linked as, and only staff of the same business can be messaged.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      peerEmployeeId: z.number().int().positive(),
+      body: z.string().trim().min(1).max(2000),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+      conversationId: z.number().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: boolean;
+      error: string | null;
+      conversationId: number | null;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) return { ok: false, error: "That business isn't on file.", conversationId: null };
+      const identity = await loadBitIdentity(ctx);
+      if (identity.employeeId == null || identity.businessId !== biz.id) {
+        return { ok: false, error: "This copy isn't linked to an employee profile.", conversationId: null };
+      }
+      const meId = identity.employeeId;
+      if (args.peerEmployeeId === meId) {
+        return { ok: false, error: "You can't message yourself.", conversationId: null };
+      }
+      const empRows = await db
+        .select()
+        .from(schema.bitEmployees)
+        .where(eq(schema.bitEmployees.businessId, biz.id));
+      const me = empRows.find((e) => e.id === meId);
+      const peer = empRows.find((e) => e.id === args.peerEmployeeId);
+      if (!me || !peer) {
+        return { ok: false, error: "That person isn't on this business's staff.", conversationId: null };
+      }
+      const low = Math.min(meId, peer.id);
+      const high = Math.max(meId, peer.id);
+      const convRows = await db
+        .select()
+        .from(schema.bitEmployeeConversations)
+        .where(eq(schema.bitEmployeeConversations.businessId, biz.id));
+      let conv = convRows.find(
+        (c) => c.employeeLowId === low && c.employeeHighId === high,
+      );
+      if (!conv) {
+        const inserted = await db
+          .insert(schema.bitEmployeeConversations)
+          .values({ businessId: biz.id, employeeLowId: low, employeeHighId: high })
+          .returning({ id: schema.bitEmployeeConversations.id });
+        const row = inserted[0];
+        if (!row) throw new Error("sendBitEmployeeMessage: conversation insert returned no rows");
+        conv = {
+          id: row.id,
+          businessId: biz.id,
+          employeeLowId: low,
+          employeeHighId: high,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        };
+      }
+      await db.batch([
+        db.insert(schema.bitEmployeeMessages).values({
+          conversationId: conv.id,
+          businessId: biz.id,
+          senderEmployeeId: meId,
+          senderName: me.name,
+          body: args.body.trim(),
+          kind: "text",
+        }),
+        db
+          .update(schema.bitEmployeeConversations)
+          .set({ updatedAt: new Date() })
+          .where(eq(schema.bitEmployeeConversations.id, conv.id)),
+      ]);
+      ctx.invalidateQueries();
+      return { ok: true, error: null, conversationId: conv.id };
+    },
+  }),
+
+  proposeBitSwap: defineAction({
+    description:
+      "Proposes a shift swap / cover inside an employee chat thread (Derek, 2026-12-12): the proposer offers a shift to the other employee — their own scheduled shift when shiftId names one of their shifts (its date/times/role are snapshotted from the shift), otherwise the date/start/end/role as described — and a proposal card is posted into the thread. Nothing is committed yet: the arrangement only takes effect when the other employee confirms it through the Build 1 confirmation window (respondBitSwapProposal), which logs the timestamped commitment the manager sees.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      peerEmployeeId: z.number().int().positive(),
+      shiftId: z.number().int().positive().nullable().optional(),
+      date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD").nullable().optional(),
+      startTime: z.string().regex(/^\d{2}:\d{2}$/, "Time must be HH:MM").nullable().optional(),
+      endTime: z.string().regex(/^\d{2}:\d{2}$/, "Time must be HH:MM").nullable().optional(),
+      role: z.string().trim().max(60).default(""),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+      proposalId: z.number().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: boolean;
+      error: string | null;
+      proposalId: number | null;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const biz = await resolveBitBusiness(ctx, args.businessId);
+      if (!biz) return { ok: false, error: "That business isn't on file.", proposalId: null };
+      const identity = await loadBitIdentity(ctx);
+      if (identity.employeeId == null || identity.businessId !== biz.id) {
+        return { ok: false, error: "This copy isn't linked to an employee profile.", proposalId: null };
+      }
+      const meId = identity.employeeId;
+      if (args.peerEmployeeId === meId) {
+        return { ok: false, error: "Pick a co-worker to propose the swap to.", proposalId: null };
+      }
+      const empRows = await db
+        .select()
+        .from(schema.bitEmployees)
+        .where(eq(schema.bitEmployees.businessId, biz.id));
+      const me = empRows.find((e) => e.id === meId);
+      const peer = empRows.find((e) => e.id === args.peerEmployeeId);
+      if (!me || !peer) {
+        return { ok: false, error: "That person isn't on this business's staff.", proposalId: null };
+      }
+      let date = args.date ?? null;
+      let startTime = args.startTime ?? null;
+      let endTime = args.endTime ?? null;
+      let role = args.role.trim();
+      if (args.shiftId != null) {
+        const shiftRows = await db
+          .select()
+          .from(schema.bitShifts)
+          .where(eq(schema.bitShifts.id, args.shiftId));
+        const shift = shiftRows[0];
+        if (!shift || shift.businessId !== biz.id || shift.employeeId !== meId) {
+          return { ok: false, error: "That shift isn't one of yours.", proposalId: null };
+        }
+        date = shift.date;
+        startTime = shift.startTime;
+        endTime = shift.endTime;
+        role = shift.role || role;
+      }
+      if (!date || !startTime || !endTime) {
+        return { ok: false, error: "Add the shift's date and times.", proposalId: null };
+      }
+      if (endTime <= startTime) {
+        return { ok: false, error: "The end time must be after the start time.", proposalId: null };
+      }
+      const low = Math.min(meId, peer.id);
+      const high = Math.max(meId, peer.id);
+      const convRows = await db
+        .select()
+        .from(schema.bitEmployeeConversations)
+        .where(eq(schema.bitEmployeeConversations.businessId, biz.id));
+      let conv = convRows.find(
+        (c) => c.employeeLowId === low && c.employeeHighId === high,
+      );
+      if (!conv) {
+        const inserted = await db
+          .insert(schema.bitEmployeeConversations)
+          .values({ businessId: biz.id, employeeLowId: low, employeeHighId: high })
+          .returning({ id: schema.bitEmployeeConversations.id });
+        const row = inserted[0];
+        if (!row) throw new Error("proposeBitSwap: conversation insert returned no rows");
+        conv = {
+          id: row.id,
+          businessId: biz.id,
+          employeeLowId: low,
+          employeeHighId: high,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        };
+      }
+      const insertedProp = await db
+        .insert(schema.bitSwapProposals)
+        .values({
+          businessId: biz.id,
+          conversationId: conv.id,
+          proposerEmployeeId: meId,
+          proposerName: me.name,
+          recipientEmployeeId: peer.id,
+          recipientName: peer.name,
+          shiftId: args.shiftId ?? null,
+          date,
+          startTime,
+          endTime,
+          role,
+          status: "proposed",
+        })
+        .returning({ id: schema.bitSwapProposals.id });
+      const prop = insertedProp[0];
+      if (!prop) throw new Error("proposeBitSwap: insert returned no rows");
+      await db.batch([
+        db.insert(schema.bitEmployeeMessages).values({
+          conversationId: conv.id,
+          businessId: biz.id,
+          senderEmployeeId: meId,
+          senderName: me.name,
+          body: `Swap proposal: ${date}, ${startTime} – ${endTime}${role ? ` · ${role}` : ""} at ${biz.name}. Waiting on ${peer.name} to confirm.`,
+          kind: "proposal",
+          proposalId: prop.id,
+        }),
+        db
+          .update(schema.bitEmployeeConversations)
+          .set({ updatedAt: new Date() })
+          .where(eq(schema.bitEmployeeConversations.id, conv.id)),
+      ]);
+      ctx.invalidateQueries();
+      return { ok: true, error: null, proposalId: prop.id };
+    },
+  }),
+
+  respondBitSwapProposal: defineAction({
+    description:
+      "The recipient's answer to a chat swap proposal, through the SAME Build 1 confirmation step as coverage (Mark feedback, 2026-12-12): the recipient first sees the confirmation window stating the commitment plainly (who takes the shift, which shift, which location, date and start–end times) and taps 'I confirm I'll work this shift'; only that confirmation calls this action with decision 'confirm', which marks the proposal confirmed, stamps confirmed_at, writes the commitment to the bit_shift_confirmations log the manager sees (no manager approval involved), reassigns the shift to the confirming employee when the proposal carried one of the proposer's shifts, and posts the outcome into the chat thread. 'decline' marks it declined, posts that to the thread, and logs nothing.",
+    request: z.object({
+      proposalId: z.number().int().positive(),
+      decision: z.enum(["confirm", "decline"]),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+      confirmedAt: z.string().nullable(),
+    }),
+    handler: async (
+      ctx,
+      args,
+    ): Promise<{
+      ok: boolean;
+      error: string | null;
+      confirmedAt: string | null;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const identity = await loadBitIdentity(ctx);
+      if (identity.employeeId == null) {
+        return { ok: false, error: "This copy isn't linked to an employee profile.", confirmedAt: null };
+      }
+      const rows = await db
+        .select()
+        .from(schema.bitSwapProposals)
+        .where(eq(schema.bitSwapProposals.id, args.proposalId));
+      const prop = rows[0];
+      if (
+        !prop ||
+        prop.status !== "proposed" ||
+        prop.recipientEmployeeId !== identity.employeeId ||
+        identity.businessId !== prop.businessId
+      ) {
+        return { ok: false, error: "That proposal isn't waiting on you anymore.", confirmedAt: null };
+      }
+      const bizRows = await db
+        .select({ name: schema.bitBusiness.name })
+        .from(schema.bitBusiness)
+        .where(eq(schema.bitBusiness.id, prop.businessId));
+      const bizName = bizRows[0]?.name ?? "This location";
+      const now = new Date();
+      if (args.decision === "decline") {
+        await db.batch([
+          db
+            .update(schema.bitSwapProposals)
+            .set({ status: "declined", updatedAt: now })
+            .where(eq(schema.bitSwapProposals.id, prop.id)),
+          db.insert(schema.bitEmployeeMessages).values({
+            conversationId: prop.conversationId,
+            businessId: prop.businessId,
+            senderEmployeeId: identity.employeeId,
+            senderName: prop.recipientName,
+            body: `Declined the swap for ${prop.date}, ${prop.startTime} – ${prop.endTime}${prop.role ? ` · ${prop.role}` : ""}.`,
+            kind: "text",
+          }),
+        ]);
+        ctx.invalidateQueries();
+        return { ok: true, error: null, confirmedAt: null };
+      }
+      const statements: BatchItem<"sqlite">[] = [
+        db
+          .update(schema.bitSwapProposals)
+          .set({ status: "confirmed", confirmedAt: now, updatedAt: now })
+          .where(eq(schema.bitSwapProposals.id, prop.id)),
+        db.insert(schema.bitShiftConfirmations).values({
+          businessId: prop.businessId,
+          coverageId: null,
+          employeeId: identity.employeeId,
+          employeeName: prop.recipientName,
+          locationBusinessId: prop.businessId,
+          locationBusinessName: bizName,
+          date: prop.date,
+          startTime: prop.startTime,
+          endTime: prop.endTime,
+          role: prop.role,
+          confirmedAt: now,
+        }),
+        db.insert(schema.bitEmployeeMessages).values({
+          conversationId: prop.conversationId,
+          businessId: prop.businessId,
+          senderEmployeeId: identity.employeeId,
+          senderName: prop.recipientName,
+          body: `Confirmed — I'll work this shift: ${prop.date}, ${prop.startTime} – ${prop.endTime}${prop.role ? ` · ${prop.role}` : ""} at ${bizName}. Confirmed ${now.toLocaleString("en-CA")}.`,
+          kind: "text",
+        }),
+      ];
+      if (prop.shiftId != null) {
+        statements.push(
+          db
+            .update(schema.bitShifts)
+            .set({
+              employeeId: identity.employeeId,
+              employeeName: prop.recipientName,
+              updatedAt: now,
+            })
+            .where(eq(schema.bitShifts.id, prop.shiftId)),
+        );
+      }
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      ctx.invalidateQueries();
+      return { ok: true, error: null, confirmedAt: now.toISOString() };
     },
   }),
 
@@ -34563,6 +35883,14 @@ export const Actions = {
       employeeName: string | null;
       error: string | null;
     }> => {
+      if (!(await assertRateLimit(ctx, "bit-join", 10, 900))) {
+        return {
+          ok: false,
+          businessName: null,
+          employeeName: null,
+          error: RATE_LIMIT_ERROR,
+        };
+      }
       const db = ctx.db<typeof schema>();
       const wanted = args.code.trim().toUpperCase();
       const rows = await db
@@ -34635,6 +35963,9 @@ export const Actions = {
       businessName: string | null;
       error: string | null;
     }> => {
+      if (!(await assertRateLimit(ctx, "bit-join", 10, 900))) {
+        return { ok: false, businessName: null, error: RATE_LIMIT_ERROR };
+      }
       const db = ctx.db<typeof schema>();
       const wanted = args.code.trim().toUpperCase();
       const all = await db.select().from(schema.bitBusiness);
@@ -35080,6 +36411,8 @@ export const Actions = {
       ctx,
       args,
     ): Promise<{ added: number; updated: number; importId: number | null }> => {
+      if (!(await assertRateLimit(ctx, "import-bit-manifest", 10, 3600)))
+        throw new Error(RATE_LIMIT_ERROR);
       const db = ctx.db<typeof schema>();
       const biz = await resolveBitBusiness(ctx, args.businessId);
       const existing = biz
@@ -35275,8 +36608,11 @@ export const Actions = {
       ok: z.boolean(),
       error: z.string().nullable(),
     }),
-    handler: async (ctx, args) =>
-      await performUndoBitManifestImport(ctx, args.id),
+    handler: async (ctx, args) => {
+      if (!(await assertRateLimit(ctx, "undo-bit-manifest-import", 10, 3600)))
+        return { ok: false, error: RATE_LIMIT_ERROR };
+      return await performUndoBitManifestImport(ctx, args.id);
+    },
   }),
 
   saveBitManifestFile: defineAction({
@@ -36589,6 +37925,26 @@ export const Actions = {
       unmatched: number;
       error: string | null;
     }> => {
+      // Rate limiting (Audit Fail #10): two buckets, both keyed by a
+      // hash of the presented token — the raw token is never stored.
+      // (a) All attempts: 120 per 10 minutes per presented token.
+      const tokenHash = hashRateLimitValue(args.token);
+      if (
+        !(await assertRateLimit(
+          ctx,
+          `pos-webhook:all:${tokenHash}`,
+          120,
+          600,
+        ))
+      ) {
+        return {
+          ok: false,
+          duplicate: false,
+          applied: 0,
+          unmatched: 0,
+          error: RATE_LIMIT_ERROR,
+        };
+      }
       const db = ctx.db<typeof schema>();
       // The intake token identifies the business: it is searched
       // across every business's custom connection.
@@ -36603,6 +37959,25 @@ export const Actions = {
           args.token.trim() === b.posIntakeToken,
       );
       if (!biz || !biz.posProvider) {
+        // (b) Failed-token attempts only: 15 per 10 minutes for this
+        // presented token; once exhausted, the rate-limit error
+        // replaces the invalid-token error for that same token.
+        if (
+          !(await assertRateLimit(
+            ctx,
+            `pos-webhook:failed:${tokenHash}`,
+            15,
+            600,
+          ))
+        ) {
+          return {
+            ok: false,
+            duplicate: false,
+            applied: 0,
+            unmatched: 0,
+            error: RATE_LIMIT_ERROR,
+          };
+        }
         return { ok: false, duplicate: false, applied: 0, unmatched: 0, error: "Invalid intake token." };
       }
       const res = await applyBitPosSaleInternal(ctx, {
@@ -36767,6 +38142,8 @@ export const Actions = {
       ran: boolean;
       run: z.infer<typeof bitPosSyncRunShape> | null;
     }> => {
+      if (!(await assertRateLimit(ctx, "pos-sync", 30, 3600)))
+        throw new Error(RATE_LIMIT_ERROR);
       const db = ctx.db<typeof schema>();
       // With a businessId, pull just that business (the panel's
       // "Sync now"). Without one (the daily trigger), pull every
@@ -36810,6 +38187,9 @@ export const Actions = {
       error: string | null;
       requestedAt: string | null;
     }> => {
+      if (!(await assertRateLimit(ctx, "pos-sync", 30, 3600))) {
+        return { ok: false, error: RATE_LIMIT_ERROR, requestedAt: null };
+      }
       const db = ctx.db<typeof schema>();
       const biz = await resolveBitBusiness(ctx, args.businessId);
       if (!biz || !biz.posProvider) {
@@ -36855,6 +38235,8 @@ export const Actions = {
       imported: boolean;
       counts: z.infer<typeof migrationCountsShape>;
     }> => {
+      if (!(await assertRateLimit(ctx, "import-migration-pack", 5, 3600)))
+        throw new Error(RATE_LIMIT_ERROR);
       const db = ctx.db<typeof schema>();
       const [hitExisting, bizExisting, mealExisting] = await Promise.all([
         db.select({ id: schema.hitItems.id }).from(schema.hitItems).limit(1),
@@ -37116,6 +38498,8 @@ export const Actions = {
       ctx,
       args,
     ): Promise<{ backup: AppBackupMeta }> => {
+      if (!(await assertRateLimit(ctx, "create-app-backup", 10, 3600)))
+        throw new Error(RATE_LIMIT_ERROR);
       const db = ctx.db<typeof schema>();
       const id = await storeAppBackup(
         ctx,
@@ -37183,6 +38567,15 @@ export const Actions = {
       ctx,
       args,
     ): Promise<AppBackupRestoreResult> => {
+      if (!(await assertRateLimit(ctx, "backup-restore-delete", 5, 3600))) {
+        return {
+          ok: false,
+          error: RATE_LIMIT_ERROR,
+          safetyBackupId: null,
+          tablesRestored: 0,
+          rowsRestored: 0,
+        };
+      }
       const db = ctx.db<typeof schema>();
       const [row] = await db
         .select()
@@ -37230,6 +38623,15 @@ export const Actions = {
       ctx,
       args,
     ): Promise<AppBackupRestoreResult> => {
+      if (!(await assertRateLimit(ctx, "backup-restore-delete", 5, 3600))) {
+        return {
+          ok: false,
+          error: RATE_LIMIT_ERROR,
+          safetyBackupId: null,
+          tablesRestored: 0,
+          rowsRestored: 0,
+        };
+      }
       let parsed: unknown;
       try {
         parsed = JSON.parse(args.json) as unknown;
@@ -37274,6 +38676,8 @@ export const Actions = {
       ctx,
       args,
     ): Promise<{ ok: boolean; error: string | null }> => {
+      if (!(await assertRateLimit(ctx, "backup-restore-delete", 5, 3600)))
+        return { ok: false, error: RATE_LIMIT_ERROR };
       const db = ctx.db<typeof schema>();
       const [row] = await db
         .select({ id: schema.appBackups.id })
@@ -37391,6 +38795,8 @@ export const Actions = {
         tablesRestored: 0,
         rowsRestored: 0,
       });
+      if (!(await assertRateLimit(ctx, "backup-restore-delete", 5, 3600)))
+        return fail(RATE_LIMIT_ERROR);
       const db = ctx.db<typeof schema>();
       const [row] = await db
         .select()
@@ -37992,8 +39398,15 @@ export const Actions = {
 
   getBitDiagnostics: defineAction({
     description:
-      "Reads the producer Diagnostics & data-health view for one BIT business: whether this copy is acting as the Primary (producer) role (the view is producer-only — a Connected copy gets isProducer: false and no data), headline counts, the stored activity & error log (newest first), a derived activity timeline built from the business's own records (finished checks, stock events, batches, waste, requisitions, POS syncs, manifest imports), and the newest stored health-check run.",
-    request: z.object({ businessId: bitBusinessIdRequest }),
+      "Reads the producer Diagnostics & data-health view for one BIT business: whether this copy is acting as the Primary (producer) role (the view is producer-only — a Connected copy gets isProducer: false and no data), headline counts, the stored activity & error log (newest first), a derived activity timeline built from the business's own records (finished checks, stock events, batches, waste, requisitions, POS syncs, manifest imports), and the newest stored health-check run. Paged (Audit Fix #32): events, timeline and healthRuns each carry ONE page (eventsOffset/eventsLimit, timelineOffset/timelineLimit, healthRunsOffset; defaults first 50 / 50 / 10) with exact totals and page metas — the dedicated page actions (getBitDiagnosticEventsPage / getBitDiagnosticsTimelinePage / getBitHealthRunsPage) walk the rest, and the client assembles the full lists so nothing is silently truncated.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      eventsOffset: pageOffsetField,
+      eventsLimit: pageLimitField,
+      timelineOffset: pageOffsetField,
+      timelineLimit: pageLimitField,
+      healthRunsOffset: pageOffsetField,
+    }),
     response: z.object({
       isProducer: z.boolean(),
       role: z.enum(["primary", "connected"]),
@@ -38012,6 +39425,7 @@ export const Actions = {
         errorEvents: z.number(),
       }),
       events: z.array(diagEventShape),
+      eventsPage: pageMetaShape,
       timeline: z.array(
         z.object({
           at: z.string(),
@@ -38020,7 +39434,10 @@ export const Actions = {
           message: z.string(),
         }),
       ),
+      timelinePage: pageMetaShape,
       latestHealthRun: healthRunShape.nullable(),
+      healthRuns: z.array(healthRunShape),
+      healthRunsPage: pageMetaShape,
     }),
     handler: async (ctx, args) => {
       const db = ctx.db<typeof schema>();
@@ -38045,46 +39462,38 @@ export const Actions = {
           wasteEntries: 0, requisitions: 0, diagnosticEvents: 0, errorEvents: 0,
         },
         events: [] as z.infer<typeof diagEventShape>[],
-        timeline: [] as {
-          at: string; kind: string;
-          level: "info" | "warn" | "error"; message: string;
-        }[],
+        eventsPage: makePageMeta(args.eventsOffset ?? 0, args.eventsLimit ?? 50, 0),
+        timeline: [] as DiagTimelineEntry[],
+        timelinePage: makePageMeta(args.timelineOffset ?? 0, args.timelineLimit ?? 50, 0),
         latestHealthRun: null as z.infer<typeof healthRunShape> | null,
+        healthRuns: [] as z.infer<typeof healthRunShape>[],
+        healthRunsPage: makePageMeta(args.healthRunsOffset ?? 0, 10, 0),
       };
       if (!biz || settings.role !== "primary") return empty;
       const B = biz.id;
-      const [items, rounds, production, waste, reqs, events, healthRuns,
-        stockEvents, posRuns, manifestImports] = await Promise.all([
-        db.select({ id: schema.bitItems.id, onList: schema.bitItems.onList })
-          .from(schema.bitItems).where(eq(schema.bitItems.businessId, B)),
-        db.select().from(schema.bitRounds)
-          .where(eq(schema.bitRounds.businessId, B))
-          .orderBy(desc(schema.bitRounds.id)).limit(30),
-        db.select().from(schema.bitProductionLog)
-          .where(eq(schema.bitProductionLog.businessId, B))
-          .orderBy(desc(schema.bitProductionLog.id)).limit(30),
-        db.select().from(schema.bitWasteLog)
-          .where(eq(schema.bitWasteLog.businessId, B))
-          .orderBy(desc(schema.bitWasteLog.id)).limit(30),
-        db.select().from(schema.bitRequisitions)
-          .where(eq(schema.bitRequisitions.businessId, B))
-          .orderBy(desc(schema.bitRequisitions.id)).limit(30),
-        db.select().from(schema.bitDiagnosticEvents)
-          .where(eq(schema.bitDiagnosticEvents.businessId, B))
-          .orderBy(desc(schema.bitDiagnosticEvents.id)).limit(200),
-        db.select().from(schema.bitHealthRuns)
-          .where(eq(schema.bitHealthRuns.businessId, B))
-          .orderBy(desc(schema.bitHealthRuns.id)).limit(1),
-        db.select().from(schema.bitStockEvents)
-          .where(eq(schema.bitStockEvents.businessId, B))
-          .orderBy(desc(schema.bitStockEvents.id)).limit(30),
-        db.select().from(schema.bitPosSyncRuns)
-          .where(eq(schema.bitPosSyncRuns.businessId, B))
-          .orderBy(desc(schema.bitPosSyncRuns.id)).limit(20),
-        db.select().from(schema.bitManifestImports)
-          .where(eq(schema.bitManifestImports.businessId, B))
-          .orderBy(desc(schema.bitManifestImports.id)).limit(20),
-      ]);
+      const eventsOffset = args.eventsOffset ?? 0;
+      const eventsLimit = args.eventsLimit ?? 50;
+      const timelineOffset = args.timelineOffset ?? 0;
+      const timelineLimit = args.timelineLimit ?? 50;
+      const healthRunsOffset = args.healthRunsOffset ?? 0;
+      const healthRunsLimit = 10;
+      const [items, events, healthRunRows, healthRunIds, fullTimeline] =
+        await Promise.all([
+          db.select({ id: schema.bitItems.id, onList: schema.bitItems.onList })
+            .from(schema.bitItems).where(eq(schema.bitItems.businessId, B)),
+          db.select().from(schema.bitDiagnosticEvents)
+            .where(eq(schema.bitDiagnosticEvents.businessId, B))
+            .orderBy(desc(schema.bitDiagnosticEvents.id))
+            .limit(eventsLimit).offset(eventsOffset),
+          db.select().from(schema.bitHealthRuns)
+            .where(eq(schema.bitHealthRuns.businessId, B))
+            .orderBy(desc(schema.bitHealthRuns.id))
+            .limit(healthRunsLimit).offset(healthRunsOffset),
+          db.select({ id: schema.bitHealthRuns.id })
+            .from(schema.bitHealthRuns)
+            .where(eq(schema.bitHealthRuns.businessId, B)),
+          buildBitTimeline(ctx, B),
+        ]);
       const allEventCount = await db
         .select({ id: schema.bitDiagnosticEvents.id, level: schema.bitDiagnosticEvents.level })
         .from(schema.bitDiagnosticEvents)
@@ -38100,52 +39509,13 @@ export const Actions = {
           db.select({ id: schema.bitRequisitions.id }).from(schema.bitRequisitions)
             .where(eq(schema.bitRequisitions.businessId, B)),
         ]);
-      const timeline: {
-        at: string; kind: string;
-        level: "info" | "warn" | "error"; message: string;
-      }[] = [];
-      for (const r of rounds)
-        timeline.push({
-          at: r.createdAt.toISOString(), kind: "round", level: "info",
-          message: `Check finished by ${r.counterName} — ${r.counted} of ${r.total} counted.`,
-        });
-      for (const e of stockEvents)
-        timeline.push({
-          at: e.createdAt.toISOString(), kind: "stock_event",
-          level: e.undone === 1 ? "warn" : "info",
-          message: `${e.itemName}: ${e.delta > 0 ? "+" : ""}${e.delta} (${e.source === "voice_count" ? "voice entry" : e.source === "requisition_received" ? "requisition received" : "manual entry"})${e.undone === 1 ? " — undone" : ""}.`,
-        });
-      for (const p of production)
-        timeline.push({
-          at: p.createdAt.toISOString(), kind: "production",
-          level: p.undone === 1 ? "warn" : "info",
-          message: `Batch logged: ${p.itemName} +${p.yieldQty} ${p.unit} (made ${p.madeOn})${p.undone === 1 ? " — undone" : ""}.`,
-        });
-      for (const w of waste)
-        timeline.push({
-          at: w.createdAt.toISOString(), kind: "waste",
-          level: w.undone === 1 ? "warn" : "info",
-          message: `Waste logged: ${w.itemName} −${w.quantity} ${w.unit} (${w.reason})${w.undone === 1 ? " — undone" : ""}.`,
-        });
-      for (const r of reqs)
-        timeline.push({
-          at: r.sentAt.toISOString(), kind: "requisition", level: "info",
-          message: `Requisition ${r.reqNo} sent (${r.status}).`,
-        });
-      for (const s of posRuns)
-        timeline.push({
-          at: s.createdAt.toISOString(), kind: "pos_sync",
-          level: s.status === "error" ? "error" : "info",
-          message: `POS sync (${s.provider}, ${s.dayKey ?? "—"}): ${s.status}${s.error ? ` — ${s.error}` : ""}.`,
-        });
-      for (const m of manifestImports)
-        timeline.push({
-          at: m.createdAt.toISOString(), kind: "manifest_import",
-          level: m.undone === 1 ? "warn" : "info",
-          message: `Manifest import recorded${m.undone === 1 ? " — undone" : ""}.`,
-        });
-      timeline.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
-      const latest = healthRuns[0];
+      // The newest health run overall (for the headline card),
+      // independent of which history page was requested.
+      const latestRow = healthRunsOffset === 0 ? healthRunRows[0] : (
+        await db.select().from(schema.bitHealthRuns)
+          .where(eq(schema.bitHealthRuns.businessId, B))
+          .orderBy(desc(schema.bitHealthRuns.id)).limit(1)
+      )[0];
       return {
         ...empty,
         counts: {
@@ -38158,28 +39528,122 @@ export const Actions = {
           diagnosticEvents: allEventCount.length,
           errorEvents: allEventCount.filter((e) => e.level === "error").length,
         },
-        events: events.map((e) => ({
-          id: e.id,
-          businessId: e.businessId,
-          level: e.level,
-          kind: e.kind,
-          message: e.message,
-          detail: diagParseDetail(e.detailJson),
-          actor: actorOf(e.actor),
-          createdAt: e.createdAt.toISOString(),
-        })),
-        timeline: timeline.slice(0, 80),
-        latestHealthRun: latest
-          ? {
-              id: latest.id,
-              businessId: latest.businessId,
-              passCount: latest.passCount,
-              warnCount: latest.warnCount,
-              failCount: latest.failCount,
-              results: diagParseResults(latest.resultsJson),
-              createdAt: latest.createdAt.toISOString(),
-            }
-          : null,
+        events: events.map(diagEventToShape),
+        eventsPage: makePageMeta(eventsOffset, eventsLimit, allEventCount.length),
+        timeline: fullTimeline.slice(timelineOffset, timelineOffset + timelineLimit),
+        timelinePage: makePageMeta(timelineOffset, timelineLimit, fullTimeline.length),
+        latestHealthRun: latestRow ? healthRunToShape(latestRow) : null,
+        healthRuns: healthRunRows.map(healthRunToShape),
+        healthRunsPage: makePageMeta(healthRunsOffset, healthRunsLimit, healthRunIds.length),
+      };
+    },
+  }),
+
+  getBitDiagnosticEventsPage: defineAction({
+    description:
+      "Returns ONE page of a BIT business's stored diagnostic activity & error log (Audit Fix #32 pagination; producer / Primary role only — a Connected copy gets an empty page with total 0, the same withholding as getBitDiagnostics), newest first, with the exact total and page meta. getBitDiagnostics returns the first page; this walks the rest.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      offset: pageOffsetField,
+      limit: pageLimitField,
+    }),
+    response: z.object({
+      events: z.array(diagEventShape),
+      page: pageMetaShape,
+    }),
+    handler: async (ctx, args) => {
+      const db = ctx.db<typeof schema>();
+      const offset = args.offset ?? 0;
+      const limit = args.limit ?? 50;
+      const settings = await loadAccountSettings(ctx);
+      const biz = await resolveBitBusiness(ctx, args.businessId ?? undefined);
+      if (!biz || settings.role !== "primary") {
+        return { events: [], page: makePageMeta(offset, limit, 0) };
+      }
+      const [rows, ids] = await Promise.all([
+        db.select().from(schema.bitDiagnosticEvents)
+          .where(eq(schema.bitDiagnosticEvents.businessId, biz.id))
+          .orderBy(desc(schema.bitDiagnosticEvents.id))
+          .limit(limit).offset(offset),
+        db.select({ id: schema.bitDiagnosticEvents.id })
+          .from(schema.bitDiagnosticEvents)
+          .where(eq(schema.bitDiagnosticEvents.businessId, biz.id)),
+      ]);
+      return {
+        events: rows.map(diagEventToShape),
+        page: makePageMeta(offset, limit, ids.length),
+      };
+    },
+  }),
+
+  getBitDiagnosticsTimelinePage: defineAction({
+    description:
+      "Returns ONE page of a BIT business's derived Diagnostics activity timeline (Audit Fix #32 pagination; producer / Primary role only — a Connected copy gets an empty page with total 0), newest first, with the exact total and page meta. The timeline is rebuilt in full from the business's own records and paged here; getBitDiagnostics returns the first page.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      offset: pageOffsetField,
+      limit: pageLimitField,
+    }),
+    response: z.object({
+      timeline: z.array(
+        z.object({
+          at: z.string(),
+          kind: z.string(),
+          level: z.enum(["info", "warn", "error"]),
+          message: z.string(),
+        }),
+      ),
+      page: pageMetaShape,
+    }),
+    handler: async (ctx, args) => {
+      const offset = args.offset ?? 0;
+      const limit = args.limit ?? 50;
+      const settings = await loadAccountSettings(ctx);
+      const biz = await resolveBitBusiness(ctx, args.businessId ?? undefined);
+      if (!biz || settings.role !== "primary") {
+        return { timeline: [], page: makePageMeta(offset, limit, 0) };
+      }
+      const full = await buildBitTimeline(ctx, biz.id);
+      return {
+        timeline: full.slice(offset, offset + limit),
+        page: makePageMeta(offset, limit, full.length),
+      };
+    },
+  }),
+
+  getBitHealthRunsPage: defineAction({
+    description:
+      "Returns ONE page of a BIT business's stored data-health run history (Audit Fix #32 pagination; producer / Primary role only — a Connected copy gets an empty page with total 0), newest first, each run with its full per-check results, plus the exact total and page meta. getBitDiagnostics returns the first page (and the newest run as latestHealthRun); this walks the rest of the history.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      offset: pageOffsetField,
+      limit: pageLimitField,
+    }),
+    response: z.object({
+      runs: z.array(healthRunShape),
+      page: pageMetaShape,
+    }),
+    handler: async (ctx, args) => {
+      const db = ctx.db<typeof schema>();
+      const offset = args.offset ?? 0;
+      const limit = args.limit ?? 10;
+      const settings = await loadAccountSettings(ctx);
+      const biz = await resolveBitBusiness(ctx, args.businessId ?? undefined);
+      if (!biz || settings.role !== "primary") {
+        return { runs: [], page: makePageMeta(offset, limit, 0) };
+      }
+      const [rows, ids] = await Promise.all([
+        db.select().from(schema.bitHealthRuns)
+          .where(eq(schema.bitHealthRuns.businessId, biz.id))
+          .orderBy(desc(schema.bitHealthRuns.id))
+          .limit(limit).offset(offset),
+        db.select({ id: schema.bitHealthRuns.id })
+          .from(schema.bitHealthRuns)
+          .where(eq(schema.bitHealthRuns.businessId, biz.id)),
+      ]);
+      return {
+        runs: rows.map(healthRunToShape),
+        page: makePageMeta(offset, limit, ids.length),
       };
     },
   }),
@@ -39435,8 +40899,12 @@ export const Actions = {
 
   getBitHelpSupport: defineAction({
     description:
-      "Reads the producer's Help & support review for one BIT business (Primary role only — a Connected copy gets isProducer: false and no data): conversation stats (total, unresolved, questions the bot couldn't match), the ranked most-asked topics, the unmatched questions verbatim, and the most recent conversations with their full transcripts and resolved flags.",
-    request: z.object({ businessId: bitBusinessIdRequest }),
+      "Reads the producer's Help & support review for one BIT business (Primary role only — a Connected copy gets isProducer: false and no data): conversation stats (total, unresolved, questions the bot couldn't match), the ranked most-asked topics, the unmatched questions verbatim, and the most recent conversations with their full transcripts and resolved flags. Paged (Audit Fix #32): conversations carries one page (convOffset / convLimit, default first 20) with conversationsPage reporting the exact total (stats.conversationCount) — clients walk the pages for the full log; stats always cover every conversation.",
+    request: z.object({
+      businessId: bitBusinessIdRequest,
+      convOffset: pageOffsetField,
+      convLimit: pageLimitField,
+    }),
     response: z.object({
       isProducer: z.boolean(),
       stats: z.object({
@@ -39462,10 +40930,13 @@ export const Actions = {
           createdAt: z.string(),
         })),
       })),
+      conversationsPage: pageMetaShape,
     }),
     handler: async (ctx, args) => {
       const db = ctx.db<typeof schema>();
       const { role } = await loadAccountSettings(ctx);
+      const convOffset = args.convOffset ?? 0;
+      const convLimit = args.convLimit ?? 20;
       const empty = {
         isProducer: role === "primary",
         stats: {
@@ -39482,6 +40953,7 @@ export const Actions = {
             matchedTopicId: string | null; createdAt: string;
           }[];
         }[],
+        conversationsPage: makePageMeta(convOffset, convLimit, 0),
       };
       if (role !== "primary") return empty;
       const biz = await resolveBitBusiness(ctx, args.businessId ?? undefined);
@@ -39489,7 +40961,8 @@ export const Actions = {
       const stats = await loadBitHelpStats(ctx, biz.id);
       const convs = await db.select().from(schema.bitHelpConversations)
         .where(eq(schema.bitHelpConversations.businessId, biz.id))
-        .orderBy(desc(schema.bitHelpConversations.id)).limit(20);
+        .orderBy(desc(schema.bitHelpConversations.id))
+        .limit(convLimit).offset(convOffset);
       const conversations = [];
       for (const c of convs) {
         const msgs = await db.select().from(schema.bitHelpMessages)
@@ -39520,6 +40993,7 @@ export const Actions = {
           faqCategoryCount: new Set(catalog.map((e) => e.category)).size,
         },
         conversations,
+        conversationsPage: makePageMeta(convOffset, convLimit, stats.conversationCount),
       };
     },
   }),
