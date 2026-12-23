@@ -3008,3 +3008,36 @@ export const rateLimitEvents = sqliteTable(
     ),
   ],
 );
+
+// ---- App error reports (Audit fix sweep, 2026-12-23 — checks 56/41/42)
+// app_error_reports — the app's own crash/error capture. One row
+// per captured error or notable operational event:
+//   source "client" — reported by the running app (error boundary,
+//     window error / unhandled-rejection listeners, or the
+//     Diagnostics "send test error" button) through
+//     reportClientError.
+//   source "server" — written by the action wrapper in actions.ts
+//     when a server action throws (kind "action_error") or runs
+//     past the slow threshold (kind "slow_action", with
+//     duration_ms).
+// message/detail are truncated at write time and must never carry
+// secrets or personal data beyond what the error itself contained;
+// the log is visible in the BIT Diagnostics "App status & error
+// log" panel and is cleared from there (clearAppErrorLog). Rows
+// are never edited.
+export const appErrorReports = sqliteTable(
+  "app_error_reports",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    source: text("source", { enum: ["client", "server"] }).notNull(),
+    kind: text("kind").notNull(),
+    message: text("message").notNull(),
+    detail: text("detail"),
+    actionName: text("action_name"),
+    durationMs: integer("duration_ms"),
+    createdAt: integer("created_at", { mode: "timestamp_ms" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+  (t) => [index("app_error_reports_created_at_idx").on(t.createdAt)],
+);

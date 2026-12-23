@@ -22,6 +22,7 @@ SettingsDrawerItem,
 UndoLastActionItem,
 } from "./SettingsDrawer";
 import { HitParSettingsItem } from "./HitParSettings";
+import { ReviewerDemoItem } from "./ReviewerDemo";
 import {
 SaleSearchSettingsItem,
 SalesRefreshItem,
@@ -102,6 +103,18 @@ const SwipeSettingsPage = lazy(
   () =>
     import("./RecipeSwipe").then((m) => ({
       default: m.SwipeSettingsPage,
+    })),
+);
+const PrivacyPolicyPage = lazy(
+  () =>
+    import("./LegalPages").then((m) => ({
+      default: m.PrivacyPolicyPage,
+    })),
+);
+const TermsOfServicePage = lazy(
+  () =>
+    import("./LegalPages").then((m) => ({
+      default: m.TermsOfServicePage,
     })),
 );
 
@@ -1513,6 +1526,8 @@ export function App() {
     | "analytics"
     | "swipe"
     | "connect"
+    | "privacy"
+    | "terms"
     | null
   >(null);
   // Settings category flow (Derek, 2026-11-27): the drawer's
@@ -1813,6 +1828,10 @@ export function App() {
                 <Suspense fallback={<ChunkLoading label="Analytics" />}><HitAnalyticsTab /></Suspense>
               ) : settingsPage === "swipe" ? (
                 <Suspense fallback={<ChunkLoading label="Recipe Swipe" />}><SwipeSettingsPage /></Suspense>
+              ) : settingsPage === "privacy" ? (
+                <Suspense fallback={<ChunkLoading label="Privacy Policy" />}><PrivacyPolicyPage /></Suspense>
+              ) : settingsPage === "terms" ? (
+                <Suspense fallback={<ChunkLoading label="Terms of Service" />}><TermsOfServicePage /></Suspense>
               ) : settingsPage === "connect" ? (
                 <Suspense fallback={<ChunkLoading label="Connect" />}>
                 <ConnectPage
@@ -2007,6 +2026,21 @@ export function App() {
                       taken anywhere in the app. There are no
                       per-record Undo buttons. */}
                   <UndoLastActionItem />
+                  {/* Legal pages + reviewer demo (Audit fix
+                      sweep, 2026-12-23 — checks 43/44/72 and
+                      58/71): the Privacy Policy (with the
+                      privacy label) and Terms of Service as
+                      in-app pages, and the one-tap reviewer
+                      demo loader documented in REVIEW-NOTES.md. */}
+                  <SettingsDrawerItem
+                    label="Privacy Policy"
+                    onClick={() => setSettingsPage("privacy")}
+                  />
+                  <SettingsDrawerItem
+                    label="Terms of Service"
+                    onClick={() => setSettingsPage("terms")}
+                  />
+                  <ReviewerDemoItem />
                   {/* No hall/business entry here (Beta 0.35): the
                       HIT and BIT settings are separate — the
                       business switch and the TFS hall pick live

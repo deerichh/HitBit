@@ -3,7 +3,15 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
+import { ErrorBoundary } from "./ErrorBoundary";
+import { installErrorReporting } from "./errorReporting";
 import "./theme.css";
+
+// Crash reporting (check 56): window-level error capture is
+// installed before the app mounts, and the root ErrorBoundary
+// catches render crashes — both report into the app's own error
+// log (see errorReporting.ts / ErrorBoundary.tsx).
+installErrorReporting();
 
 const rootEl = document.querySelector<HTMLElement>("[data-generated-space-root]");
 if (!rootEl) {
@@ -21,7 +29,9 @@ createRoot(rootEl).render(
   <StrictMode>
     <QueryClientProvider client={spaceQueryClient}>
       <div className="hatch-space-root" data-hatch-space-root>
-        <App />
+        <ErrorBoundary>
+          <App />
+        </ErrorBoundary>
       </div>
     </QueryClientProvider>
   </StrictMode>,

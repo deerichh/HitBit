@@ -30,6 +30,7 @@ CameraZoomControls,
 useCameraZoom,
 } from "./cameraZoom";
 import { AccountPolicy, ActorTag } from "./AccountPolicy";
+import { ReviewerDemoItem } from "./ReviewerDemo";
 import {
   fmtCount,
   fmtMoney,
@@ -133,6 +134,16 @@ const BitEmployeeGate = lazy(
 );
 const BackupsPage = lazy(
   () => import("./BackupsPage").then((m) => ({ default: m.BackupsPage })),
+);
+const PrivacyPolicyPage = lazy(
+  () =>
+    import("./LegalPages").then((m) => ({ default: m.PrivacyPolicyPage })),
+);
+const TermsOfServicePage = lazy(
+  () =>
+    import("./LegalPages").then((m) => ({
+      default: m.TermsOfServicePage,
+    })),
 );
 const AnalyticsHubTab = lazy(
   () =>
@@ -24044,7 +24055,7 @@ export function BitApp({
   // the household side; a backup covers BOTH sides together) and
   // "business" (the Business page, Beta 0.37).
   const [settingsPage, setSettingsPage] = useState<
-    "policy" | "backups" | "business" | null
+    "policy" | "backups" | "business" | "privacy" | "terms" | null
   >(null);
   // Settings category flow (Derek, 2026-11-27): mirroring the
   // HIT drawer — the panel's first view lists the CATEGORIES
@@ -24419,6 +24430,14 @@ export function BitApp({
       >
         {settingsPage === "policy" ? (
           <AccountPolicy side="bit" />
+        ) : settingsPage === "privacy" ? (
+          <Suspense fallback={<BitChunkLoading label="Privacy Policy" />}>
+            <PrivacyPolicyPage />
+          </Suspense>
+        ) : settingsPage === "terms" ? (
+          <Suspense fallback={<BitChunkLoading label="Terms of Service" />}>
+            <TermsOfServicePage />
+          </Suspense>
         ) : settingsPage === "backups" ? (
           <Suspense fallback={<BitChunkLoading label="Backups" />}>
           <BackupsPage
@@ -24596,6 +24615,20 @@ export function BitApp({
             action taken anywhere in the app. There are no
             per-record Undo buttons. */}
         <UndoLastActionItem />
+        {/* Legal pages + reviewer demo (Audit fix sweep,
+            2026-12-23 — checks 43/44/72 and 58/71): the same
+            entries the HIT drawer carries, so both sides reach
+            the Privacy Policy, the Terms of Service and the
+            reviewer demo loader. */}
+        <SettingsDrawerItem
+          label="Privacy Policy"
+          onClick={() => setSettingsPage("privacy")}
+        />
+        <SettingsDrawerItem
+          label="Terms of Service"
+          onClick={() => setSettingsPage("terms")}
+        />
+        <ReviewerDemoItem />
           </>
         )}
       </SettingsDrawer>

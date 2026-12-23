@@ -7,6 +7,7 @@ import {
 } from "./pagedFetch";
 import { fmtDateTimeDMY } from "./dateFormat";
 import { INFO_BUTTON_STYLE, useHoldInfo } from "./popupHooks";
+import { AppHealthPanel } from "./AppHealthPanel";
 
 /** The ⓘ button beside a section heading, carrying its
     explanation — the same popupHooks spec the rest of BIT uses
@@ -242,6 +243,11 @@ export function BitDiagnosticsTab({
       <p className="pt-3 text-sm font-bold" style={{ color: "var(--dim)" }}>
         Producer view · {businessName}
       </p>
+
+      {/* App status & error log (Audit fix sweep, 2026-12-23 —
+          checks 56/41/42): app-wide, so it sits above the
+          per-business diagnostics below. */}
+      <AppHealthPanel />
 
       {diag.isLoading && (
         <p className="mt-3 text-sm" style={{ color: "var(--dim)" }}>

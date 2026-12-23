@@ -1778,6 +1778,159 @@ async function logBitDiagnostic(
   }
 }
 
+// ---- App error capture (Audit fix sweep, 2026-12-23 — checks 56/41/42)
+// The app's own crash/error reporting: client errors arrive through
+// the reportClientError action; server-side, every action handler
+// is wrapped (see the bottom of this file) so a thrown error is
+// recorded here before it propagates, and an action that runs past
+// SLOW_ACTION_MS is recorded as a slow_action timing row — the
+// in-app performance instrumentation checks 41/42 name. Records
+// land in app_error_reports and are read back by getAppErrorLog /
+// getAppHealth (the BIT Diagnostics "App status & error log"
+// panel). No third-party crash service is involved: capture,
+// storage and the dashboard are all inside the app itself.
+const SLOW_ACTION_MS = 2000;
+
+/** Record one app error / operational event. Never throws: a
+    failed log write must not break the action being logged. */
+async function recordAppError(
+  ctx: Ctx,
+  entry: {
+    source: "client" | "server";
+    kind: string;
+    message: string;
+    detail?: string | null;
+    actionName?: string | null;
+    durationMs?: number | null;
+  },
+): Promise<void> {
+  try {
+    const db = ctx.db<typeof schema>();
+    await db.insert(schema.appErrorReports).values({
+      source: entry.source,
+      kind: entry.kind.slice(0, 60),
+      message: entry.message.slice(0, 1000),
+      detail: entry.detail ? entry.detail.slice(0, 4000) : null,
+      actionName: entry.actionName ?? null,
+      durationMs: entry.durationMs ?? null,
+    });
+  } catch {
+    // Error capture never breaks the app.
+  }
+}
+
+// ---- Privacy declaration (Audit fix sweep, 2026-12-23 — checks 43/72)
+// The single source of truth for what the app collects, written
+// from the app's actual behaviour (schema + dependency inventory),
+// and served by getPrivacyDeclaration so the in-app Privacy Policy
+// page, the privacy label on that page, and the audit's
+// declaration-vs-reality reconciliation all read the same words.
+// Rules it is written under: every data type the schema stores
+// appears here; nothing is claimed that the code does not do; the
+// app ships NO advertising, analytics or tracking SDK (the
+// dependency inventory in package.json is the proof — the fix
+// sweep's test asserts no known tracker/crash SDK is present).
+const PRIVACY_DECLARATION = {
+  version: "2026-12-23",
+  tracking: false,
+  dataSold: false,
+  thirdPartyTrackers: [] as string[],
+  // Data the app stores in its own database, under the account
+  // holder's control. "Linked" = tied to the signed-in account.
+  collected: [
+    {
+      type: "Account & role information",
+      examples:
+        "The account holder's in-app role (Primary / Connected), business team size, and employee profiles the account holder creates (names, roles, contact details and availability they enter).",
+      purpose: "Running the household and business inventories the account holder sets up.",
+      linkedToIdentity: true,
+      sharedWith: "Not shared. Stored in the app's own database.",
+    },
+    {
+      type: "Household profile",
+      examples:
+        "Setup questionnaire answers (household size, stores used, allergies, food preferences, reminder choices) and the optional sale-search address and radius.",
+      purpose: "Seeding and personalising the household lists.",
+      linkedToIdentity: true,
+      sharedWith: "Not shared. Stored in the app's own database.",
+    },
+    {
+      type: "Inventory & list content",
+      examples:
+        "Household and business inventory items, counts, prices and price observations, shopping lists, meal plans, recipes, receipt scans and the records read from them, stock and production logs, requisitions and supplier profiles.",
+      purpose: "The app's core function: tracking what you have and what you need.",
+      linkedToIdentity: true,
+      sharedWith:
+        "Not shared, except the services the account holder connects (below).",
+    },
+    {
+      type: "Diagnostics & error reports",
+      examples:
+        "In-app diagnostic events and captured error reports (error message, stack trace, the action that failed, timing). No message content or inventory data is included.",
+      purpose: "Seeing and fixing failures in the account holder's own copy of the app.",
+      linkedToIdentity: false,
+      sharedWith:
+        "Not shared. Stored in the app's own database and visible only inside the app.",
+    },
+    {
+      type: "Backups",
+      examples:
+        "Full-app backup snapshots the account holder creates, and — only when the account holder connects a cloud account — a copy in that account.",
+      purpose: "Recovery from data loss.",
+      linkedToIdentity: true,
+      sharedWith:
+        "Only the cloud storage account the account holder connects (Google Drive, Box, Dropbox, OneDrive or their own S3 bucket), under that service's own terms.",
+    },
+  ],
+  // Services the ACCOUNT HOLDER may connect. Each is off until
+  // connected, uses the holder's own credentials, and can be
+  // disconnected in the app.
+  connectedServices: [
+    {
+      name: "Google Calendar",
+      data: "Calendar events, read to check meal-plan clashes. The connection's tokens are stored in the app's database.",
+      when: "Only when the holder connects a Google account in Settings → Connect.",
+    },
+    {
+      name: "Gmail connection check",
+      data: "Whether a Gmail account is connected, and its display label. The app does not read, search or send mail through this connection — order and requisition emails open in the holder's own mail app.",
+      when: "Only when the holder connects Gmail in Settings → Connect.",
+    },
+    {
+      name: "Cloud backup storage (Google Drive, Box, Dropbox, OneDrive, S3)",
+      data: "The backup snapshot file, written to the holder's own storage account or bucket.",
+      when: "Only when the holder connects one in the business Connect panel.",
+    },
+    {
+      name: "Point-of-sale systems (Square, Toast)",
+      data: "Sales records pulled into the business's inventory counts, using the business's own POS credentials.",
+      when: "Only when the business connects its POS in the Suppliers / POS settings.",
+    },
+    {
+      name: "Open Food Facts / Open Products Facts",
+      data: "A barcode number, when the holder scans one and looks the product up. No account or personal data is sent.",
+      when: "Only at the moment of a barcode lookup.",
+    },
+    {
+      name: "Recipe sources (TheMealDB and the page a recipe is imported from)",
+      data: "The recipe search words or the recipe page URL the holder provides.",
+      when: "Only when the holder searches or imports a recipe.",
+    },
+    {
+      name: "Store flyer / sale pages",
+      data: "Item names in an on-demand sale search, sent to the flyer sources the search checks.",
+      when: "Only when the holder runs a sale search (Refresh).",
+    },
+  ],
+  notCollected: [
+    "Advertising identifiers or cross-app tracking of any kind",
+    "Location in the background (the sale-search address is one the holder types in)",
+    "Contacts, photos or files beyond what the holder scans, imports or attaches",
+    "Payment card details (the app takes no payments in this version)",
+    "Health data",
+  ],
+} as const;
+
 type HealthCheckResult = {
   id: string;
   label: string;
@@ -41083,4 +41236,367 @@ export const Actions = {
       return { filename, reportJson: JSON.stringify(report, null, 2) };
     },
   }),
+
+  // ---- App error capture, health & privacy (Audit fix sweep,
+  // 2026-12-23 — checks 56, 41, 42, 43, 72, 58/71) -----------------
+
+  reportClientError: defineAction({
+    description:
+      "Records one client-side error report in the app's own error log (app_error_reports): the client error boundary, the window error / unhandled-rejection listeners, and the Diagnostics test button report through here. This is the app's crash reporting (check 56) — capture and storage are in-app, no third-party service. Message and detail are truncated server-side; the report must never carry secrets.",
+    request: z.object({
+      kind: z
+        .enum([
+          "error_boundary",
+          "window_error",
+          "unhandled_rejection",
+          "test",
+          "manual",
+        ])
+        .default("manual"),
+      message: z.string().trim().min(1).max(1000),
+      detail: z.string().max(4000).nullable().default(null),
+      route: z.string().trim().max(200).nullable().default(null),
+    }),
+    response: z.object({ ok: z.literal(true), id: z.number() }),
+    handler: async (ctx, args) => {
+      const db = ctx.db<typeof schema>();
+      const detail = [args.route ? `route: ${args.route}` : null, args.detail]
+        .filter(Boolean)
+        .join("\n");
+      const inserted = await db
+        .insert(schema.appErrorReports)
+        .values({
+          source: "client",
+          kind: args.kind,
+          message: args.message,
+          detail: detail ? detail : null,
+        })
+        .returning({ id: schema.appErrorReports.id });
+      return { ok: true as const, id: inserted[0]?.id ?? 0 };
+    },
+  }),
+
+  getAppErrorLog: defineAction({
+    description:
+      "Returns the app's error log (app_error_reports), newest first, up to the requested limit (default 100): every captured client error, server action error and slow-action timing row, with totals and the last-24-hours counts by kind. Read by the BIT Diagnostics 'App status & error log' panel.",
+    request: z.object({
+      limit: z.number().int().min(1).max(500).default(100),
+    }),
+    response: z.object({
+      total: z.number(),
+      errorsLast24h: z.number(),
+      slowLast24h: z.number(),
+      entries: z.array(
+        z.object({
+          id: z.number(),
+          source: z.string(),
+          kind: z.string(),
+          message: z.string(),
+          detail: z.string().nullable(),
+          actionName: z.string().nullable(),
+          durationMs: z.number().nullable(),
+          createdAt: z.string(),
+        }),
+      ),
+    }),
+    handler: async (ctx, args) => {
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.appErrorReports)
+        .orderBy(desc(schema.appErrorReports.id))
+        .limit(args.limit);
+      const totalRows = await db
+        .select({ total: sql<number>`count(*)` })
+        .from(schema.appErrorReports);
+      const total = totalRows[0]?.total ?? 0;
+      const dayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
+      const recent = await db
+        .select({ kind: schema.appErrorReports.kind })
+        .from(schema.appErrorReports)
+        .where(gte(schema.appErrorReports.createdAt, dayAgo));
+      return {
+        total,
+        errorsLast24h: recent.filter((r) => r.kind !== "slow_action").length,
+        slowLast24h: recent.filter((r) => r.kind === "slow_action").length,
+        entries: rows.map((r) => ({
+          id: r.id,
+          source: r.source,
+          kind: r.kind,
+          message: r.message,
+          detail: r.detail,
+          actionName: r.actionName,
+          durationMs: r.durationMs,
+          createdAt: r.createdAt.toISOString(),
+        })),
+      };
+    },
+  }),
+
+  clearAppErrorLog: defineAction({
+    description:
+      "Deletes every row of the app error log (app_error_reports) and returns how many were removed. Rows are never edited; clearing is the only way they leave, and it is done from the Diagnostics panel by the account holder.",
+    request: z.object({}),
+    response: z.object({ ok: z.literal(true), removed: z.number() }),
+    handler: async (ctx) => {
+      const db = ctx.db<typeof schema>();
+      const totalRows = await db
+        .select({ total: sql<number>`count(*)` })
+        .from(schema.appErrorReports);
+      const total = totalRows[0]?.total ?? 0;
+      await db.delete(schema.appErrorReports);
+      return { ok: true as const, removed: total };
+    },
+  }),
+
+  getAppHealth: defineAction({
+    description:
+      "The app's health/status read (checks 41/42's in-app limb): server time, a timed database round-trip (the live timing instrumentation), error and slow-action counts for the last 24 hours and 7 days, the newest error on record, and the newest full-app backup. Read by the BIT Diagnostics 'App status & error log' panel. External uptime alerting is NOT part of this — see the fix sweep report; this is the status surface inside the app.",
+    request: z.object({}),
+    response: z.object({
+      serverTime: z.string(),
+      dbOk: z.boolean(),
+      dbRoundTripMs: z.number(),
+      errorsLast24h: z.number(),
+      errorsLast7d: z.number(),
+      slowLast24h: z.number(),
+      totalErrorReports: z.number(),
+      lastErrorAt: z.string().nullable(),
+      lastErrorMessage: z.string().nullable(),
+      backupsCount: z.number(),
+      lastBackupAt: z.string().nullable(),
+    }),
+    handler: async (ctx) => {
+      const db = ctx.db<typeof schema>();
+      const started = Date.now();
+      let dbOk = true;
+      let total = 0;
+      try {
+        const countRows = await db
+          .select({ total: sql<number>`count(*)` })
+          .from(schema.appErrorReports);
+        total = countRows[0]?.total ?? 0;
+      } catch {
+        dbOk = false;
+      }
+      const dbRoundTripMs = Date.now() - started;
+      const dayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
+      const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+      const recent = await db
+        .select({
+          kind: schema.appErrorReports.kind,
+          createdAt: schema.appErrorReports.createdAt,
+        })
+        .from(schema.appErrorReports)
+        .where(gte(schema.appErrorReports.createdAt, weekAgo));
+      const [newest] = await db
+        .select()
+        .from(schema.appErrorReports)
+        .orderBy(desc(schema.appErrorReports.id))
+        .limit(1);
+      const backups = await db
+        .select({
+          id: schema.appBackups.id,
+          createdAt: schema.appBackups.createdAt,
+        })
+        .from(schema.appBackups)
+        .orderBy(desc(schema.appBackups.id));
+      const lastBackup = backups[0];
+      return {
+        serverTime: new Date().toISOString(),
+        dbOk,
+        dbRoundTripMs,
+        errorsLast24h: recent.filter(
+          (r) => r.kind !== "slow_action" && r.createdAt >= dayAgo,
+        ).length,
+        errorsLast7d: recent.filter((r) => r.kind !== "slow_action").length,
+        slowLast24h: recent.filter(
+          (r) => r.kind === "slow_action" && r.createdAt >= dayAgo,
+        ).length,
+        totalErrorReports: total,
+        lastErrorAt: newest ? newest.createdAt.toISOString() : null,
+        lastErrorMessage: newest ? newest.message : null,
+        backupsCount: backups.length,
+        lastBackupAt: lastBackup
+          ? lastBackup.createdAt.toISOString()
+          : null,
+      };
+    },
+  }),
+
+  getPrivacyDeclaration: defineAction({
+    description:
+      "Returns the app's privacy declaration — the single source of truth the in-app Privacy Policy page and its privacy label render from: what data the app collects and why, the services the account holder may connect, what is never collected, and the tracking / data-sale answers (both: none). Reconciled against the app's actual schema and dependency inventory (checks 43/72).",
+    request: z.object({}),
+    response: z.object({
+      version: z.string(),
+      tracking: z.boolean(),
+      dataSold: z.boolean(),
+      thirdPartyTrackers: z.array(z.string()),
+      collected: z.array(
+        z.object({
+          type: z.string(),
+          examples: z.string(),
+          purpose: z.string(),
+          linkedToIdentity: z.boolean(),
+          sharedWith: z.string(),
+        }),
+      ),
+      connectedServices: z.array(
+        z.object({
+          name: z.string(),
+          data: z.string(),
+          when: z.string(),
+        }),
+      ),
+      notCollected: z.array(z.string()),
+    }),
+    handler: async () => {
+      return {
+        version: PRIVACY_DECLARATION.version,
+        tracking: PRIVACY_DECLARATION.tracking,
+        dataSold: PRIVACY_DECLARATION.dataSold,
+        thirdPartyTrackers: [...PRIVACY_DECLARATION.thirdPartyTrackers],
+        collected: PRIVACY_DECLARATION.collected.map((c) => ({ ...c })),
+        connectedServices: PRIVACY_DECLARATION.connectedServices.map(
+          (s) => ({ ...s }),
+        ),
+        notCollected: [...PRIVACY_DECLARATION.notCollected],
+      };
+    },
+  }),
+
+  seedReviewerDemo: defineAction({
+    description:
+      "Loads the reviewer demo (checks 58/71): completes the household setup with clearly-labelled demo answers if no setup exists yet (an existing setup is never overwritten), and creates the 'Reviewer Demo Store' SAMPLE business through the same quick-intake path a prospect sample uses — seeded essential items, one sample supplier and labelled sample staff roles — unless that demo business already exists. Everything created is labelled demo/sample; nothing real is touched. The path a store reviewer follows is documented in REVIEW-NOTES.md at the repo root.",
+    request: z.object({}),
+    response: z.object({
+      ok: z.literal(true),
+      householdSeeded: z.boolean(),
+      businessSeeded: z.boolean(),
+      businessId: z.number().nullable(),
+      note: z.string(),
+    }),
+    // The work lives in seedReviewerDemoImpl (below the Actions
+    // object): it calls two sibling actions' handlers, and a
+    // self-reference to Actions inside this literal would make
+    // the object's own type circular.
+    handler: async (ctx) => seedReviewerDemoImpl(ctx),
+  }),
 } satisfies ActionsModule;
+
+// ---- Reviewer demo seeding (checks 58/71) --------------------------
+// Kept outside the Actions literal: it drives two sibling actions
+// (completeHouseholdSetup, createBitSampleBusiness) through their
+// real handlers, and referencing Actions from inside its own
+// initializer would make the object's type circular.
+async function seedReviewerDemoImpl(ctx: Ctx): Promise<{
+  ok: true;
+  householdSeeded: boolean;
+  businessSeeded: boolean;
+  businessId: number | null;
+  note: string;
+}> {
+  const db = ctx.db<typeof schema>();
+  let householdSeeded = false;
+  const [setup] = await db.select().from(schema.householdSetup);
+  if (!setup) {
+    await Actions.completeHouseholdSetup.handler(ctx, {
+      answers: {
+        householdSize: "2",
+        stores: ["Demo Store"],
+        allergies: [],
+        proteins: ["Chicken Breast"],
+        staples: ["Rice"],
+        meals: ["Demo Taco Night"],
+        reminders: "",
+        sharing: "",
+      },
+    });
+    householdSeeded = true;
+  }
+  const businesses = await db.select().from(schema.bitBusiness);
+  const existing = businesses.find((b) => b.name === "Reviewer Demo Store");
+  if (existing) {
+    return {
+      ok: true as const,
+      householdSeeded,
+      businessSeeded: false,
+      businessId: existing.id,
+      note: "The reviewer demo was already loaded — nothing was changed.",
+    };
+  }
+  const created = await Actions.createBitSampleBusiness.handler(ctx, {
+    name: "Reviewer Demo Store",
+    businessType: "Grocery / Market",
+    customType: null,
+    categories: ["Pantry", "Dairy", "Produce"],
+    zones: ["Back room", "Sales floor"],
+    orderModel: "count_needed",
+    suppliers: ["Demo Wholesale Supplier"],
+    countFrequency: "Weekly",
+    orderFrequency: "Weekly",
+    staffCount: "3",
+    staffRoles: ["Manager", "Stock Clerk"],
+    essentials: [
+      { name: "Demo Rice 10kg", category: "Pantry" },
+      { name: "Demo Milk 4L", category: "Dairy" },
+      { name: "Demo Eggs 12ct", category: "Dairy" },
+      { name: "Demo Apples 5lb", category: "Produce" },
+    ],
+  });
+  return {
+    ok: true as const,
+    householdSeeded,
+    businessSeeded: true,
+    businessId: created.businessId,
+    note: "Reviewer demo loaded: household side is set up with demo answers, and the 'Reviewer Demo Store' sample business is on the BIT side with seeded items, a sample supplier and sample staff roles.",
+  };
+}
+
+// ---- Action wrapper: server error capture + timing ----------------
+// (Audit fix sweep, 2026-12-23 — checks 56/41/42.) Every action
+// handler is wrapped once, here, so server-side capture needs no
+// per-action code: a handler that throws is recorded in
+// app_error_reports (kind "action_error", with the action name and
+// the error's message + stack) and the error then propagates
+// exactly as before; a handler that runs past SLOW_ACTION_MS is
+// recorded as a "slow_action" timing row. Recording never throws
+// (recordAppError swallows its own failures) and never changes a
+// handler's result. reportClientError itself is wrapped like any
+// other action — a failed error report simply isn't recorded.
+for (const [actionName, action] of Object.entries(Actions)) {
+  const original = action.handler as (
+    ctx: Ctx,
+    args: unknown,
+  ) => Promise<unknown>;
+  const wrapped = async (ctx: Ctx, args: unknown): Promise<unknown> => {
+    const started = Date.now();
+    try {
+      const result = await original(ctx, args);
+      const durationMs = Date.now() - started;
+      if (durationMs >= SLOW_ACTION_MS) {
+        await recordAppError(ctx, {
+          source: "server",
+          kind: "slow_action",
+          message: `Action ${actionName} took ${durationMs}ms (threshold ${SLOW_ACTION_MS}ms).`,
+          actionName,
+          durationMs,
+        });
+      }
+      return result;
+    } catch (err) {
+      const durationMs = Date.now() - started;
+      await recordAppError(ctx, {
+        source: "server",
+        kind: "action_error",
+        message: err instanceof Error ? err.message : String(err),
+        detail: err instanceof Error ? (err.stack ?? null) : null,
+        actionName,
+        durationMs,
+      });
+      throw err;
+    }
+  };
+  (action as { handler: unknown }).handler = wrapped;
+}

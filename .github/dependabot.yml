@@ -1,0 +1,14 @@
+# Dependency automation (Audit fix sweep, 2026-12-23 — check 67).
+# Weekly update PRs for the Bun/npm manifest and for the GitHub
+# Actions used by CI, so dependency drift is a reviewed pull
+# request instead of a surprise at audit time.
+version: 2
+updates:
+  - package-ecosystem: "bun"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
