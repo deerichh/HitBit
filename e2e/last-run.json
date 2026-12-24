@@ -1,0 +1,317 @@
+{
+  "suite": "HitBit E2E (Audit check 36)",
+  "startedAt": "2026-12-24T02:15:19.696Z",
+  "finishedAt": "2026-12-24T02:16:11.615Z",
+  "transport": "sandbox-socket",
+  "baseUrl": "spaces/v2/hitbit (via daemon socket)",
+  "viewport": "390x844 (phone, touch)",
+  "flows": [
+    {
+      "id": "flow-1",
+      "title": "Entry chooser → HIT → Dashboard renders",
+      "status": "pass",
+      "durationMs": 3449,
+      "assertions": [
+        {
+          "label": "entry chooser shows the HIT door",
+          "pass": true
+        },
+        {
+          "label": "entry chooser shows the BIT door",
+          "pass": true
+        },
+        {
+          "label": "HIT tab bar lands after entering",
+          "pass": true
+        },
+        {
+          "label": "HIT Dashboard tab is selected after entering",
+          "pass": true
+        },
+        {
+          "label": "Dashboard greets the user (time-of-day greeting, derived at runtime)",
+          "pass": true
+        },
+        {
+          "label": "Dashboard 'Household stocked' section renders",
+          "pass": true
+        },
+        {
+          "label": "Dashboard week strip renders",
+          "pass": true
+        }
+      ]
+    },
+    {
+      "id": "flow-2",
+      "title": "HIT: add a List item with an EMPTY barcode, then remove it",
+      "status": "pass",
+      "durationMs": 11452,
+      "assertions": [
+        {
+          "label": "pre-clean leaves the HIT count at the run baseline",
+          "pass": true,
+          "detail": "baseline 75, after pre-clean 75"
+        },
+        {
+          "label": "add-item form opens",
+          "pass": true
+        },
+        {
+          "label": "barcode field starts empty (the flow never fills it — a barcode is optional)",
+          "pass": true
+        },
+        {
+          "label": "Add button enables with a name and an EMPTY barcode",
+          "pass": true
+        },
+        {
+          "label": "add-item form closes after the save",
+          "pass": true
+        },
+        {
+          "label": "search reports exactly 1 match for the new item",
+          "pass": true
+        },
+        {
+          "label": "the new item's row is on the list",
+          "pass": true
+        },
+        {
+          "label": "account summary shows the HIT count up by one",
+          "pass": true,
+          "detail": "was 75, now 76"
+        },
+        {
+          "label": "cleanup deletes the test item through the UI",
+          "pass": true
+        },
+        {
+          "label": "account summary is back at the baseline HIT count",
+          "pass": true,
+          "detail": "baseline 75, after cleanup 75"
+        }
+      ]
+    },
+    {
+      "id": "flow-3",
+      "title": "BIT: count round on the throwaway sample business",
+      "status": "pass",
+      "durationMs": 7528,
+      "assertions": [
+        {
+          "label": "intake confirms the sample business was created",
+          "pass": true
+        },
+        {
+          "label": "sample banner marks the business as a sample",
+          "pass": true
+        },
+        {
+          "label": "sample Dashboard shows the 3 seeded items tracked",
+          "pass": true
+        },
+        {
+          "label": "all 3 items are in the check before finishing",
+          "pass": true
+        },
+        {
+          "label": "Finish check enables once a counter name and counts exist",
+          "pass": true
+        },
+        {
+          "label": "finish confirmation renders",
+          "pass": true
+        },
+        {
+          "label": "finish summary says the counts were written back",
+          "pass": true
+        },
+        {
+          "label": "variance line: E2E Count Apples book 0 → counted 5",
+          "pass": true
+        },
+        {
+          "label": "variance line: E2E Count Bread book 0 → counted 3",
+          "pass": true
+        },
+        {
+          "label": "variance line: E2E Count Milk book 0 → counted 2",
+          "pass": true
+        },
+        {
+          "label": "checks-on-record count is now 1",
+          "pass": true
+        },
+        {
+          "label": "on-hand for E2E Count Apples is 5 after the round",
+          "pass": true,
+          "detail": "options were: E2E Count Apples (5 units on hand) | E2E Count Bread (3 units on hand) | E2E Count Milk (2 units on hand)"
+        },
+        {
+          "label": "on-hand for E2E Count Bread is 3 after the round",
+          "pass": true,
+          "detail": "options were: E2E Count Apples (5 units on hand) | E2E Count Bread (3 units on hand) | E2E Count Milk (2 units on hand)"
+        },
+        {
+          "label": "on-hand for E2E Count Milk is 2 after the round",
+          "pass": true,
+          "detail": "options were: E2E Count Apples (5 units on hand) | E2E Count Bread (3 units on hand) | E2E Count Milk (2 units on hand)"
+        }
+      ]
+    },
+    {
+      "id": "flow-4",
+      "title": "BIT: Diagnostics tab renders with data health",
+      "status": "pass",
+      "durationMs": 3959,
+      "assertions": [
+        {
+          "label": "Diagnostics section renders",
+          "pass": true
+        },
+        {
+          "label": "headline count tiles render",
+          "pass": true
+        },
+        {
+          "label": "headline counts render (tracked items for the sample)",
+          "pass": true,
+          "detail": "Producer view · The Daily Scoop 3 Tracked items 3 on the active list 1 Checks on record 0 batches · 0 waste entries 6 Log entries 0 errors recorded 0 Requisitio"
+        },
+        {
+          "label": "headline counts render (the finished check is on record)",
+          "pass": true,
+          "detail": "Producer view · The Daily Scoop 3 Tracked items 3 on the active list 1 Checks on record 0 batches · 0 waste entries 6 Log entries 0 errors recorded 0 Requisitio"
+        },
+        {
+          "label": "Data health section is present",
+          "pass": true
+        },
+        {
+          "label": "running the data-health sweep reports a result line",
+          "pass": true
+        }
+      ]
+    },
+    {
+      "id": "flow-5",
+      "title": "BIT: help chat answers from the curated KB",
+      "status": "pass",
+      "durationMs": 4659,
+      "assertions": [
+        {
+          "label": "help chat opens for the business",
+          "pass": true
+        },
+        {
+          "label": "the curated waste-log answer renders",
+          "pass": true
+        },
+        {
+          "label": "the answer's steps render (find the Waste log section)",
+          "pass": true
+        }
+      ]
+    },
+    {
+      "id": "flow-6",
+      "title": "BIT: Analytics SAMPLE mode renders (Ed's)",
+      "status": "pass",
+      "durationMs": 4109,
+      "assertions": [
+        {
+          "label": "Analytics opens on live data with the sample toggle offered",
+          "pass": true
+        },
+        {
+          "label": "sample mode banner shows",
+          "pass": true
+        },
+        {
+          "label": "the sample dataset is labelled as simulated",
+          "pass": true
+        },
+        {
+          "label": "sample charts render (Sales & profit by month)",
+          "pass": true
+        },
+        {
+          "label": "toggling back returns to live data",
+          "pass": true
+        }
+      ]
+    },
+    {
+      "id": "flow-7",
+      "title": "Account deletion is reachable (stops before confirming)",
+      "status": "pass",
+      "durationMs": 5201,
+      "assertions": [
+        {
+          "label": "Delete account page opens from Settings → App",
+          "pass": true
+        },
+        {
+          "label": "explanation lists what will be deleted",
+          "pass": true
+        },
+        {
+          "label": "explanation shows the account's real counts",
+          "pass": true
+        },
+        {
+          "label": "explanation states deletion is permanent",
+          "pass": true
+        },
+        {
+          "label": "the type-DELETE confirm step renders",
+          "pass": true
+        },
+        {
+          "label": "final button stays disabled on a partial DELETE",
+          "pass": true
+        },
+        {
+          "label": "Cancel returns to the explanation step (nothing was deleted)",
+          "pass": true
+        }
+      ]
+    }
+  ],
+  "flowsPassed": 7,
+  "flowsTotal": 7,
+  "hygiene": {
+    "baseline": {
+      "backups": 6,
+      "bitBusinesses": 2,
+      "bitItems": 531,
+      "hitItems": 75,
+      "meals": 34,
+      "receiptScans": 8,
+      "role": "primary"
+    },
+    "final": {
+      "backups": 6,
+      "bitBusinesses": 2,
+      "bitItems": 531,
+      "hitItems": 75,
+      "meals": 34,
+      "receiptScans": 8,
+      "role": "primary"
+    },
+    "expected": {
+      "backups": 6,
+      "bitBusinesses": 2,
+      "bitItems": 531,
+      "hitItems": 75,
+      "meals": 34,
+      "receiptScans": 8,
+      "role": "primary"
+    },
+    "matchesBaseline": true,
+    "matchesExpected": true,
+    "sampleBusinessRemoved": true
+  },
+  "verdict": "PASS"
+}
