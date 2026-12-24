@@ -211,6 +211,20 @@ export function popLastOutboxEntry(): OutboxEntry | null {
   return last;
 }
 
+/**
+ * Empties the outbox completely — waiting and failed entries
+ * alike (Account deletion, Audit check 45): once the account is
+ * deleted server-side, a queued count must never replay and
+ * resurrect deleted data, so a successful deletion clears the
+ * on-device queue as part of returning to the first-run state.
+ * The deletion action itself is never enqueued here — the
+ * outbox carries count actions only, by design.
+ */
+export function clearOutbox(): void {
+  if (state.entries.length === 0 && state.failed.length === 0) return;
+  setState({ ...state, entries: [], failed: [] });
+}
+
 /** Drops the refused entries the user has seen and dismissed. */
 export function dismissFailedOutbox(): void {
   if (state.failed.length === 0) return;
