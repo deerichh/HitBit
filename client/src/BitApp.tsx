@@ -135,6 +135,12 @@ const BitEmployeeGate = lazy(
 const BackupsPage = lazy(
   () => import("./BackupsPage").then((m) => ({ default: m.BackupsPage })),
 );
+const DeleteAccountPage = lazy(
+  () =>
+    import("./DeleteAccount").then((m) => ({
+      default: m.DeleteAccountPage,
+    })),
+);
 const PrivacyPolicyPage = lazy(
   () =>
     import("./LegalPages").then((m) => ({ default: m.PrivacyPolicyPage })),
@@ -24055,7 +24061,7 @@ export function BitApp({
   // the household side; a backup covers BOTH sides together) and
   // "business" (the Business page, Beta 0.37).
   const [settingsPage, setSettingsPage] = useState<
-    "policy" | "backups" | "business" | "privacy" | "terms" | null
+    "policy" | "backups" | "business" | "privacy" | "terms" | "deleteAccount" | null
   >(null);
   // Settings category flow (Derek, 2026-11-27): mirroring the
   // HIT drawer — the panel's first view lists the CATEGORIES
@@ -24451,6 +24457,22 @@ export function BitApp({
             }}
           />
           </Suspense>
+        ) : settingsPage === "deleteAccount" ? (
+          <Suspense fallback={<BitChunkLoading label="Delete account" />}>
+          <DeleteAccountPage
+            onGoBackups={() => setSettingsPage("backups")}
+            onDeleted={() => {
+              // Genuine first-run state (Audit check 45): no
+              // business stays selected, and the app returns to
+              // the entry chooser — the same landing as the HIT
+              // side's deletion.
+              closeSettings();
+              onActiveBusinessChange(null);
+              if (onShowChooser) onShowChooser();
+              else onSwitch();
+            }}
+          />
+          </Suspense>
         ) : settingsPage === "business" && data && business ? (
           <BusinessPicker
             businesses={data.businesses}
@@ -24615,6 +24637,14 @@ export function BitApp({
             action taken anywhere in the app. There are no
             per-record Undo buttons. */}
         <UndoLastActionItem />
+        {/* Delete account (Audit check 45, gate N7): the same
+            clearly labelled entry as the HIT drawer's App group
+            — the deletion flow is findable from Settings on
+            either side. Its page fills this panel. */}
+        <SettingsDrawerItem
+          label="Delete account"
+          onClick={() => setSettingsPage("deleteAccount")}
+        />
         {/* Legal pages + reviewer demo (Audit fix sweep,
             2026-12-23 — checks 43/44/72 and 58/71): the same
             entries the HIT drawer carries, so both sides reach

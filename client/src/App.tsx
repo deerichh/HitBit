@@ -83,6 +83,12 @@ const AccountPolicy = lazy(
 const BackupsPage = lazy(
   () => import("./BackupsPage").then((m) => ({ default: m.BackupsPage })),
 );
+const DeleteAccountPage = lazy(
+  () =>
+    import("./DeleteAccount").then((m) => ({
+      default: m.DeleteAccountPage,
+    })),
+);
 const ActivityPage = lazy(
   () => import("./ActivityLog").then((m) => ({ default: m.ActivityPage })),
 );
@@ -194,7 +200,7 @@ const BIT_ENTRY_EXPAND_START_MS = 1420;
     same week keep that week's number. The label went back to
     Alpha at 0.23 — a title change only, no code rollback; the
     app itself is at the former Beta 0.51 feature level. */
-export const APP_TITLE = "HitBit Alpha 0.26";
+export const APP_TITLE = "HitBit Alpha 0.27";
 
 const TABS: { id: Tab; label: string }[] = [
   { id: "dashboard", label: "Dashboard" },
@@ -1528,6 +1534,7 @@ export function App() {
     | "connect"
     | "privacy"
     | "terms"
+    | "deleteAccount"
     | null
   >(null);
   // Settings category flow (Derek, 2026-11-27): the drawer's
@@ -1820,6 +1827,26 @@ export function App() {
                   }}
                 />
                 </Suspense>
+              ) : settingsPage === "deleteAccount" ? (
+                <Suspense fallback={<ChunkLoading label="Delete account" />}>
+                <DeleteAccountPage
+                  onGoBackups={() => setSettingsPage("backups")}
+                  onDeleted={() => {
+                    // Genuine first-run state (Audit check 45):
+                    // back to the entry chooser with no side,
+                    // business or setup-gate state carried over —
+                    // both questionnaires arm themselves from
+                    // the now-empty server state on entry.
+                    closeSettings();
+                    setBitBusinessId(null);
+                    setBitTfsHallId(null);
+                    setTab("dashboard");
+                    setHitSetupGateClosed(false);
+                    setHitSetupGateHeld(false);
+                    setSide("chooser");
+                  }}
+                />
+                </Suspense>
               ) : settingsPage === "activity" ? (
                 <Suspense fallback={<ChunkLoading label="Activity" />}><ActivityPage /></Suspense>
               ) : settingsPage === "meals" ? (
@@ -2026,6 +2053,16 @@ export function App() {
                       taken anywhere in the app. There are no
                       per-record Undo buttons. */}
                   <UndoLastActionItem />
+                  {/* Delete account (Audit check 45, gate N7):
+                      a clearly labelled entry in the App group,
+                      mirrored in the BIT drawer's App group, so
+                      the deletion flow is findable from Settings
+                      on either side without instructions. Its
+                      page fills this panel like the others. */}
+                  <SettingsDrawerItem
+                    label="Delete account"
+                    onClick={() => setSettingsPage("deleteAccount")}
+                  />
                   {/* Legal pages + reviewer demo (Audit fix
                       sweep, 2026-12-23 — checks 43/44/72 and
                       58/71): the Privacy Policy (with the

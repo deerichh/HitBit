@@ -1746,7 +1746,7 @@ function parseAvailDays(
 // the business's FULL dataset as plain JSON — readable outside the
 // app, with no rebuild and no running server needed to inspect it.
 
-const DIAG_APP_VERSION = "HitBit Alpha 0.26";
+const DIAG_APP_VERSION = "HitBit Alpha 0.27";
 
 type DiagLevel = "info" | "warn" | "error";
 
@@ -12958,6 +12958,171 @@ async function validateAppBackupPayload(
     createdAt: typeof p.createdAt === "string" ? p.createdAt : "",
     tables,
   };
+}
+
+// ---- Account deletion (Audit check 45, gate N7) -------------------
+//
+// The in-app account deletion flow's server half. Deleting the
+// account purges ALL user-owned data and returns the app to its
+// genuine first-run state: the entry chooser with both setup
+// questionnaires armed, exactly as a fresh install.
+//
+// Tables purged: every table listAppBackupTables enumerates
+// (every app table except app_backups) PLUS app_backups itself —
+// so stored backups, which hold a full copy of the user's data,
+// are deleted too, never left behind as a shadow copy. The list
+// is derived from sqlite_master at run time, so a table added
+// later is purged automatically rather than orphaned by a stale
+// hard-coded list.
+//
+// Tables EXCLUDED, and why:
+//  - rate_limit_events — platform abuse-throttle bookkeeping:
+//    one hashed scope key + a timestamp per counted attempt.
+//    Scope keys are one-way hashes (see hashRateLimitValue);
+//    the table holds no user content, no names, no inventory,
+//    no credentials. It is also the deletion action's own
+//    throttle bucket, so clearing it mid-action would erase
+//    the very record that throttles deletion attempts.
+//  - SQLite / Drizzle internals (sqlite_*, __*) — never user
+//    data; listAppBackupTables already excludes them.
+// Everything else goes, including client_ops: its stored
+// response payloads are snapshots of user counts, i.e. user
+// content, so the idempotency ledger is purged with the rest
+// (a queued offline count must never resurrect deleted data —
+// the client also clears its on-device outbox on deletion, and
+// the deletion action itself is never queued: it takes no
+// clientOpId and is not in the outbox replay set).
+//
+// Blobs: every file in blob storage belongs to a purged record
+// (receipt photos, manifest photos/files, recipe-import files,
+// business SOG files, barcode candidate photos). Keys are
+// collected from the rows that name them AND from a full
+// blobs.list() sweep (which also catches keys no row names,
+// e.g. barcode-name-search thumbnails), then deleted before
+// the rows go, so no photo outlives its record.
+
+const ACCOUNT_DELETE_EXCLUDED_TABLES: readonly string[] = [
+  "rate_limit_events",
+];
+
+/** Every table an account deletion purges, in sqlite_master
+    order, derived live so new tables are covered automatically. */
+async function listAccountDeleteTables(ctx: Ctx): Promise<string[]> {
+  const covered = await listAppBackupTables(ctx);
+  const all = [...covered, "app_backups"];
+  return all.filter(
+    (n) => !ACCOUNT_DELETE_EXCLUDED_TABLES.includes(n),
+  );
+}
+
+/** Every blob key the deletion must remove: the keys named by
+    stored rows, plus every key a full storage listing returns. */
+async function collectAccountBlobKeys(ctx: Ctx): Promise<string[]> {
+  const db = ctx.db<typeof schema>();
+  const keys = new Set<string>();
+  const add = (k: string | null | undefined) => {
+    if (k) keys.add(k);
+  };
+  const [receipts, records, imports, businesses, manifestFiles, manifestScans, swipeRecipes] =
+    await Promise.all([
+      db.select({ k: schema.receiptScans.imageBlobKey }).from(schema.receiptScans),
+      db.select({ k: schema.receiptRecords.imageBlobKey }).from(schema.receiptRecords),
+      db.select({ k: schema.recipeImports.fileBlobKey }).from(schema.recipeImports),
+      db.select({ k: schema.bitBusiness.sogBlobKey }).from(schema.bitBusiness),
+      db.select({ k: schema.bitManifestFiles.blobKey }).from(schema.bitManifestFiles),
+      db.select({ k: schema.bitManifestScans.imageBlobKey }).from(schema.bitManifestScans),
+      db.select({ k: schema.swipeWebRecipes.imageBlobKey }).from(schema.swipeWebRecipes),
+    ]);
+  for (const rows of [receipts, records, imports, businesses, manifestFiles, manifestScans, swipeRecipes]) {
+    for (const r of rows) add(r.k);
+  }
+  // Full sweep: catches keys no surviving row names (barcode
+  // candidate thumbnails are stored under barcode-name-search/
+  // with no database row at all). Older runtimes / test doubles
+  // without list() simply skip this — the row keys above still
+  // cover every record-backed file.
+  const listFn = (ctx.blobs as { list?: unknown }).list;
+  if (typeof listFn === "function") {
+    try {
+      const metas = await ctx.blobs.list();
+      for (const m of metas) add(m.key);
+    } catch {
+      // A failed listing never blocks the deletion; the row
+      // keys collected above are still deleted.
+    }
+  }
+  return [...keys];
+}
+
+const deleteAccountResponse = z.object({
+  ok: z.boolean(),
+  error: z.string().nullable(),
+  tablesPurged: z.number(),
+  rowsDeleted: z.number(),
+});
+
+type DeleteAccountResult = z.infer<typeof deleteAccountResponse>;
+
+/** The purge itself: delete every blob, empty every user-data
+    table with foreign-key checks paused (the tables empty as
+    one set, like a restore), reset those tables' autoincrement
+    sequences so a fresh setup starts at id 1 like a fresh
+    install, then verify every purged table reads zero rows.
+    Throws only on an unexpected storage failure; the caller
+    turns that into the action's plain-language error. */
+async function purgeAllAccountData(
+  ctx: Ctx,
+): Promise<{ tablesPurged: number; rowsDeleted: number }> {
+  const db = ctx.db<typeof schema>();
+  const tables = await listAccountDeleteTables(ctx);
+  // Blobs first, while the rows that name them still exist.
+  const blobKeys = await collectAccountBlobKeys(ctx);
+  for (const key of blobKeys) {
+    try {
+      await ctx.blobs.delete(key);
+    } catch {
+      // One undeletable file never blocks the account deletion.
+    }
+  }
+  let rowsDeleted = 0;
+  await db.run(sql`PRAGMA foreign_keys = OFF`);
+  try {
+    for (const name of tables) {
+      const counted = await db.get<{ c: number }>(
+        sql`SELECT COUNT(*) AS c FROM ${sql.identifier(name)}`,
+      );
+      rowsDeleted += counted?.c ?? 0;
+      await db.run(sql`DELETE FROM ${sql.identifier(name)}`);
+    }
+    // Fresh-install identity: without this, the next setup's
+    // first business / item would carry a high id left over
+    // from the deleted account. sqlite_sequence exists in
+    // every database that has an AUTOINCREMENT table; guard
+    // anyway so an exotic store can't fail the purge here.
+    try {
+      for (const name of tables) {
+        await db.run(
+          sql`DELETE FROM sqlite_sequence WHERE name = ${name}`,
+        );
+      }
+    } catch {
+      // Sequence reset is cosmetic; the rows are already gone.
+    }
+  } finally {
+    await db.run(sql`PRAGMA foreign_keys = ON`);
+  }
+  // Absence check: every purged table must now read zero rows.
+  for (const name of tables) {
+    const counted = await db.get<{ c: number }>(
+      sql`SELECT COUNT(*) AS c FROM ${sql.identifier(name)}`,
+    );
+    if ((counted?.c ?? -1) !== 0) {
+      throw new Error(
+        `The deletion finished but its check failed: the ${name} table still holds ${counted?.c ?? "?"} rows.`,
+      );
+    }
+  }
+  return { tablesPurged: tables.length, rowsDeleted };
 }
 
 /** The restore itself, with every safeguard: validate first
@@ -39005,6 +39170,111 @@ export const Actions = {
         );
       }
       return await performAppBackupRestore(ctx, payload);
+    },
+  }),
+
+  getDeleteAccountSummary: defineAction({
+    description:
+      "Returns the headline counts the Delete account screen shows before deletion (Audit check 45): how many HIT List items, meals, BIT businesses and BIT items, stored backups and receipt scans this account holds, and the role this copy acts as — so the explanation names the real data about to be deleted, and a Connected copy can be told in advance that only the Primary user can delete the account. Read-only; deletes nothing.",
+    request: z.object({}),
+    response: z.object({
+      role: z.enum(["primary", "connected"]),
+      hitItems: z.number(),
+      meals: z.number(),
+      bitBusinesses: z.number(),
+      bitItems: z.number(),
+      backups: z.number(),
+      receiptScans: z.number(),
+    }),
+    handler: async (
+      ctx,
+    ): Promise<{
+      role: ActorRole;
+      hitItems: number;
+      meals: number;
+      bitBusinesses: number;
+      bitItems: number;
+      backups: number;
+      receiptScans: number;
+    }> => {
+      const db = ctx.db<typeof schema>();
+      const { role } = await loadAccountSettings(ctx);
+      const [hitRows, addedRows, mealRows, bizRows, bitRows, backupRows, scanRows] =
+        await Promise.all([
+          db.select({ id: schema.hitItems.id }).from(schema.hitItems),
+          db.select({ id: schema.hitAddedItems.id }).from(schema.hitAddedItems),
+          db.select({ id: schema.meals.id }).from(schema.meals),
+          db.select({ id: schema.bitBusiness.id }).from(schema.bitBusiness),
+          db.select({ id: schema.bitItems.id }).from(schema.bitItems),
+          db.select({ id: schema.appBackups.id }).from(schema.appBackups),
+          db.select({ id: schema.receiptScans.id }).from(schema.receiptScans),
+        ]);
+      return {
+        role,
+        hitItems: hitRows.length + addedRows.length,
+        meals: mealRows.length,
+        bitBusinesses: bizRows.length,
+        bitItems: bitRows.length,
+        backups: backupRows.length,
+        receiptScans: scanRows.length,
+      };
+    },
+  }),
+
+  deleteAccount: defineAction({
+    description:
+      "Permanently deletes this account and ALL of its data (Audit check 45, gate N7): every user-owned row in every table — HIT items, lists and meal planner, receipts, every BIT business and its inventory, staff, schedules, requisitions, POS, suppliers and analytics, employee connections and messages, help conversations, diagnostic events and health runs, alerts, calendar/Gmail connection state, account settings and profile, and the stored backups themselves — plus every stored photo/file in blob storage. Only rate_limit_events survives (hashed throttle bookkeeping holding no user content; it is also this action's own throttle). Requires the Primary role and the exact confirmation text DELETE; shares the tight backup-restore-delete rate-limit bucket (5 attempts per hour). It takes no clientOpId and is never queued in the offline outbox: deletion is online, deliberate and in-session only. On success the app is in its genuine first-run state — getHouseholdSetup reads null and getAccountSettings reads the Primary defaults. There is no undo and no safety backup: the flow offers a backup download BEFORE this action is ever called.",
+    request: z.object({
+      confirmation: z.string().max(20),
+    }),
+    response: deleteAccountResponse,
+    handler: async (
+      ctx,
+      args,
+    ): Promise<DeleteAccountResult> => {
+      if (!(await assertRateLimit(ctx, "backup-restore-delete", 5, 3600))) {
+        return {
+          ok: false,
+          error: RATE_LIMIT_ERROR,
+          tablesPurged: 0,
+          rowsDeleted: 0,
+        };
+      }
+      if (args.confirmation !== "DELETE") {
+        return {
+          ok: false,
+          error:
+            "Type DELETE (in capitals) to confirm — the account was not deleted.",
+          tablesPurged: 0,
+          rowsDeleted: 0,
+        };
+      }
+      const { role } = await loadAccountSettings(ctx);
+      if (role !== "primary") {
+        return {
+          ok: false,
+          error:
+            "Only the Primary user can delete the account — this copy is acting as a Connected account. Nothing was deleted.",
+          tablesPurged: 0,
+          rowsDeleted: 0,
+        };
+      }
+      try {
+        const { tablesPurged, rowsDeleted } =
+          await purgeAllAccountData(ctx);
+        ctx.invalidateQueries();
+        return { ok: true, error: null, tablesPurged, rowsDeleted };
+      } catch (e) {
+        return {
+          ok: false,
+          error:
+            e instanceof Error
+              ? e.message
+              : "The account couldn't be deleted. Nothing was confirmed deleted — check your data and try again.",
+          tablesPurged: 0,
+          rowsDeleted: 0,
+        };
+      }
     },
   }),
 
